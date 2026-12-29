@@ -1,0 +1,987 @@
+#![forbid(unsafe_code)]
+
+mod adblock;
+mod chrome;
+mod games;
+mod motion;
+mod state;
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cairn_search::crawler::CrawlConfig;
+use cairn_search::demo::start_demo_site;
+use cairn_search::engine::CairnEngine;
+use cairn_search::json::Json;
+use cairn_search::url::ParsedUrl;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::{Fullscreen, WindowBuilder};
+use wry::dpi::{LogicalPosition, LogicalSize as WrySize, Position, Size};
+use wry::http::{header::CONTENT_TYPE, Response};
+use wry::{Rect, WebView, WebViewBuilder};
+
+use crate::adblock::AdBlockEngine;
+use crate::chrome::render_shell_document;
+use crate::games::GameLibrary;
+use crate::motion::{benchmark_120fps, MotionState, TARGET_FRAME_TIME};
+use crate::state::{classify_omnibox, BrowserState, HandMode, OmniboxAction, HOME_URL};
+
+const DOCK_BASE_HEIGHT: f64 = 122.0;
+const DOCK_TABS_EXTRA: f64 = 56.0;
+
+#[derive(Debug)]
+enum UserEvent {
+    Ipc(String),
+    GameIpc(u64, String),
+    TitleChanged(u64, String),
+    Navigated(u64, String),
+    AdblockSynced(String),
+    AdblockBlocked,
+    GameAdded(String),
+    CrawlFinished(String),
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("cairn-browser");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".local/share/cairn-browser");
+    }
+    PathBuf::from(".cairn-browser")
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if !args.is_empty() {
+        match run_cli(&args) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Err(e) = run_browser() {
+        eprintln!("fatal: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(args: &[String]) -> Result<bool, String> {
+    let data_dir = default_data_dir();
+    let _ = fs::create_dir_all(&data_dir);
+    let adblock_path = data_dir.join("adblock_cache.txt");
+    let games_path = data_dir.join("games.json");
+    let search_path = data_dir.join("cairn.state");
+
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            println!(
+                "cairn-browser {} — 100% safe Rust beta browser (Cairn Search + 120 FPS + Unified Adblocker + Steam-like Game Mode)\n\n\
+USAGE:\n  \
+  cairn-browser                              Launch native desktop browser\n  \
+  cairn-browser --sync-adblock               Download & merge all 23 open-source adblocker lists\n  \
+  cairn-browser --adblock-check <url>        Test URL against merged adblock rules\n  \
+  cairn-browser --export-adblock-json <file> Export WebKit Content Blocker JSON rules\n  \
+  cairn-browser --add-game <url> [--title T] [--category C]\n  \
+  cairn-browser --list-games                 List saved Game Mode tiles\n  \
+  cairn-browser --search \"<query>\"           Search with embedded Cairn Search\n  \
+  cairn-browser --benchmark-120fps           Benchmark 1,200 spring ticks against 8.33 ms budget\n  \
+  cairn-browser --headless-self-test         Verify all subsystems without opening a window",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(true)
+        }
+        "--sync-adblock" => {
+            let mut ab = AdBlockEngine::new();
+            let _ = ab.load_cache(&adblock_path);
+            println!("Syncing {} open-source adblocker filter lists...", ab.sources.len());
+            let summary = ab.sync_all_sources();
+            ab.save_cache(&adblock_path)?;
+            println!(
+                "Synced {}/{} lists ({} failed).",
+                summary.sources_succeeded, summary.sources_attempted, summary.sources_failed
+            );
+            println!(
+                "Merged unique rules: {} blocked domains | {} exceptions | {} pattern rules | {} cosmetic selectors",
+                summary.total_blocked_domains,
+                summary.total_allow_domains,
+                summary.total_pattern_rules,
+                summary.total_cosmetic_rules
+            );
+            for st in ab.sources.values() {
+                println!("  [{:<14}] {:<36} {}", st.ecosystem, st.name, st.last_status);
+            }
+            Ok(true)
+        }
+        "--adblock-check" => {
+            let url = args
+                .get(1)
+                .ok_or_else(|| "missing URL after --adblock-check".to_string())?;
+            let mut ab = AdBlockEngine::new();
+            let _ = ab.load_cache(&adblock_path);
+            let decision = ab.check_url(url, None);
+            println!(
+                "{} -> blocked={} exception={} rule={}",
+                url,
+                decision.blocked,
+                decision.is_exception,
+                decision.matched_rule.as_deref().unwrap_or("none")
+            );
+            Ok(true)
+        }
+        "--export-adblock-json" => {
+            let out = args
+                .get(1)
+                .ok_or_else(|| "missing output path after --export-adblock-json".to_string())?;
+            let mut ab = AdBlockEngine::new();
+            let _ = ab.load_cache(&adblock_path);
+            let json = ab.export_webkit_content_blocker_json(50_000);
+            fs::write(out, &json).map_err(|e| format!("failed to write {out}: {e}"))?;
+            println!("Exported {} bytes of WebKit content blocker JSON to {out}", json.len());
+            Ok(true)
+        }
+        "--add-game" => {
+            let url = args
+                .get(1)
+                .ok_or_else(|| "missing URL after --add-game".to_string())?;
+            let mut title: Option<String> = None;
+            let mut category = "Custom".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--title" => {
+                        title = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--category" => {
+                        if let Some(c) = args.get(i + 1) {
+                            category = c.clone();
+                        }
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut lib = GameLibrary::load(&games_path);
+            let entry = lib.add_game_from_url(url, title.as_deref(), &category)?;
+            lib.save(&games_path)?;
+            println!(
+                "Added game '{}' ({}) [{}] -> {}",
+                entry.title, entry.domain, entry.category, entry.url
+            );
+            Ok(true)
+        }
+        "--list-games" => {
+            let lib = GameLibrary::load(&games_path);
+            println!("Game Mode Library ({} titles):", lib.games.len());
+            for g in &lib.games {
+                println!(
+                    "  #{} [{}] {} ({}) plays={} fav={}",
+                    g.id, g.category, g.title, g.url, g.play_count, g.favorite
+                );
+            }
+            Ok(true)
+        }
+        "--search" => {
+            let q = args
+                .get(1)
+                .ok_or_else(|| "missing query after --search".to_string())?;
+            let mut engine = CairnEngine::open(&search_path)?;
+            let resp = engine.search(q, 8, true);
+            engine.save()?;
+            println!("{}", CairnEngine::search_response_json(&resp, true).to_pretty_string());
+            Ok(true)
+        }
+        "--benchmark-120fps" => {
+            let report = benchmark_120fps(1200);
+            println!(
+                "{} FPS Spring Motion Benchmark ({} frames, budget 8,333 us):",
+                report.target_fps, report.frames
+            );
+            println!(
+                "  p50={} us | p95={} us | p99={} us | max={} us",
+                report.p50_us, report.p95_us, report.p99_us, report.max_us
+            );
+            println!(
+                "  avg capacity={:.0} FPS | missed 120Hz budget={}/{}",
+                report.avg_fps_capacity, report.missed_budget_frames, report.frames
+            );
+            Ok(true)
+        }
+        "--headless-self-test" => {
+            let mut ab = AdBlockEngine::new();
+            assert!(ab.check_url("https://pagead2.googlesyndication.com/ad.js", Some("site.com")).blocked);
+            assert!(!ab.check_url("https://lichess.org/", Some("lichess.org")).blocked);
+            assert!(ab.sources.len() >= 20);
+            let lib = GameLibrary::with_defaults();
+            assert!(lib.games.len() >= 6);
+            let html = render_shell_document();
+            assert!(html.contains("GAME MODE") && html.contains("data-theme=\"dark\"") && html.contains("120 FPS"));
+            let bench = benchmark_120fps(360);
+            assert_eq!(bench.missed_budget_frames, 0);
+            let mut st = BrowserState::new(data_dir);
+            let t2 = st.open_tab("https://play2048.co/", "2048");
+            assert!(st.close_tab(t2));
+            println!(
+                "PASS headless-self-test: {} adblock sources ({} seed rules), {} default games, chrome {} bytes, 120Hz capacity {:.0} FPS",
+                ab.sources.len(),
+                ab.total_rules(),
+                lib.games.len(),
+                html.len(),
+                bench.avg_fps_capacity
+            );
+            Ok(true)
+        }
+        other => Err(format!("unknown argument '{other}'. Run 'cairn-browser --help'.")),
+    }
+}
+
+fn run_browser() -> Result<(), String> {
+    let data_dir = default_data_dir();
+    let _ = fs::create_dir_all(&data_dir);
+    let prefs_path = data_dir.join("prefs.json");
+    let games_path = data_dir.join("games.json");
+    let adblock_path = data_dir.join("adblock_cache.txt");
+    let search_path = data_dir.join("cairn.state");
+
+    let mut browser_state = BrowserState::new(data_dir.clone());
+    browser_state.load_prefs(&prefs_path);
+    let games = Arc::new(Mutex::new(GameLibrary::load(&games_path)));
+
+    let mut ab_init = AdBlockEngine::new();
+    let _ = ab_init.load_cache(&adblock_path);
+    let adblock = Arc::new(Mutex::new(ab_init));
+
+    let search_engine = Arc::new(Mutex::new(
+        CairnEngine::open(&search_path).unwrap_or_else(|_| CairnEngine::new(Some(search_path.clone()))),
+    ));
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("Cairn Browser")
+        .with_inner_size(LogicalSize::new(1240.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(390.0, 620.0))
+        .build(&event_loop)
+        .map_err(|e| format!("failed to create window: {e}"))?;
+
+    let initial_size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let shell_html = render_shell_document();
+
+    let shell_proxy = proxy.clone();
+    let shell_webview = WebViewBuilder::new()
+        .with_custom_protocol("cairn".to_string(), move |_id, request| {
+            let uri = request.uri().to_string();
+            let body = if uri.contains("shell") || uri.contains("home") || uri.contains("games") || uri.ends_with('/') {
+                shell_html.as_bytes().to_vec()
+            } else {
+                b"Not found".to_vec()
+            };
+            Response::builder()
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(body.into())
+                .unwrap()
+        })
+        .with_ipc_handler(move |req| {
+            let _ = shell_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
+        })
+        .with_url("cairn://localhost/shell")
+        .with_bounds(Rect {
+            position: Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            size: Size::Logical(WrySize::new(initial_size.width, initial_size.height)),
+        })
+        .build_as_child(&window)
+        .map_err(|e| format!("failed to create shell webview: {e}"))?;
+
+    let mut content_views: HashMap<u64, WebView> = HashMap::new();
+    let mut motion = MotionState::new(browser_state.theme == state::Theme::PureLight);
+    let mut tab_drawer_open = false;
+    let mut sheet_open = false;
+    let mut last_frame = Instant::now();
+    let mut last_dock_h = initial_size.height;
+
+    let push_state = |wv: &WebView,
+                      bs: &BrowserState,
+                      gl: &Arc<Mutex<GameLibrary>>,
+                      ab: &Arc<Mutex<AdBlockEngine>>,
+                      se: &Arc<Mutex<CairnEngine>>,
+                      tab_drawer_open: bool| {
+        let mut root = Json::object();
+        root.insert("theme", Json::String(bs.theme.as_str().to_string()));
+        root.insert("hand_mode", Json::String(bs.hand_mode.as_str().to_string()));
+        root.insert("smooth_120fps", Json::Bool(bs.smooth_120fps));
+        root.insert("fullscreen", Json::Bool(bs.fullscreen));
+        root.insert("game_mode", Json::Bool(bs.game_mode_open));
+        root.insert("compact_dock", Json::Bool(!bs.active().is_internal() && !bs.game_mode_open));
+        root.insert("tab_drawer_open", Json::Bool(tab_drawer_open));
+        root.insert("tabs", bs.tabs_json());
+        root.insert(
+            "recent_searches",
+            Json::Array(
+                bs.recent_searches
+                    .iter()
+                    .map(|s| Json::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        {
+            let g = gl.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(arr) = g.to_json().get("games") {
+                root.insert("games", arr.clone());
+            }
+        }
+        {
+            let a = ab.lock().unwrap_or_else(|e| e.into_inner());
+            root.insert("adblock", a.stats_json());
+        }
+        {
+            let s = se.lock().unwrap_or_else(|e| e.into_inner());
+            root.insert("search", s.stats_json());
+        }
+        let js = format!("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__({});", root.to_json_string());
+        let _ = wv.evaluate_script(&js);
+    };
+
+    let apply_layout = |win: &tao::window::Window,
+                        shell: &WebView,
+                        views: &HashMap<u64, WebView>,
+                        bs: &BrowserState,
+                        dock_h: f64,
+                        is_sheet_open: bool| {
+        let size = win.inner_size().to_logical::<f64>(win.scale_factor());
+        let w = size.width.max(100.0);
+        let h = size.height.max(100.0);
+        let active_id = bs.active().id;
+        let show_web = !bs.active().is_internal() && !bs.game_mode_open && !is_sheet_open;
+
+        if bs.fullscreen && !bs.active().is_internal() && !bs.game_mode_open {
+            // Game / Web Fullscreen: active tab fills entire screen; tiny overlay strip stays clickable.
+            let _ = shell.set_bounds(Rect {
+                position: Position::Logical(LogicalPosition::new(w - 220.0, h - 54.0)),
+                size: Size::Logical(WrySize::new(220.0, 54.0)),
+            });
+            for (&id, view) in views {
+                let _ = view.set_visible(id == active_id);
+                if id == active_id {
+                    let _ = view.set_bounds(Rect {
+                        position: Position::Logical(LogicalPosition::new(0.0, 0.0)),
+                        size: Size::Logical(WrySize::new(w, h)),
+                    });
+                }
+            }
+        } else if show_web {
+            let clamped_dock = dock_h.clamp(DOCK_BASE_HEIGHT, h * 0.6);
+            let web_h = (h - clamped_dock).max(1.0);
+            let _ = shell.set_bounds(Rect {
+                position: Position::Logical(LogicalPosition::new(0.0, web_h)),
+                size: Size::Logical(WrySize::new(w, clamped_dock)),
+            });
+            for (&id, view) in views {
+                let _ = view.set_visible(id == active_id);
+                if id == active_id {
+                    let _ = view.set_bounds(Rect {
+                        position: Position::Logical(LogicalPosition::new(0.0, 0.0)),
+                        size: Size::Logical(WrySize::new(w, web_h)),
+                    });
+                }
+            }
+        } else {
+            for view in views.values() {
+                let _ = view.set_visible(false);
+            }
+            let _ = shell.set_bounds(Rect {
+                position: Position::Logical(LogicalPosition::new(0.0, 0.0)),
+                size: Size::Logical(WrySize::new(w, h)),
+            });
+        }
+    };
+
+    let ensure_content_view = |views: &mut HashMap<u64, WebView>,
+                               tab_id: u64,
+                               url: &str,
+                               win: &tao::window::Window,
+                               ab: &Arc<Mutex<AdBlockEngine>>,
+                               px: &tao::event_loop::EventLoopProxy<UserEvent>| {
+        if let Some(existing) = views.get(&tab_id) {
+            let _ = existing.load_url(url);
+            return;
+        }
+        let host = ParsedUrl::parse(url).ok().map(|u| u.host).unwrap_or_default();
+        let (cosmetic_css, blocked_json, allow_json, ab_on) = {
+            let guard = ab.lock().unwrap_or_else(|e| e.into_inner());
+            let (b, a) = guard.compact_domains_json(8_000);
+            (guard.cosmetic_css_for_host(&host), b, a, guard.enabled)
+        };
+        let init_js = build_page_injection_js(&cosmetic_css, &blocked_json, &allow_json, ab_on);
+
+        let nav_ab = Arc::clone(ab);
+        let nav_px = px.clone();
+        let nav_host = host.clone();
+        let title_px = px.clone();
+        let ipc_px = px.clone();
+
+        let builder = WebViewBuilder::new()
+            .with_url(url)
+            .with_initialization_script(&init_js)
+            .with_navigation_handler(move |target_url| {
+                if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                    let decision = nav_ab
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .check_url(&target_url, Some(&nav_host));
+                    if decision.blocked {
+                        let _ = nav_px.send_event(UserEvent::AdblockBlocked);
+                        return false;
+                    }
+                    let _ = nav_px.send_event(UserEvent::Navigated(tab_id, target_url));
+                }
+                true
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_px.send_event(UserEvent::TitleChanged(tab_id, title));
+            })
+            .with_ipc_handler(move |req| {
+                let _ = ipc_px.send_event(UserEvent::GameIpc(tab_id, req.body().to_string()));
+            });
+
+        if let Ok(wv) = builder.build_as_child(win) {
+            #[cfg(target_os = "linux")]
+            attach_webkit_cosmetic_stylesheet(&wv, &cosmetic_css, ab_on);
+            views.insert(tab_id, wv);
+        }
+    };
+
+    event_loop.run(move |event, _, control_flow| {
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                let _ = browser_state.save_prefs(&prefs_path);
+                let _ = games.lock().unwrap_or_else(|e| e.into_inner()).save(&games_path);
+                let _ = adblock.lock().unwrap_or_else(|e| e.into_inner()).save_cache(&adblock_path);
+                let _ = search_engine.lock().unwrap_or_else(|e| e.into_inner()).save();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+            }
+            Event::UserEvent(user_ev) => match user_ev {
+                UserEvent::TitleChanged(tab_id, title) => {
+                    if let Some(t) = browser_state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        t.title = title;
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                    }
+                }
+                UserEvent::Navigated(tab_id, url) => {
+                    if let Some(t) = browser_state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        t.navigate(url, None);
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                    }
+                }
+                UserEvent::AdblockBlocked => {
+                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                }
+                UserEvent::AdblockSynced(msg) | UserEvent::CrawlFinished(msg) | UserEvent::GameAdded(msg) => {
+                    let js = format!(
+                        "window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});",
+                        Json::String(msg).to_json_string()
+                    );
+                    let _ = shell_webview.evaluate_script(&js);
+                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                }
+                UserEvent::GameIpc(_tab_id, raw) => {
+                    if let Ok(msg) = Json::parse(&raw) {
+                        match msg.get("type").and_then(Json::as_str) {
+                            Some("toggle_fullscreen") => {
+                                browser_state.fullscreen = !browser_state.fullscreen;
+                                window.set_fullscreen(if browser_state.fullscreen {
+                                    Some(Fullscreen::Borderless(None))
+                                } else {
+                                    None
+                                });
+                                motion.fullscreen_blend.set_target(if browser_state.fullscreen { 1.0 } else { 0.0 });
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                            Some("exit_fullscreen") if browser_state.fullscreen => {
+                                browser_state.fullscreen = false;
+                                window.set_fullscreen(None);
+                                motion.fullscreen_blend.set_target(0.0);
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                            Some("ad_blocked") => {
+                                if let Some(host) = msg.get("host").and_then(Json::as_str) {
+                                    let mut guard = adblock.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.blocked_count = guard.blocked_count.saturating_add(1);
+                                    if !host.is_empty() && guard.recent_blocked_hosts.len() < 200 {
+                                        *guard.recent_blocked_hosts.entry(host.to_string()).or_insert(0) += 1;
+                                    }
+                                }
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                UserEvent::Ipc(raw) => {
+                    let Ok(msg) = Json::parse(&raw) else { return };
+                    let kind = msg.get("type").and_then(Json::as_str).unwrap_or("");
+                    match kind {
+                        "ready" => {
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                        }
+                        "omnibox" => {
+                            let val = msg.get("value").and_then(Json::as_str).unwrap_or("");
+                            match classify_omnibox(val) {
+                                OmniboxAction::Internal(target) => {
+                                    browser_state.game_mode_open = target == state::GAMES_URL;
+                                    browser_state.active_mut().navigate(target.to_string(), Some("Cairn Home".to_string()));
+                                }
+                                OmniboxAction::Navigate(url) => {
+                                    browser_state.game_mode_open = false;
+                                    let tab_id = browser_state.active().id;
+                                    browser_state.active_mut().navigate(url.clone(), Some(url.clone()));
+                                    ensure_content_view(&mut content_views, tab_id, &url, &window, &adblock, &proxy);
+                                }
+                                OmniboxAction::Search(q) => {
+                                    browser_state.game_mode_open = false;
+                                    browser_state.push_recent_search(&q);
+                                    browser_state.active_mut().navigate(HOME_URL.to_string(), Some(format!("Search: {q}")));
+                                    let resp_json = {
+                                        let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
+                                        let resp = eng.search(&q, 12, true);
+                                        let _ = eng.save();
+                                        CairnEngine::search_response_json(&resp, true).to_json_string()
+                                    };
+                                    let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({resp_json});");
+                                    let _ = shell_webview.evaluate_script(&js);
+                                }
+                            }
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "search_click" => {
+                            if let (Some(qid), Some(did), Some(url)) = (
+                                msg.get("query_id").and_then(Json::as_u64),
+                                msg.get("doc_id").and_then(Json::as_u64),
+                                msg.get("url").and_then(Json::as_str),
+                            ) {
+                                let dwell = msg.get("dwell_secs").and_then(Json::as_f64).unwrap_or(10.0).max(0.0);
+                                {
+                                    let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = eng.record_click(qid, did as u32, dwell);
+                                    let _ = eng.save();
+                                }
+                                let tab_id = browser_state.active().id;
+                                browser_state.active_mut().navigate(url.to_string(), Some(url.to_string()));
+                                ensure_content_view(&mut content_views, tab_id, url, &window, &adblock, &proxy);
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "search_rate" => {
+                            if let (Some(did), Some(rating)) = (
+                                msg.get("doc_id").and_then(Json::as_u64),
+                                msg.get("rating").and_then(Json::as_i64),
+                            ) {
+                                let qid = msg.get("query_id").and_then(Json::as_u64);
+                                let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = eng.record_rating(qid, did as u32, if rating >= 0 { 1 } else { -1 });
+                                let _ = eng.save();
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "new_tab" => {
+                            browser_state.game_mode_open = false;
+                            browser_state.open_tab(HOME_URL, "Cairn Home");
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "switch_tab" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                browser_state.game_mode_open = false;
+                                browser_state.switch_tab(id);
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "close_tab" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                if browser_state.close_tab(id) {
+                                    content_views.remove(&id);
+                                }
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "go_back" => {
+                            if let Some(url) = browser_state.active_mut().go_back() {
+                                let id = browser_state.active().id;
+                                if !url.starts_with("cairn://") {
+                                    ensure_content_view(&mut content_views, id, &url, &window, &adblock, &proxy);
+                                }
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "go_forward" => {
+                            if let Some(url) = browser_state.active_mut().go_forward() {
+                                let id = browser_state.active().id;
+                                if !url.starts_with("cairn://") {
+                                    ensure_content_view(&mut content_views, id, &url, &window, &adblock, &proxy);
+                                }
+                                apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "reload" => {
+                            let id = browser_state.active().id;
+                            if let Some(wv) = content_views.get(&id) {
+                                let _ = wv.reload();
+                            }
+                        }
+                        "tab_drawer" => {
+                            tab_drawer_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                            motion.tab_drawer.set_target(if tab_drawer_open { 1.0 } else { 0.0 });
+                        }
+                        "sheet_open" => {
+                            sheet_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                        }
+                        "toggle_theme" => {
+                            browser_state.theme = browser_state.theme.toggle();
+                            motion.theme_blend.set_target(if browser_state.theme == state::Theme::PureLight { 1.0 } else { 0.0 });
+                            let _ = browser_state.save_prefs(&prefs_path);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "set_hand" => {
+                            if let Some(m) = msg.get("mode").and_then(Json::as_str) {
+                                browser_state.hand_mode = HandMode::parse(m);
+                                let _ = browser_state.save_prefs(&prefs_path);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                            }
+                        }
+                        "toggle_motion" => {
+                            browser_state.smooth_120fps = !browser_state.smooth_120fps;
+                            let _ = browser_state.save_prefs(&prefs_path);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "toggle_game_mode" => {
+                            browser_state.game_mode_open = msg.get("open").and_then(Json::as_bool).unwrap_or(!browser_state.game_mode_open);
+                            motion.game_mode_blend.set_target(if browser_state.game_mode_open { 1.0 } else { 0.0 });
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "add_game" => {
+                            let url = msg.get("url").and_then(Json::as_str).unwrap_or("").to_string();
+                            let title = msg.get("title").and_then(Json::as_str).unwrap_or("").to_string();
+                            let cat = msg.get("category").and_then(Json::as_str).unwrap_or("Custom").to_string();
+                            let gl = Arc::clone(&games);
+                            let gp = games_path.clone();
+                            let px = proxy.clone();
+                            thread::spawn(move || {
+                                let res = {
+                                    let mut lib = gl.lock().unwrap_or_else(|e| e.into_inner());
+                                    let r = lib.add_game_from_url(
+                                        &url,
+                                        if title.is_empty() { None } else { Some(&title) },
+                                        &cat,
+                                    );
+                                    if r.is_ok() {
+                                        let _ = lib.save(&gp);
+                                    }
+                                    r
+                                };
+                                let note = match res {
+                                    Ok(g) => format!("Added game: {}", g.title),
+                                    Err(e) => format!("Could not add game: {e}"),
+                                };
+                                let _ = px.send_event(UserEvent::GameAdded(note));
+                            });
+                        }
+                        "toggle_game_fav" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let mut lib = games.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = lib.toggle_favorite(id);
+                                let _ = lib.save(&games_path);
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "remove_game" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let mut lib = games.lock().unwrap_or_else(|e| e.into_inner());
+                                if lib.remove_game(id) {
+                                    let _ = lib.save(&games_path);
+                                }
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "launch_game" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let fs_req = msg.get("fullscreen").and_then(Json::as_bool).unwrap_or(false);
+                                let launched = {
+                                    let mut lib = games.lock().unwrap_or_else(|e| e.into_inner());
+                                    let g = lib.mark_launched(id);
+                                    let _ = lib.save(&games_path);
+                                    g
+                                };
+                                if let Some(game) = launched {
+                                    browser_state.game_mode_open = false;
+                                    let tab_id = browser_state.open_game_tab(game.id, game.url.clone(), game.title);
+                                    ensure_content_view(&mut content_views, tab_id, &game.url, &window, &adblock, &proxy);
+                                    if fs_req {
+                                        browser_state.fullscreen = true;
+                                        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                        motion.fullscreen_blend.set_target(1.0);
+                                    }
+                                    apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                                }
+                            }
+                        }
+                        "toggle_fullscreen" | "set_fullscreen" => {
+                            browser_state.fullscreen = if kind == "set_fullscreen" {
+                                msg.get("value").and_then(Json::as_bool).unwrap_or(false)
+                            } else {
+                                !browser_state.fullscreen
+                            };
+                            window.set_fullscreen(if browser_state.fullscreen {
+                                Some(Fullscreen::Borderless(None))
+                            } else {
+                                None
+                            });
+                            motion.fullscreen_blend.set_target(if browser_state.fullscreen { 1.0 } else { 0.0 });
+                            apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "adblock_toggle" => {
+                            {
+                                let mut ab = adblock.lock().unwrap_or_else(|e| e.into_inner());
+                                ab.enabled = !ab.enabled;
+                                let _ = ab.save_cache(&adblock_path);
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "adblock_toggle_source" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_str) {
+                                let mut ab = adblock.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(src) = ab.sources.get_mut(id) {
+                                    src.enabled = !src.enabled;
+                                }
+                                let _ = ab.save_cache(&adblock_path);
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "adblock_add_rule" => {
+                            if let Some(rule) = msg.get("rule").and_then(Json::as_str) {
+                                let mut ab = adblock.lock().unwrap_or_else(|e| e.into_inner());
+                                ab.add_custom_rule(rule);
+                                let _ = ab.save_cache(&adblock_path);
+                            }
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        "adblock_sync" => {
+                            let ab_arc = Arc::clone(&adblock);
+                            let ap = adblock_path.clone();
+                            let px = proxy.clone();
+                            thread::spawn(move || {
+                                let mut ab = ab_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                let summary = ab.sync_all_sources();
+                                let _ = ab.save_cache(&ap);
+                                let msg = format!(
+                                    "Synced {}/{} filter lists — {} unique rules active.",
+                                    summary.sources_succeeded,
+                                    summary.sources_attempted,
+                                    ab.total_rules()
+                                );
+                                let _ = px.send_event(UserEvent::AdblockSynced(msg));
+                            });
+                        }
+                        "crawl" => {
+                            if let Some(raw_url) = msg.get("url").and_then(Json::as_str) {
+                                let url = raw_url.to_string();
+                                let se = Arc::clone(&search_engine);
+                                let px = proxy.clone();
+                                thread::spawn(move || {
+                                    let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                    let rep = eng.crawl(&[url], &CrawlConfig::default());
+                                    let _ = eng.save();
+                                    let _ = px.send_event(UserEvent::CrawlFinished(format!(
+                                        "Crawled {} pages ({} total indexed).",
+                                        rep.pages_indexed,
+                                        eng.index.doc_count()
+                                    )));
+                                });
+                            }
+                        }
+                        "seed_demo" => {
+                            let se = Arc::clone(&search_engine);
+                            let px = proxy.clone();
+                            thread::spawn(move || {
+                                let msg = match start_demo_site() {
+                                    Ok(site) => {
+                                        let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                        let cfg = CrawlConfig {
+                                            max_pages: 30,
+                                            max_depth: 3,
+                                            threads: 4,
+                                            politeness_delay: Duration::from_millis(2),
+                                            ..CrawlConfig::default()
+                                        };
+                                        let rep = eng.crawl(std::slice::from_ref(&site.base_url), &cfg);
+                                        let _ = eng.save();
+                                        format!("Loaded demo web index: {} pages indexed.", rep.pages_indexed)
+                                    }
+                                    Err(e) => format!("Demo crawl error: {e}"),
+                                };
+                                let _ = px.send_event(UserEvent::CrawlFinished(msg));
+                            });
+                        }
+                        "reset_learning" => {
+                            let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
+                            eng.reset_learning();
+                            let _ = eng.save();
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, tab_drawer_open);
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            Event::MainEventsCleared => {
+                let now = Instant::now();
+                let dt = now.duration_since(last_frame).as_secs_f64();
+                last_frame = now;
+                if motion.any_active() {
+                    motion.step_all(dt);
+                    let dock_h = DOCK_BASE_HEIGHT + motion.tab_drawer.value * DOCK_TABS_EXTRA;
+                    if (dock_h - last_dock_h).abs() > 0.25 {
+                        last_dock_h = dock_h;
+                        apply_layout(&window, &shell_webview, &content_views, &browser_state, dock_h, sheet_open);
+                    }
+                    *control_flow = ControlFlow::WaitUntil(Instant::now() + TARGET_FRAME_TIME);
+                } else {
+                    *control_flow = ControlFlow::Wait;
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn build_page_injection_js(
+    cosmetic_css: &str,
+    blocked_domains_json: &str,
+    allow_domains_json: &str,
+    enabled: bool,
+) -> String {
+    let css_json = Json::String(cosmetic_css.to_string()).to_json_string();
+    format!(
+        r#"(function(){{
+  const abEnabled = {enabled};
+  const css = {css_json};
+  if (abEnabled && css) {{
+    const apply = () => {{
+      if (document.getElementById('__cairn_ab_style__')) return;
+      const st = document.createElement('style');
+      st.id = '__cairn_ab_style__';
+      st.textContent = css;
+      (document.head || document.documentElement).appendChild(st);
+    }};
+    if (document.documentElement) apply();
+    else document.addEventListener('DOMContentLoaded', apply, {{once: true}});
+  }}
+  if (abEnabled) {{
+    const blocked = new Set({blocked_domains_json});
+    const allowed = new Set({allow_domains_json});
+    const hostMatch = (urlStr) => {{
+      try {{
+        const h = new URL(urlStr, location.href).hostname.toLowerCase();
+        let cur = h;
+        while (cur) {{
+          if (allowed.has(cur)) return null;
+          if (blocked.has(cur)) return cur;
+          const idx = cur.indexOf('.');
+          if (idx === -1) break;
+          cur = cur.slice(idx + 1);
+        }}
+      }} catch (_) {{}}
+      return null;
+    }};
+    const notify = (h) => {{
+      try {{ window.ipc && window.ipc.postMessage(JSON.stringify({{type:'ad_blocked', host: h}})); }} catch (_) {{}}
+    }};
+    const origFetch = window.fetch;
+    if (origFetch) {{
+      window.fetch = function(input, init) {{
+        const u = (typeof input === 'string') ? input : (input && input.url);
+        const hit = u ? hostMatch(u) : null;
+        if (hit) {{ notify(hit); return Promise.resolve(new Response('', {{status: 204}})); }}
+        return origFetch.call(this, input, init);
+      }};
+    }}
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url) {{
+      const hit = url ? hostMatch(url) : null;
+      if (hit) {{ notify(hit); return origOpen.call(this, method, 'data:text/plain,', false); }}
+      return origOpen.apply(this, arguments);
+    }};
+    if (navigator.sendBeacon) {{
+      const origBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function(url, data) {{
+        const hit = url ? hostMatch(url) : null;
+        if (hit) {{ notify(hit); return true; }}
+        return origBeacon(url, data);
+      }};
+    }}
+  }}
+  window.addEventListener('keydown', (e) => {{
+    if (e.key === 'F11') {{
+      e.preventDefault();
+      window.ipc && window.ipc.postMessage(JSON.stringify({{type:'toggle_fullscreen'}}));
+    }} else if (e.key === 'Escape') {{
+      window.ipc && window.ipc.postMessage(JSON.stringify({{type:'exit_fullscreen'}}));
+    }}
+  }}, true);
+}})();"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn attach_webkit_cosmetic_stylesheet(wv: &WebView, cosmetic_css: &str, enabled: bool) {
+    use webkit2gtk::{
+        UserContentInjectedFrames, UserContentManagerExt, UserStyleLevel, UserStyleSheet,
+        WebViewExt,
+    };
+    use wry::WebViewExtUnix;
+
+    if !enabled || cosmetic_css.is_empty() {
+        return;
+    }
+    let gtk_wv = wv.webview();
+    if let Some(ucm) = gtk_wv.user_content_manager() {
+        let sheet = UserStyleSheet::new(
+            cosmetic_css,
+            UserContentInjectedFrames::AllFrames,
+            UserStyleLevel::User,
+            &[],
+            &[],
+        );
+        ucm.add_style_sheet(&sheet);
+    }
+}

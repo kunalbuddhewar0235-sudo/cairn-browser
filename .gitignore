@@ -1,0 +1,7 @@
+/target
+.cairn-browser
+*.tmp
+*.state
+adblock_cache.txt
+games.json
+prefs.json
