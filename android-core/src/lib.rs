@@ -1,0 +1,888 @@
+//! Android JNI core for Cairn Browser v0.2.0.
+//!
+//! Directly reuses the exact pure-Rust desktop modules (`adblock`, `chrome`,
+//! `engines`, `games`, `motion`, `state`) alongside `cairn-search` v0.2.0
+//! (post-quantum `rustls`, WAL compaction, XML sitemaps, 304 conditional GET,
+//! BK-tree autocomplete, instant answers, and URL safety guards).
+
+#[allow(dead_code)]
+#[path = "../../src/adblock.rs"]
+mod adblock;
+#[path = "../../src/chrome.rs"]
+mod chrome;
+#[path = "../../src/engines.rs"]
+mod engines;
+#[path = "../../src/games.rs"]
+mod games;
+#[path = "../../src/state.rs"]
+mod state;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use cairn_search::crawler::CrawlConfig;
+use cairn_search::demo::start_demo_site;
+use cairn_search::engine::{tls_backend_name, CairnEngine};
+use cairn_search::inspect_url_safety;
+use cairn_search::json::Json;
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+
+use crate::adblock::AdBlockEngine;
+use crate::chrome::render_shell_document;
+use crate::engines::SearchEngineRegistry;
+use crate::games::GameLibrary;
+use crate::state::{
+    apply_navigation_safety, classify_omnibox, BrowserState, HandMode, OmniboxAction, HOME_URL,
+};
+
+struct AppCore {
+    prefs_path: PathBuf,
+    games_path: PathBuf,
+    engines_path: PathBuf,
+    adblock_path: PathBuf,
+    browser_state: BrowserState,
+    games: GameLibrary,
+    engines: SearchEngineRegistry,
+    adblock: AdBlockEngine,
+    search_engine: CairnEngine,
+    tab_drawer_open: bool,
+    suggest_open: bool,
+    sheet_open: bool,
+}
+
+static CORE: OnceLock<Mutex<AppCore>> = OnceLock::new();
+
+impl AppCore {
+    fn open(data_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let prefs_path = data_dir.join("prefs.json");
+        let games_path = data_dir.join("games.json");
+        let engines_path = data_dir.join("engines.json");
+        let adblock_path = data_dir.join("adblock_cache.txt");
+        let search_path = data_dir.join("cairn.state");
+
+        let mut browser_state = BrowserState::new(data_dir);
+        browser_state.load_prefs(&prefs_path);
+        let games = GameLibrary::load(&games_path);
+        let engines = SearchEngineRegistry::load(&engines_path);
+        let mut adblock = AdBlockEngine::new();
+        let _ = adblock.load_cache(&adblock_path);
+        let search_engine = CairnEngine::open(&search_path)
+            .unwrap_or_else(|_| CairnEngine::new(Some(search_path)));
+
+        Self {
+            prefs_path,
+            games_path,
+            engines_path,
+            adblock_path,
+            browser_state,
+            games,
+            engines,
+            adblock,
+            search_engine,
+            tab_drawer_open: false,
+            suggest_open: false,
+            sheet_open: false,
+        }
+    }
+
+    fn state_json(&self) -> Json {
+        let mut root = Json::object();
+        root.insert("theme", Json::String(self.browser_state.theme.as_str().to_string()));
+        root.insert("hand_mode", Json::String(self.browser_state.hand_mode.as_str().to_string()));
+        root.insert("smooth_120fps", Json::Bool(self.browser_state.smooth_120fps));
+        root.insert("https_only", Json::Bool(self.browser_state.https_only));
+        root.insert("strip_tracking", Json::Bool(self.browser_state.strip_tracking));
+        root.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
+        root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
+        root.insert("engines", self.engines.to_json());
+        root.insert("fullscreen", Json::Bool(self.browser_state.fullscreen));
+        root.insert("game_mode", Json::Bool(self.browser_state.game_mode_open));
+        root.insert(
+            "compact_dock",
+            Json::Bool(!self.browser_state.active().is_internal() && !self.browser_state.game_mode_open),
+        );
+        root.insert("tab_drawer_open", Json::Bool(self.tab_drawer_open));
+        root.insert("tabs", self.browser_state.tabs_json());
+        root.insert(
+            "recent_searches",
+            Json::Array(
+                self.browser_state
+                    .recent_searches
+                    .iter()
+                    .map(|s| Json::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        if let Some(arr) = self.games.to_json().get("games") {
+            root.insert("games", arr.clone());
+        }
+        root.insert("adblock", self.adblock.stats_json());
+        root.insert("search", self.search_engine.stats_json());
+        root
+    }
+
+    fn save_all(&self) {
+        let _ = self.browser_state.save_prefs(&self.prefs_path);
+        let _ = self.games.save(&self.games_path);
+        let _ = self.engines.save(&self.engines_path);
+        let _ = self.adblock.save_cache(&self.adblock_path);
+        let _ = self.search_engine.save();
+    }
+
+    fn layout_action(&self) -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("layout".to_string()));
+        let active = self.browser_state.active();
+        let show_web = !active.is_internal() && !self.browser_state.game_mode_open && !self.sheet_open;
+        o.insert("show_web", Json::Bool(show_web));
+        o.insert("active_tab_id", Json::Number(active.id as f64));
+        o.insert("fullscreen", Json::Bool(self.browser_state.fullscreen));
+        o.insert("tab_drawer_open", Json::Bool(self.tab_drawer_open));
+        o.insert("suggest_open", Json::Bool(self.suggest_open));
+        o.insert("theme", Json::String(self.browser_state.theme.as_str().to_string()));
+        o.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
+        o.insert("is_private", Json::Bool(active.is_private));
+        o
+    }
+
+    fn push_state_action(&self) -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("state".to_string()));
+        o.insert("data", self.state_json());
+        o
+    }
+
+    fn warn_action(msg: String) -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("warn".to_string()));
+        o.insert("message", Json::String(msg));
+        o
+    }
+
+    fn status_action(msg: String) -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("status".to_string()));
+        o.insert("message", Json::String(msg));
+        o
+    }
+
+    fn open_url_action(tab_id: u64, url: String, is_private: bool) -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("open_url".to_string()));
+        o.insert("tab_id", Json::Number(tab_id as f64));
+        o.insert("url", Json::String(url));
+        o.insert("is_private", Json::Bool(is_private));
+        o
+    }
+
+    fn handle_ipc(&mut self, raw: &str) -> Vec<Json> {
+        let Ok(msg) = Json::parse(raw) else {
+            return Vec::new();
+        };
+        let kind = msg.get("type").and_then(Json::as_str).unwrap_or("");
+        let mut ops = Vec::new();
+
+        match kind {
+            "ready" => {
+                ops.push(self.push_state_action());
+                ops.push(self.layout_action());
+            }
+            "suggest_open" => {
+                self.suggest_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                ops.push(self.layout_action());
+            }
+            "suggest" => {
+                let target = msg.get("target").and_then(Json::as_str).unwrap_or("omni");
+                let query = msg.get("query").and_then(Json::as_str).unwrap_or("");
+                let resp = self.search_engine.autocomplete(query, 6);
+                let mut payload = Json::object();
+                payload.insert("target", Json::String(target.to_string()));
+                payload.insert("query", Json::String(query.to_string()));
+                if let Some(a) = resp.instant_answer {
+                    let mut ao = Json::object();
+                    ao.insert("kind", Json::String(a.kind.to_string()));
+                    ao.insert("expression", Json::String(a.expression));
+                    ao.insert("result", Json::String(a.result));
+                    payload.insert("instant_answer", ao);
+                }
+                payload.insert(
+                    "suggestions",
+                    Json::Array(resp.suggestions.into_iter().map(Json::String).collect()),
+                );
+                let mut op = Json::object();
+                op.insert("op", Json::String("suggest".to_string()));
+                op.insert("data", payload);
+                ops.push(op);
+            }
+            "omnibox" => {
+                let val = msg.get("value").and_then(Json::as_str).unwrap_or("");
+                self.suggest_open = false;
+                match classify_omnibox(val) {
+                    OmniboxAction::Blocked(reason) => ops.push(Self::warn_action(reason)),
+                    OmniboxAction::Internal(target) => {
+                        self.browser_state.game_mode_open = target == state::GAMES_URL;
+                        self.browser_state
+                            .active_mut()
+                            .navigate(target.to_string(), Some("Cairn Home".to_string()));
+                    }
+                    OmniboxAction::Navigate(raw_url) => {
+                        match apply_navigation_safety(
+                            &raw_url,
+                            self.browser_state.https_only,
+                            self.browser_state.strip_tracking,
+                        ) {
+                            Ok((safe_url, warn)) => {
+                                if let Some(w) = warn {
+                                    ops.push(Self::warn_action(w));
+                                }
+                                self.browser_state.game_mode_open = false;
+                                let tab = self.browser_state.active_mut();
+                                let tab_id = tab.id;
+                                let is_priv = tab.is_private;
+                                tab.navigate(safe_url.clone(), Some(safe_url.clone()));
+                                ops.push(Self::open_url_action(tab_id, safe_url, is_priv));
+                            }
+                            Err(e) => ops.push(Self::warn_action(e)),
+                        }
+                    }
+                    OmniboxAction::Search(q) => {
+                        self.browser_state.game_mode_open = false;
+                        let (dest_url, title, is_cairn, stripped_q) = {
+                            let (eng_entry, stripped) = self.engines.resolve_query(&q);
+                            if eng_entry.is_cairn {
+                                (None, format!("Search: {stripped}"), true, stripped.to_string())
+                            } else {
+                                (
+                                    eng_entry.build_url(stripped),
+                                    format!("{}: {stripped}", eng_entry.name),
+                                    false,
+                                    stripped.to_string(),
+                                )
+                            }
+                        };
+                        self.browser_state.push_recent_search(&q);
+                        if is_cairn {
+                            self.browser_state
+                                .active_mut()
+                                .navigate(HOME_URL.to_string(), Some(title));
+                            let resp = self.search_engine.search(&stripped_q, 12, true);
+                            let mut op = Json::object();
+                            op.insert("op", Json::String("search_results".to_string()));
+                            op.insert("data", CairnEngine::search_response_json(&resp, true));
+                            ops.push(op);
+                        } else if let Some(raw_dest) = dest_url {
+                            match apply_navigation_safety(
+                                &raw_dest,
+                                self.browser_state.https_only,
+                                self.browser_state.strip_tracking,
+                            ) {
+                                Ok((safe_url, warn)) => {
+                                    if let Some(w) = warn {
+                                        ops.push(Self::warn_action(w));
+                                    }
+                                    let tab = self.browser_state.active_mut();
+                                    let tab_id = tab.id;
+                                    let is_priv = tab.is_private;
+                                    tab.navigate(safe_url.clone(), Some(title));
+                                    ops.push(Self::open_url_action(tab_id, safe_url, is_priv));
+                                }
+                                Err(e) => ops.push(Self::warn_action(e)),
+                            }
+                        }
+                    }
+                }
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "search_click" => {
+                if let (Some(qid), Some(did), Some(url)) = (
+                    msg.get("query_id").and_then(Json::as_u64),
+                    msg.get("doc_id").and_then(Json::as_u64),
+                    msg.get("url").and_then(Json::as_str),
+                ) {
+                    match apply_navigation_safety(
+                        url,
+                        self.browser_state.https_only,
+                        self.browser_state.strip_tracking,
+                    ) {
+                        Ok((safe_url, warn)) => {
+                            if let Some(w) = warn {
+                                ops.push(Self::warn_action(w));
+                            }
+                            let dwell = msg
+                                .get("dwell_secs")
+                                .and_then(Json::as_f64)
+                                .unwrap_or(10.0)
+                                .max(0.0);
+                            let _ = self.search_engine.record_click(qid, did as u32, dwell);
+                            let tab = self.browser_state.active_mut();
+                            let tab_id = tab.id;
+                            let is_priv = tab.is_private;
+                            tab.navigate(safe_url.clone(), Some(safe_url.clone()));
+                            ops.push(Self::open_url_action(tab_id, safe_url, is_priv));
+                            ops.push(self.layout_action());
+                            ops.push(self.push_state_action());
+                        }
+                        Err(e) => ops.push(Self::warn_action(e)),
+                    }
+                }
+            }
+            "search_rate" => {
+                if let (Some(did), Some(rating)) = (
+                    msg.get("doc_id").and_then(Json::as_u64),
+                    msg.get("rating").and_then(Json::as_i64),
+                ) {
+                    let qid = msg.get("query_id").and_then(Json::as_u64);
+                    let _ = self
+                        .search_engine
+                        .record_rating(qid, did as u32, if rating >= 0 { 1 } else { -1 });
+                }
+                ops.push(self.push_state_action());
+            }
+            "set_search_engine" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_str)
+                    && self.engines.set_default(id)
+                {
+                    let _ = self.engines.save(&self.engines_path);
+                    ops.push(Self::status_action(format!(
+                        "Default search engine: {}",
+                        self.engines.active().name
+                    )));
+                }
+                ops.push(self.push_state_action());
+            }
+            "add_search_engine" => {
+                let name = msg.get("name").and_then(Json::as_str).unwrap_or("");
+                let bang = msg.get("bang").and_then(Json::as_str).unwrap_or("");
+                let tpl = msg.get("url_template").and_then(Json::as_str).unwrap_or("");
+                let note = match self.engines.add_custom(name, bang, tpl) {
+                    Ok(e) => {
+                        let _ = self.engines.save(&self.engines_path);
+                        format!("Added search engine '{}' (!{})", e.name, e.bang)
+                    }
+                    Err(err) => format!("Could not add engine: {err}"),
+                };
+                ops.push(Self::status_action(note));
+                ops.push(self.push_state_action());
+            }
+            "remove_search_engine" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_str)
+                    && self.engines.remove_custom(id)
+                {
+                    let _ = self.engines.save(&self.engines_path);
+                }
+                ops.push(self.push_state_action());
+            }
+            "new_tab" => {
+                self.browser_state.game_mode_open = false;
+                self.browser_state.open_tab(HOME_URL, "Cairn Home");
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "new_private_tab" => {
+                self.browser_state.game_mode_open = false;
+                self.browser_state.open_private_tab();
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "switch_tab" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    self.browser_state.game_mode_open = false;
+                    self.browser_state.switch_tab(id);
+                    ops.push(self.layout_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "close_tab" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    if self.browser_state.close_tab(id) {
+                        let mut o = Json::object();
+                        o.insert("op", Json::String("close_tab".to_string()));
+                        o.insert("tab_id", Json::Number(id as f64));
+                        ops.push(o);
+                    }
+                    ops.push(self.layout_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "go_back" => {
+                if let Some(url) = self.browser_state.active_mut().go_back() {
+                    let tab_id = self.browser_state.active().id;
+                    let is_priv = self.browser_state.active().is_private;
+                    if !url.starts_with("cairn://") {
+                        ops.push(Self::open_url_action(tab_id, url, is_priv));
+                    }
+                    ops.push(self.layout_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "go_forward" => {
+                if let Some(url) = self.browser_state.active_mut().go_forward() {
+                    let tab_id = self.browser_state.active().id;
+                    let is_priv = self.browser_state.active().is_private;
+                    if !url.starts_with("cairn://") {
+                        ops.push(Self::open_url_action(tab_id, url, is_priv));
+                    }
+                    ops.push(self.layout_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "reload" => {
+                let mut o = Json::object();
+                o.insert("op", Json::String("reload".to_string()));
+                o.insert("tab_id", Json::Number(self.browser_state.active().id as f64));
+                ops.push(o);
+            }
+            "tab_drawer" => {
+                self.tab_drawer_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                ops.push(self.layout_action());
+            }
+            "sheet_open" => {
+                self.sheet_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                ops.push(self.layout_action());
+            }
+            "toggle_theme" => {
+                self.browser_state.theme = self.browser_state.theme.toggle();
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "set_hand" => {
+                if let Some(m) = msg.get("mode").and_then(Json::as_str) {
+                    self.browser_state.hand_mode = HandMode::parse(m);
+                    let _ = self.browser_state.save_prefs(&self.prefs_path);
+                    ops.push(self.push_state_action());
+                }
+            }
+            "toggle_motion" => {
+                self.browser_state.smooth_120fps = !self.browser_state.smooth_120fps;
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                ops.push(self.push_state_action());
+            }
+            "toggle_https_only" => {
+                self.browser_state.https_only = !self.browser_state.https_only;
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                ops.push(self.push_state_action());
+            }
+            "toggle_strip_tracking" => {
+                self.browser_state.strip_tracking = !self.browser_state.strip_tracking;
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                ops.push(self.push_state_action());
+            }
+            "toggle_anti_fingerprint" => {
+                self.browser_state.anti_fingerprint = !self.browser_state.anti_fingerprint;
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                ops.push(self.push_state_action());
+            }
+            "compact_wal" => {
+                let reclaimed = self.search_engine.compact().unwrap_or(0);
+                ops.push(Self::status_action(format!(
+                    "Compacted Cairn WAL ({reclaimed} bytes reclaimed)."
+                )));
+                ops.push(self.push_state_action());
+            }
+            "clear_data" => {
+                let removed = self.browser_state.close_private_tabs();
+                self.browser_state.recent_searches.clear();
+                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                let mut o = Json::object();
+                o.insert("op", Json::String("clear_private_data".to_string()));
+                o.insert(
+                    "tab_ids",
+                    Json::Array(removed.into_iter().map(|id| Json::Number(id as f64)).collect()),
+                );
+                ops.push(o);
+                ops.push(Self::status_action(
+                    "Cleared recent searches & closed private tabs.".to_string(),
+                ));
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "toggle_game_mode" => {
+                self.browser_state.game_mode_open = msg
+                    .get("open")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(!self.browser_state.game_mode_open);
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "add_game" => {
+                let mut o = Json::object();
+                o.insert("op", Json::String("bg_add_game".to_string()));
+                o.insert(
+                    "url",
+                    Json::String(msg.get("url").and_then(Json::as_str).unwrap_or("").to_string()),
+                );
+                o.insert(
+                    "title",
+                    Json::String(msg.get("title").and_then(Json::as_str).unwrap_or("").to_string()),
+                );
+                o.insert(
+                    "category",
+                    Json::String(
+                        msg.get("category")
+                            .and_then(Json::as_str)
+                            .unwrap_or("Custom")
+                            .to_string(),
+                    ),
+                );
+                ops.push(o);
+            }
+            "toggle_game_fav" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    let _ = self.games.toggle_favorite(id);
+                    let _ = self.games.save(&self.games_path);
+                }
+                ops.push(self.push_state_action());
+            }
+            "remove_game" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64)
+                    && self.games.remove_game(id)
+                {
+                    let _ = self.games.save(&self.games_path);
+                }
+                ops.push(self.push_state_action());
+            }
+            "launch_game" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    let fs_req = msg.get("fullscreen").and_then(Json::as_bool).unwrap_or(false);
+                    if let Some(game) = self.games.mark_launched(id) {
+                        let _ = self.games.save(&self.games_path);
+                        match apply_navigation_safety(
+                            &game.url,
+                            self.browser_state.https_only,
+                            self.browser_state.strip_tracking,
+                        ) {
+                            Ok((safe_url, warn)) => {
+                                if let Some(w) = warn {
+                                    ops.push(Self::warn_action(w));
+                                }
+                                self.browser_state.game_mode_open = false;
+                                let tab_id = self.browser_state.open_game_tab(
+                                    game.id,
+                                    safe_url.clone(),
+                                    game.title,
+                                );
+                                if fs_req {
+                                    self.browser_state.fullscreen = true;
+                                }
+                                ops.push(Self::open_url_action(tab_id, safe_url, false));
+                                ops.push(self.layout_action());
+                                ops.push(self.push_state_action());
+                            }
+                            Err(e) => ops.push(Self::warn_action(e)),
+                        }
+                    }
+                }
+            }
+            "toggle_fullscreen" | "set_fullscreen" => {
+                self.browser_state.fullscreen = if kind == "set_fullscreen" {
+                    msg.get("value").and_then(Json::as_bool).unwrap_or(false)
+                } else {
+                    !self.browser_state.fullscreen
+                };
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
+            "adblock_toggle" => {
+                self.adblock.enabled = !self.adblock.enabled;
+                let _ = self.adblock.save_cache(&self.adblock_path);
+                ops.push(self.push_state_action());
+            }
+            "adblock_toggle_source" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_str)
+                    && let Some(src) = self.adblock.sources.get_mut(id)
+                {
+                    src.enabled = !src.enabled;
+                    let _ = self.adblock.save_cache(&self.adblock_path);
+                }
+                ops.push(self.push_state_action());
+            }
+            "adblock_add_rule" => {
+                if let Some(rule) = msg.get("rule").and_then(Json::as_str) {
+                    self.adblock.add_custom_rule(rule);
+                    let _ = self.adblock.save_cache(&self.adblock_path);
+                }
+                ops.push(self.push_state_action());
+            }
+            "adblock_sync" => {
+                let mut o = Json::object();
+                o.insert("op", Json::String("bg_sync_adblock".to_string()));
+                ops.push(o);
+            }
+            "crawl" => {
+                if let Some(url) = msg.get("url").and_then(Json::as_str) {
+                    let mut o = Json::object();
+                    o.insert("op", Json::String("bg_crawl".to_string()));
+                    o.insert("url", Json::String(url.to_string()));
+                    ops.push(o);
+                }
+            }
+            "seed_demo" => {
+                let mut o = Json::object();
+                o.insert("op", Json::String("bg_seed_demo".to_string()));
+                ops.push(o);
+            }
+            "reset_learning" => {
+                self.search_engine.reset_learning();
+                ops.push(Self::status_action("Search learning reset.".to_string()));
+                ops.push(self.push_state_action());
+            }
+            _ => {}
+        }
+
+        ops
+    }
+}
+
+fn jstr(env: &mut JNIEnv, s: JString) -> String {
+    env.get_string(&s).map(|v| v.into()).unwrap_or_default()
+}
+
+fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
+    env.new_string(s)
+        .map(|j| j.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn with_core<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut AppCore) -> R,
+{
+    let lock = CORE.get()?;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeInit(
+    mut env: JNIEnv,
+    _cls: JClass,
+    data_dir: JString,
+) -> jstring {
+    let dir = PathBuf::from(jstr(&mut env, data_dir));
+    let _ = CORE.get_or_init(|| Mutex::new(AppCore::open(dir)));
+    to_jstring(&env, &render_shell_document())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeHandleIpc(
+    mut env: JNIEnv,
+    _cls: JClass,
+    msg_json: JString,
+) -> jstring {
+    let raw = jstr(&mut env, msg_json);
+    let ops = with_core(|c| c.handle_ipc(&raw)).unwrap_or_default();
+    to_jstring(&env, &Json::Array(ops).to_json_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeStateJson(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let json = with_core(|c| c.state_json().to_json_string()).unwrap_or_else(|| "{}".to_string());
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeShouldBlockUrl(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+    page_host: JString,
+) -> jboolean {
+    let u = jstr(&mut env, url);
+    let h = jstr(&mut env, page_host);
+    let blocked = with_core(|c| {
+        let host_opt = if h.is_empty() { None } else { Some(h.as_str()) };
+        c.adblock.check_url(&u, host_opt).blocked
+    })
+    .unwrap_or(false);
+    if blocked { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCheckUrlSafety(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+) -> jstring {
+    let u = jstr(&mut env, url);
+    let report = inspect_url_safety(&u);
+    let mut o = Json::object();
+    o.insert("safe", Json::Bool(report.safe_to_open));
+    if let Some(w) = report.warning {
+        o.insert("warning", Json::String(w));
+    }
+    to_jstring(&env, &o.to_json_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCosmeticCssForHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host: JString,
+) -> jstring {
+    let h = jstr(&mut env, host);
+    let css = with_core(|c| {
+        if c.adblock.enabled {
+            c.adblock.cosmetic_css_for_host(&h)
+        } else {
+            String::new()
+        }
+    })
+    .unwrap_or_default();
+    to_jstring(&env, &css)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeOnNavigated(
+    mut env: JNIEnv,
+    _cls: JClass,
+    tab_id: jlong,
+    url: JString,
+) {
+    let u = jstr(&mut env, url);
+    let _ = with_core(|c| {
+        if let Some(t) = c
+            .browser_state
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id.max(0) as u64)
+        {
+            t.navigate(u, None);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeOnTitle(
+    mut env: JNIEnv,
+    _cls: JClass,
+    tab_id: jlong,
+    title: JString,
+) {
+    let title_s = jstr(&mut env, title);
+    let _ = with_core(|c| {
+        if let Some(t) = c
+            .browser_state
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id.max(0) as u64)
+        {
+            t.title = title_s;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSyncAdblock(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let msg = with_core(|c| {
+        let summary = c.adblock.sync_all_sources();
+        let _ = c.adblock.save_cache(&c.adblock_path);
+        format!(
+            "Synced {}/{} filter lists — {} unique rules active.",
+            summary.sources_succeeded,
+            summary.sources_attempted,
+            c.adblock.total_rules()
+        )
+    })
+    .unwrap_or_else(|| "Core not initialized".to_string());
+    to_jstring(&env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeAddGame(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+    title: JString,
+    category: JString,
+) -> jstring {
+    let u = jstr(&mut env, url);
+    let t = jstr(&mut env, title);
+    let cat = jstr(&mut env, category);
+    let msg = with_core(|c| {
+        let res = c.games.add_game_from_url(
+            &u,
+            if t.is_empty() { None } else { Some(&t) },
+            if cat.is_empty() { "Custom" } else { &cat },
+        );
+        match res {
+            Ok(g) => {
+                let _ = c.games.save(&c.games_path);
+                format!("Added game: {}", g.title)
+            }
+            Err(e) => format!("Could not add game: {e}"),
+        }
+    })
+    .unwrap_or_else(|| "Core not initialized".to_string());
+    to_jstring(&env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCrawl(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+) -> jstring {
+    let u = jstr(&mut env, url);
+    let msg = with_core(|c| {
+        let rep = c.search_engine.crawl(&[u], &CrawlConfig::default());
+        let _ = c.search_engine.save();
+        format!(
+            "Crawled {} pages ({} 304 skipped, {} sitemap URLs, {} total indexed).",
+            rep.pages_indexed,
+            rep.not_modified_skipped,
+            rep.sitemap_urls_found,
+            c.search_engine.index.doc_count()
+        )
+    })
+    .unwrap_or_else(|| "Core not initialized".to_string());
+    to_jstring(&env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSeedDemo(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let msg = with_core(|c| match start_demo_site() {
+        Ok(site) => {
+            let cfg = CrawlConfig {
+                max_pages: 30,
+                max_depth: 3,
+                threads: 4,
+                politeness_delay: Duration::from_millis(2),
+                ..CrawlConfig::default()
+            };
+            let rep = c
+                .search_engine
+                .crawl(std::slice::from_ref(&site.base_url), &cfg);
+            let _ = c.search_engine.save();
+            format!(
+                "Loaded demo web index: {} pages indexed ({} sitemap URLs).",
+                rep.pages_indexed, rep.sitemap_urls_found
+            )
+        }
+        Err(e) => format!("Demo crawl error: {e}"),
+    })
+    .unwrap_or_else(|| "Core not initialized".to_string());
+    to_jstring(&env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    let _ = with_core(|c| c.save_all());
+}

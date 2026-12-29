@@ -1,7 +1,13 @@
 /target
+/android-core/target
+/android/build
+*.keystore
+*.jks
 .cairn-browser
 *.tmp
 *.state
+*.wal
 adblock_cache.txt
 games.json
+engines.json
 prefs.json

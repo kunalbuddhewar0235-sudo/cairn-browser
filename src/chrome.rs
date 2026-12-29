@@ -16,7 +16,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <html lang="en" data-theme="dark" data-hand="right" data-motion="120">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Cairn Browser</title>
 <style>
   :root {
@@ -368,6 +368,18 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   .safety-toast.open { opacity: 1; transform: translate3d(-50%, 0, 0); }
   .safety-toast.warn { border-color: var(--danger); color: var(--danger); }
   .chip.green { border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); color: var(--shield); }
+  .dock-wrap { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .stage { padding-top: max(18px, env(safe-area-inset-top)); }
+  .thumb-bar { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .thumb-bar::-webkit-scrollbar { display: none; }
+  .thumb-group { flex-shrink: 0; }
+  @media (max-width: 520px) {
+    .btn.icon { width: 36px; height: 36px; border-radius: 11px; font-size: 14px; }
+    .btn { padding: 7px 9px; font-size: 12px; border-radius: 10px; }
+    .omnibox { height: 40px; }
+    .game-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .top-pill-row { flex-wrap: wrap; }
+  }
 </style>
 </head>
 <body>
