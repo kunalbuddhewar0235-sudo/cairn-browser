@@ -3,15 +3,19 @@ package dev.cairn.browser;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -46,6 +50,7 @@ public class MainActivity extends Activity {
     private static native String nativeAddGame(String url, String title, String category);
     private static native String nativeCrawl(String url);
     private static native String nativeSeedDemo();
+    private static native String nativeLiveSearch(String query);
     private static native void nativeSaveAll();
 
     private FrameLayout root;
@@ -66,6 +71,10 @@ public class MainActivity extends Activity {
     private long activeTabId = 1;
     private String currentTheme = "dark";
     private float density = 1.0f;
+    private int imeBottomPx = 0;
+    private int navBottomPx = 0;
+    private int statusTopPx = 0;
+    private long lastBadgePushMs = 0;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -104,11 +113,46 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         applyThemeBars("dark");
+        installImeInsetsListener();
 
         String shellHtml = nativeInit(getFilesDir().getAbsolutePath());
         String bridgeShim = "<script>window.ipc={postMessage:function(s){if(window.CairnBridge){window.CairnBridge.postMessage(String(s));}}};</script>";
         String patched = shellHtml.replace("<script>", bridgeShim + "<script>");
         shellView.loadDataWithBaseURL("https://cairn.local/", patched, "text/html", "utf-8", null);
+    }
+
+    private void installImeInsetsListener() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                imeBottomPx = ime.bottom;
+                navBottomPx = bars.bottom;
+                statusTopPx = bars.top;
+                updateRootPadding();
+                return insets;
+            });
+        } else {
+            root.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                Rect r = new Rect();
+                root.getWindowVisibleDisplayFrame(r);
+                int screenH = root.getRootView().getHeight();
+                int keypadH = screenH - r.bottom;
+                int next = keypadH > screenH * 0.15 ? keypadH : 0;
+                if (next != imeBottomPx) {
+                    imeBottomPx = next;
+                    updateRootPadding();
+                }
+            });
+        }
+    }
+
+    private void updateRootPadding() {
+        boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
+        int top = fsActive ? 0 : statusTopPx;
+        int bottom = fsActive ? 0 : Math.max(imeBottomPx, navBottomPx);
+        root.setPadding(0, top, 0, bottom);
+        root.requestLayout();
     }
 
     private void requestHighRefreshRate() {
@@ -238,6 +282,17 @@ public class MainActivity extends Activity {
                         runBg(() -> nativeCrawl(url));
                         break;
                     }
+                    case "bg_live_search": {
+                        final String q = op.optString("query", "");
+                        new Thread(() -> {
+                            final String resJson = nativeLiveSearch(q);
+                            runOnUiThread(() -> {
+                                evalShell("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__(" + resJson + ");");
+                                evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                            });
+                        }).start();
+                        break;
+                    }
                     case "bg_add_game": {
                         final String url = op.optString("url", "");
                         final String title = op.optString("title", "");
@@ -278,6 +333,7 @@ public class MainActivity extends Activity {
         } else {
             exitImmersiveBars();
         }
+        updateRootPadding();
 
         if (customFullscreenView != null) {
             contentContainer.setVisibility(View.GONE);
@@ -291,16 +347,16 @@ public class MainActivity extends Activity {
         if (fsActive) {
             contentContainer.setVisibility(View.VISIBLE);
             setContentLayout(ViewGroup.LayoutParams.MATCH_PARENT, 0);
-            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(dp(220), dp(54));
+            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(dp(180), dp(50));
             pillLp.gravity = Gravity.BOTTOM | Gravity.END;
             shellView.setLayoutParams(pillLp);
             shellView.setBackgroundColor(Color.TRANSPARENT);
             showOnlyActiveTab();
         } else if (showWeb) {
-            float dockDp = 114f + (tabDrawerOpen ? 56f : 0f) + (suggestOpen ? 182f : 0f);
+            float dockDp = 108f + (tabDrawerOpen ? 46f : 0f) + (suggestOpen ? 182f : 0f);
             int maxDockPx = Math.round(root.getHeight() * 0.65f);
             int dockPx = dp(dockDp);
-            if (maxDockPx > dp(120) && dockPx > maxDockPx) {
+            if (maxDockPx > dp(112) && dockPx > maxDockPx) {
                 dockPx = maxDockPx;
             }
             contentContainer.setVisibility(View.VISIBLE);
@@ -382,9 +438,13 @@ public class MainActivity extends Activity {
                     }
                     String pageHost = (pageUri != null && pageUri.getHost() != null) ? pageUri.getHost() : "";
                     if (nativeShouldBlockUrl(reqUrl, pageHost)) {
-                        runOnUiThread(() -> evalShell(
-                                "window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");"
-                        ));
+                        long now = SystemClock.uptimeMillis();
+                        if (now - lastBadgePushMs > 200) {
+                            lastBadgePushMs = now;
+                            runOnUiThread(() -> evalShell(
+                                    "window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");"
+                            ));
+                        }
                         return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
                                 null, new ByteArrayInputStream(new byte[0]));
                     }

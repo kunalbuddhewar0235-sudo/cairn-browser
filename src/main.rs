@@ -53,6 +53,7 @@ enum UserEvent {
     AdblockBlocked,
     GameAdded(String),
     CrawlFinished(String),
+    LiveSearchDone(String),
     SafetyWarning(String),
 }
 
@@ -307,9 +308,9 @@ USAGE:\n  \
             assert!(tls_backend_name().contains("rustls"));
             let html = render_shell_document();
             assert!(
-                html.contains("GAME MODE")
+                html.contains("Games")
                     && html.contains("data-theme=\"dark\"")
-                    && html.contains("120 FPS")
+                    && html.contains("data-loop=\"2\"")
                     && html.contains("enginesSheet")
                     && html.contains("omniSuggest")
                     && html.contains("setHttpsBtn")
@@ -626,6 +627,11 @@ fn run_browser() -> Result<(), String> {
                     );
                     let _ = shell_webview.evaluate_script(&js);
                 }
+                UserEvent::LiveSearchDone(res_json) => {
+                    let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({res_json});");
+                    let _ = shell_webview.evaluate_script(&js);
+                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                }
                 UserEvent::AdblockSynced(msg) | UserEvent::CrawlFinished(msg) | UserEvent::GameAdded(msg) => {
                     let js = format!(
                         "window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});",
@@ -746,13 +752,38 @@ fn run_browser() -> Result<(), String> {
                                     browser_state.push_recent_search(&q);
                                     if is_local_cairn {
                                         browser_state.active_mut().navigate(HOME_URL.to_string(), Some(title));
-                                        let resp_json = {
+                                        let (resp_json, needs_live) = {
                                             let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
                                             let resp = eng.search(&stripped_q, 12, true);
-                                            CairnEngine::search_response_json(&resp, true).to_json_string()
+                                            let mut payload = CairnEngine::search_response_json(&resp, true);
+                                            let nl = resp.hits.len() < 6
+                                                && !stripped_q.is_empty()
+                                                && resp.instant_answer.is_none();
+                                            payload.insert("searching_live", Json::Bool(nl));
+                                            (payload.to_json_string(), nl)
                                         };
                                         let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({resp_json});");
                                         let _ = shell_webview.evaluate_script(&js);
+                                        if needs_live {
+                                            let se = Arc::clone(&search_engine);
+                                            let px = proxy.clone();
+                                            let q_bg = stripped_q.clone();
+                                            thread::spawn(move || {
+                                                let live_hits = cairn_search::live_keyword_search(&q_bg, 10);
+                                                let updated = {
+                                                    let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let added = eng.ingest_live_results(&live_hits);
+                                                    if added > 0 {
+                                                        let _ = eng.save();
+                                                    }
+                                                    let resp = eng.search(&q_bg, 12, true);
+                                                    let mut payload = CairnEngine::search_response_json(&resp, true);
+                                                    payload.insert("searching_live", Json::Bool(false));
+                                                    payload.to_json_string()
+                                                };
+                                                let _ = px.send_event(UserEvent::LiveSearchDone(updated));
+                                            });
+                                        }
                                     } else if let Some(raw_dest) = target_url {
                                         match apply_navigation_safety(&raw_dest, browser_state.https_only, browser_state.strip_tracking) {
                                             Ok((safe_url, warn)) => {
@@ -965,9 +996,30 @@ fn run_browser() -> Result<(), String> {
                         }
                         "toggle_game_mode" => {
                             browser_state.game_mode_open = msg.get("open").and_then(Json::as_bool).unwrap_or(!browser_state.game_mode_open);
+                            if browser_state.game_mode_open {
+                                sheet_open = false;
+                                tab_drawer_open = false;
+                                suggest_open = false;
+                                browser_state.fullscreen = false;
+                                window.set_fullscreen(None);
+                            }
                             motion.game_mode_blend.set_target(if browser_state.game_mode_open { 1.0 } else { 0.0 });
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                             push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                        }
+                        "set_loops" => {
+                            if let Some(k) = msg.get("loops").and_then(Json::as_u64) {
+                                let clamped = (k as u8).clamp(1, 4);
+                                {
+                                    let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
+                                    eng.set_recurrent_loops(clamped);
+                                    let _ = eng.save();
+                                }
+                                let note = format!("Reasoning loops set to {clamped}×.");
+                                let js = format!("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});", Json::String(note).to_json_string());
+                                let _ = shell_webview.evaluate_script(&js);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            }
                         }
                         "add_game" => {
                             let url = msg.get("url").and_then(Json::as_str).unwrap_or("").to_string();

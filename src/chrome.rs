@@ -1,11 +1,10 @@
-//! 100% pure-Rust generated UI shell for Cairn Browser (`cairn://shell`).
+//! 100% pure-Rust generated minimal UI shell for Cairn Browser (`cairn://shell`).
 //!
-//! Zero standalone `.html`, `.css`, or `.js` files exist in this repository: the
-//! entire chrome UI (pure dark `#000000` / pure light `#FFFFFF` themes, one-handed
-//! bottom thumb dock, tab drawer, Cairn Search results & crawl controls, Steam-like
-//! tile Game Mode with `+ Add Game`, fullscreen game overlay pill, Adblock Data Hub
-//! covering all 23 open-source filter lists, and 120 Hz spring/GPU-composited animations)
-//! is emitted directly from Rust.
+//! Pure OLED dark (`#000000`) & pure light (`#FFFFFF`), calm uncluttered layout,
+//! single-screen IME-safe search bar, slim 5-button one-handed bottom thumb dock,
+//! Dory-2.0-style Elastic Loop dial (`1x`–`4x`), live keyword search with automatic
+//! local learning, instant answers, multi-engine `!bangs`, unified 23-source adblock hub,
+//! and instant Steam-like Game Mode showing every game in one tap.
 
 /// Return the self-contained browser chrome document string served via `cairn://shell`.
 pub fn render_shell_document() -> String {
@@ -17,31 +16,30 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Cairn Browser</title>
+<title>Cairn</title>
 <style>
   :root {
     --bg: #000000;
-    --surface: #0a0a0a;
-    --surface-2: #141414;
-    --border: #222222;
+    --surface: #0f0f0f;
+    --surface-2: #191919;
+    --border: #242424;
     --text: #ffffff;
-    --muted: #8a8a8a;
+    --muted: #888888;
     --accent: #ffffff;
     --accent-fg: #000000;
     --shield: #22c55e;
     --danger: #ef4444;
-    --spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+    --spring: cubic-bezier(0.22, 1.16, 0.36, 1);
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
-    --dur: 260ms;
-    --dock-pad: 12px;
+    --dur: 220ms;
   }
   [data-theme="light"] {
     --bg: #ffffff;
-    --surface: #f5f5f5;
+    --surface: #f4f4f4;
     --surface-2: #eaeaea;
-    --border: #d8d8d8;
+    --border: #e0e0e0;
     --text: #000000;
-    --muted: #5a5a5a;
+    --muted: #666666;
     --accent: #000000;
     --accent-fg: #ffffff;
     --shield: #15803d;
@@ -58,416 +56,358 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     user-select: none;
   }
   body.compact-dock { background: transparent; }
+
   .shell {
-    position: fixed; inset: 0; display: flex; flex-direction: column;
-    justify-content: flex-end; pointer-events: none;
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column; justify-content: flex-end;
+    pointer-events: none;
   }
   .stage {
     flex: 1; width: 100%; overflow-y: auto; overflow-x: hidden;
-    padding: 20px 18px 18px;
-    background: var(--bg);
-    pointer-events: auto;
-    opacity: 1; transform: translate3d(0,0,0) scale(1);
-    transition: opacity var(--dur) var(--ease), transform var(--dur) var(--spring), background var(--dur) var(--ease);
-    will-change: transform, opacity;
+    padding: max(14px, env(safe-area-inset-top)) 18px 20px;
+    background: var(--bg); pointer-events: auto;
+    transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease);
   }
   body.compact-dock .stage,
-  body.fs-mode .stage {
-    opacity: 0; transform: translate3d(0, 14px, 0) scale(0.985);
-    pointer-events: none; display: none;
-  }
+  body.fs-mode .stage { display: none; pointer-events: none; }
 
-  /* Compact header telemetry */
-  .top-pill-row {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 10px; max-width: 1120px; margin: 0 auto 18px;
+  /* Minimal header */
+  .topbar {
+    max-width: 780px; margin: 0 auto 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
-  .brand { font-size: 13px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
-  .brand-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text); }
-  .telemetry {
-    display: flex; gap: 8px; align-items: center; font-size: 11px; color: var(--muted);
-    font-variant-numeric: tabular-nums;
+  .wordmark {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.2em; text-transform: uppercase;
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
   }
-  .chip {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
-    padding: 4px 10px; color: var(--text); font-size: 11px; font-weight: 500;
-    transition: transform 180ms var(--spring), background var(--dur) var(--ease);
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text); }
+  .dot.priv { background: var(--shield); }
+  .subtle-pill {
+    font-size: 11px; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 10px; background: transparent;
+    cursor: pointer; font-weight: 500;
   }
-  .chip.green { border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); color: var(--shield); }
+  .subtle-pill.on { color: var(--text); border-color: var(--text); }
 
-  /* Home / Cairn Search View */
-  .home-hero {
-    max-width: 720px; margin: 4vh auto 28px; text-align: center;
+  /* Ultra-minimal Home */
+  .home-wrap {
+    max-width: 560px; min-height: 62vh; margin: 0 auto;
+    display: flex; flex-direction: column; justify-content: center; gap: 22px;
+    transition: min-height var(--dur) var(--ease), justify-content var(--dur) var(--ease);
+  }
+  body.typing .home-wrap {
+    min-height: 0; justify-content: flex-start; padding-top: 4px; gap: 12px;
   }
   .home-title {
-    font-size: clamp(32px, 6vw, 52px); font-weight: 800; letter-spacing: -0.04em;
-    margin-bottom: 8px;
+    font-size: clamp(34px, 9vw, 48px); font-weight: 800; letter-spacing: -0.04em;
+    text-align: center; transition: opacity var(--dur) var(--ease), font-size var(--dur) var(--ease);
   }
-  .home-sub { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
-  .hero-search {
-    display: flex; gap: 8px; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 18px; padding: 8px; align-items: center;
-    transition: border-color 180ms var(--ease), transform 220ms var(--spring);
-  }
-  .hero-search:focus-within { border-color: var(--text); transform: scale(1.01); }
-  .hero-search input {
-    flex: 1; background: transparent; border: none; outline: none;
-    color: var(--text); font-size: 16px; padding: 8px 10px; user-select: text;
-  }
-  .btn {
-    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
-    border-radius: 12px; padding: 9px 14px; font-size: 13px; font-weight: 600;
-    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    transition: transform 160ms var(--spring), background 160ms var(--ease), opacity 160ms;
-    will-change: transform;
-  }
-  .btn:hover { transform: translate3d(0,-1px,0) scale(1.02); }
-  .btn:active { transform: scale(0.95); }
-  .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
-  .btn.icon { width: 42px; height: 42px; padding: 0; border-radius: 14px; font-size: 16px; }
-
-  .quick-row {
-    max-width: 720px; margin: 18px auto 0; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
-  }
-  .quick-section { max-width: 1120px; margin: 28px auto 0; }
-  .section-head {
-    display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 12px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
-  }
-
-  /* Search results */
-  .results-wrap { max-width: 820px; margin: 0 auto; }
-  .meta-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; color: var(--muted); font-size: 12px; }
-  .result-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
-    padding: 14px 16px; margin-bottom: 10px; cursor: pointer;
-    transition: transform 200ms var(--spring), border-color 160ms var(--ease);
-    will-change: transform;
-  }
-  .result-card:hover { transform: translate3d(0,-2px,0) scale(1.006); border-color: var(--text); }
-  .result-url { font-size: 11px; color: var(--muted); margin-bottom: 3px; word-break: break-all; }
-  .result-title { font-size: 16px; font-weight: 700; margin-bottom: 5px; }
-  .result-snippet { font-size: 13px; color: var(--muted); line-height: 1.45; }
-  .result-actions {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 8px; margin-top: 10px; font-size: 11px; color: var(--muted);
-  }
-  .explain-box {
-    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
-    font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
-  }
-
-  /* Steam-like Game Mode */
-  .game-hero {
-    max-width: 1120px; margin: 0 auto 20px; border-radius: 22px; overflow: hidden;
-    border: 1px solid var(--border); padding: 28px 26px; position: relative;
-    display: flex; flex-direction: column; gap: 10px; min-height: 180px; justify-content: flex-end;
-    transition: transform 260ms var(--spring);
-  }
-  .game-hero h2 { font-size: clamp(26px, 4.5vw, 40px); font-weight: 800; letter-spacing: -0.03em; color: #fff; }
-  .game-hero p { max-width: 560px; color: rgba(255,255,255,0.82); font-size: 14px; line-height: 1.4; }
-  .game-hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
-  .game-toolbar {
-    max-width: 1120px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; gap: 8px;
-    align-items: center; justify-content: space-between;
-  }
-  .cat-pills { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
-  .pill {
-    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-    padding: 7px 13px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
-    white-space: nowrap; transition: transform 160ms var(--spring), background 160ms, color 160ms;
-  }
-  .pill.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .pill:active { transform: scale(0.94); }
-
-  .game-grid {
-    max-width: 1120px; margin: 0 auto;
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 14px;
-  }
-  .game-tile {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
-    overflow: hidden; cursor: pointer; position: relative; display: flex; flex-direction: column;
-    transition: transform 240ms var(--spring), border-color 180ms var(--ease), box-shadow 220ms var(--ease);
-    will-change: transform;
-  }
-  .game-tile:hover {
-    transform: translate3d(0, -6px, 0) scale(1.035);
-    border-color: var(--text);
-    box-shadow: 0 18px 34px rgba(0,0,0,0.45);
-    z-index: 2;
-  }
-  [data-theme="light"] .game-tile:hover { box-shadow: 0 16px 30px rgba(0,0,0,0.14); }
-  .game-tile:active { transform: scale(0.97); }
-  .tile-cover {
-    aspect-ratio: 4 / 3; display: flex; align-items: center; justify-content: center;
-    font-size: 42px; font-weight: 900; letter-spacing: -0.04em; color: rgba(255,255,255,0.92);
-    position: relative;
-  }
-  .tile-fav {
-    position: absolute; top: 8px; right: 8px; width: 28px; height: 28px;
-    border-radius: 999px; border: 1px solid rgba(255,255,255,0.22);
-    background: rgba(0,0,0,0.48); color: #fff; font-size: 13px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .tile-fav.on { color: #facc15; border-color: #facc15; }
-  .tile-body { padding: 11px 12px 12px; display: flex; flex-direction: column; gap: 3px; }
-  .tile-title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tile-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
-  .tile-add {
-    border: 1.5px dashed var(--border); background: transparent;
-    align-items: center; justify-content: center; min-height: 205px; gap: 8px; color: var(--muted);
-  }
-  .tile-add:hover { color: var(--text); border-color: var(--text); }
-  .tile-add .plus { font-size: 36px; font-weight: 300; line-height: 1; }
-
-  /* Bottom-anchored one-handed Thumb Dock */
-  .dock-wrap {
-    pointer-events: auto;
-    background: var(--bg);
-    border-top: 1px solid var(--border);
-    padding: 8px var(--dock-pad) 10px;
-    display: flex; flex-direction: column; gap: 7px;
-    transition: transform var(--dur) var(--spring), background var(--dur) var(--ease);
-    will-change: transform;
-  }
-  body.fs-mode .dock-wrap { transform: translate3d(0, 100%, 0); pointer-events: none; }
-  [data-hand="right"] .dock-inner { margin-left: auto; margin-right: 0; }
-  [data-hand="left"] .dock-inner { margin-left: 0; margin-right: auto; }
-  [data-hand="center"] .dock-inner { margin: 0 auto; }
-  .dock-inner { width: 100%; max-width: 900px; display: flex; flex-direction: column; gap: 7px; }
-
-  .tab-strip {
-    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
-    max-height: 0; opacity: 0; overflow-y: hidden;
-    transition: max-height var(--dur) var(--spring), opacity 180ms var(--ease);
-  }
-  .tab-strip.open { max-height: 52px; opacity: 1; }
-  .tab-pill {
-    display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;
-    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 12px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
-    max-width: 210px; transition: transform 160ms var(--spring), border-color 160ms, color 160ms;
-  }
-  .tab-pill.active { background: var(--surface-2); color: var(--text); border-color: var(--text); }
-  .tab-pill .t-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tab-pill .t-close { opacity: 0.65; padding: 0 3px; border-radius: 6px; }
-  .tab-pill .t-close:hover { opacity: 1; background: var(--border); }
-
-  .omnibox-row { display: flex; gap: 6px; align-items: center; }
-  .omnibox {
-    flex: 1; display: flex; align-items: center; gap: 8px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 15px;
-    padding: 0 12px; height: 42px;
+  body.typing .home-title { font-size: 22px; margin-bottom: 0; }
+  .search-wrap { position: relative; width: 100%; }
+  .search-bar {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 999px; padding: 6px 8px 6px 10px; height: 52px;
     transition: border-color 160ms var(--ease);
   }
-  .omnibox:focus-within { border-color: var(--text); }
-  .omnibox input {
-    flex: 1; border: none; outline: none; background: transparent; color: var(--text);
-    font-size: 14px; user-select: text;
+  .search-bar:focus-within { border-color: var(--text); }
+  .search-bar input {
+    flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+    color: var(--text); font-size: 16px; user-select: text;
   }
-  .thumb-bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  .eng-btn {
+    flex-shrink: 0; border: none; background: var(--surface-2); color: var(--text);
+    border-radius: 999px; padding: 6px 10px; font-size: 11px; font-weight: 700;
+    cursor: pointer; white-space: nowrap;
   }
-  .thumb-group { display: flex; align-items: center; gap: 6px; }
+  .go-btn {
+    flex-shrink: 0; width: 38px; height: 38px; border-radius: 999px;
+    border: none; background: var(--accent); color: var(--accent-fg);
+    font-size: 16px; font-weight: 700; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .recent-row {
+    display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+  }
+  body.typing .recent-row { display: none; }
+
+  /* Suggestions */
+  .suggest-box {
+    display: none; flex-direction: column; gap: 2px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 18px; padding: 6px; max-height: 220px; overflow-y: auto; z-index: 30;
+  }
+  .suggest-box.open { display: flex; }
+  .suggest-box.down { margin-top: 8px; }
+  .suggest-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 12px; border-radius: 12px; cursor: pointer; font-size: 14px;
+  }
+  .suggest-item:hover, .suggest-item:active { background: var(--surface-2); }
+  .si-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .si-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+
+  /* Clean Editorial Results */
+  .results-wrap { max-width: 720px; margin: 0 auto; padding-bottom: 16px; }
+  .live-bar {
+    font-size: 12px; color: var(--muted); padding: 8px 0 10px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .pulse {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--shield);
+    animation: pulse 1.1s infinite ease-in-out;
+  }
+  @keyframes pulse { 0%,100% { opacity: 0.35; } 50% { opacity: 1; } }
+  .instant-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 18px; padding: 14px 16px; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .instant-expr { font-size: 12px; color: var(--muted); }
+  .instant-val { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+  .hit {
+    padding: 14px 2px; border-bottom: 1px solid var(--border); cursor: pointer;
+  }
+  .hit:last-child { border-bottom: none; }
+  .hit-meta {
+    font-size: 11px; color: var(--muted); margin-bottom: 3px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .learned-tag { color: var(--shield); font-weight: 600; }
+  .hit-title { font-size: 17px; font-weight: 700; margin-bottom: 4px; line-height: 1.25; }
+  .hit-snip { font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .hit-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px;
+  }
+  .explain-box {
+    margin-top: 6px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
+  }
+  .rate-btn {
+    border: 1px solid var(--border); background: transparent; color: var(--muted);
+    border-radius: 999px; padding: 3px 9px; font-size: 12px; cursor: pointer;
+  }
+  .rate-btn:active { background: var(--surface-2); color: var(--text); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
+  .chip {
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+  }
+  .chip.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .chip.green { color: var(--shield); border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); }
+
+  /* Minimal Steam-like Game Mode — ALL games visible right away */
+  .gm-head {
+    max-width: 960px; margin: 0 auto 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .gm-title { font-size: 22px; font-weight: 800; letter-spacing: -0.03em; }
+  .gm-grid {
+    max-width: 960px; margin: 0 auto;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px;
+    padding-bottom: 16px;
+  }
+  @media (max-width: 520px) {
+    .gm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  }
+  .game-tile {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+    transition: transform 180ms var(--spring), border-color 140ms;
+  }
+  .game-tile:active { transform: scale(0.96); border-color: var(--text); }
+  .tile-cover {
+    aspect-ratio: 4 / 3; display: flex; align-items: center; justify-content: center;
+    font-size: 36px; font-weight: 900; color: #fff; position: relative;
+  }
+  .tile-act {
+    position: absolute; top: 7px; width: 26px; height: 26px; border-radius: 999px;
+    border: none; background: rgba(0,0,0,0.48); color: #fff; font-size: 12px;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+  }
+  .tile-act.fav { right: 7px; }
+  .tile-act.fav.on { color: #facc15; }
+  .tile-act.rm { left: 7px; }
+  .tile-body { padding: 10px 11px; }
+  .tile-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile-cat { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .tile-add {
+    border: 1.5px dashed var(--border); background: transparent;
+    align-items: center; justify-content: center; min-height: 158px; color: var(--muted);
+    gap: 4px; font-size: 13px; font-weight: 600;
+  }
+
+  /* Slim 5-Button One-Handed Bottom Dock */
+  .dock {
+    pointer-events: auto; background: var(--bg);
+    border-top: 1px solid var(--border);
+    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+  }
+  body.fs-mode .dock { display: none; }
+  .dock-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
+  [data-hand="right"] .dock-inner { margin-right: 0; }
+  [data-hand="left"] .dock-inner { margin-left: 0; }
+  body.is-home .omnibox-row { display: none; }
+
+  .omnibox-row { display: flex; align-items: center; gap: 6px; }
+  .omnibox-row .search-bar { flex: 1; height: 42px; padding: 4px 6px 4px 8px; }
+  .omnibox-row .search-bar input { font-size: 14px; }
+  .omnibox-row .go-btn { width: 32px; height: 32px; font-size: 14px; }
+
+  .tab-strip {
+    display: none; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none;
+  }
+  .tab-strip::-webkit-scrollbar { display: none; }
+  .tab-strip.open { display: flex; }
+  .tab-pill {
+    display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    max-width: 190px;
+  }
+  .tab-pill.active { color: var(--text); border-color: var(--text); }
+  .tab-pill.private { border-style: dashed; }
+  .t-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .nav-bar {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; align-items: center;
+  }
+  .nav-btn {
+    height: 40px; border-radius: 12px; border: none; background: transparent;
+    color: var(--muted); font-size: 16px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    transition: background 120ms, color 120ms, transform 120ms var(--spring);
+  }
+  .nav-btn:active { background: var(--surface-2); transform: scale(0.94); }
+  .nav-btn.active { color: var(--text); background: var(--surface); }
+  .nav-btn:disabled { opacity: 0.32; }
   .badge {
-    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px;
-    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
-    font-variant-numeric: tabular-nums;
+    font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+    padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
+    color: var(--text);
   }
   .badge.shield { color: var(--shield); border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); }
 
-  /* Floating Fullscreen exit pill (only visible when playing a game fullscreen) */
-  .fs-pill {
-    position: fixed; bottom: 14px; right: 14px; z-index: 60;
-    background: rgba(0,0,0,0.82); color: #fff; border: 1px solid rgba(255,255,255,0.22);
-    border-radius: 999px; padding: 8px 14px; font-size: 12px; font-weight: 600;
-    display: none; gap: 10px; align-items: center; pointer-events: auto;
-    backdrop-filter: blur(12px);
+  /* Buttons & Sheets */
+  .btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    border-radius: 12px; padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
   }
-  body.fs-mode .fs-pill { display: inline-flex; }
+  .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 10px; }
 
-  /* Bottom Sheets (Add Game, Adblock Hub, Settings) */
   .sheet-backdrop {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.58); z-index: 40;
-    opacity: 0; pointer-events: none; transition: opacity 200ms var(--ease);
-    display: flex; align-items: flex-end; justify-content: center; padding: 12px;
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 50;
+    opacity: 0; pointer-events: none; transition: opacity 180ms var(--ease);
+    display: flex; align-items: flex-end; justify-content: center; padding: 10px;
   }
   .sheet-backdrop.open { opacity: 1; pointer-events: auto; }
   .sheet {
-    width: 100%; max-width: 680px; max-height: 82vh; overflow-y: auto;
+    width: 100%; max-width: 560px; max-height: 82vh; overflow-y: auto;
     background: var(--bg); border: 1px solid var(--border); border-radius: 22px;
-    padding: 18px; transform: translate3d(0, 36px, 0) scale(0.97);
+    padding: 18px; transform: translate3d(0, 28px, 0);
     transition: transform var(--dur) var(--spring);
-    will-change: transform;
   }
-  .sheet-backdrop.open .sheet { transform: translate3d(0,0,0) scale(1); }
+  .sheet-backdrop.open .sheet { transform: translate3d(0, 0, 0); }
   .sheet h3 { font-size: 18px; font-weight: 800; margin-bottom: 4px; }
-  .sheet p.sub { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
-  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
-  .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .sheet p.sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .row:last-child { border-bottom: none; }
+  .row .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 12px; color: var(--muted); }
   .field input, .field select {
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    color: var(--text); padding: 10px 12px; font-size: 14px; outline: none; user-select: text;
+    color: var(--text); padding: 10px 12px; font-size: 15px; outline: none; user-select: text;
   }
-  .field input:focus, .field select:focus { border-color: var(--text); }
-  .list-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 9px 10px; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 12px; margin-bottom: 6px; font-size: 12px;
-  }
-  .list-row .lr-meta { color: var(--muted); font-size: 11px; }
+  .quick-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
 
-  /* Multi-engine pill, autocomplete dropdown, instant answers, safety toast & private tabs */
-  .hero-search-wrap { position: relative; max-width: 720px; margin: 0 auto; }
-  .engine-pill {
-    flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2);
-    color: var(--text); border-radius: 10px; padding: 4px 8px; font-size: 11px; font-weight: 700;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
-    transition: transform 150ms var(--spring), border-color 150ms;
+  /* Floating Fullscreen exit pill */
+  .fs-pill {
+    position: fixed; bottom: 14px; right: 14px; z-index: 60;
+    background: rgba(0,0,0,0.82); color: #fff; border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 999px; padding: 7px 14px; font-size: 12px; font-weight: 600;
+    display: none; gap: 10px; align-items: center; pointer-events: auto;
   }
-  .engine-pill:hover { border-color: var(--text); transform: scale(1.03); }
-  .dock-inner { position: relative; }
-  .suggest-box {
-    display: none; flex-direction: column; gap: 3px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 16px;
-    padding: 6px; box-shadow: 0 14px 36px rgba(0,0,0,0.45);
-    max-height: 220px; overflow-y: auto; z-index: 30;
+  body.fs-mode .fs-pill { display: inline-flex; }
+
+  .toast {
+    position: fixed; top: max(12px, env(safe-area-inset-top)); left: 50%;
+    transform: translate3d(-50%, -18px, 0); z-index: 80;
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: 8px 14px; font-size: 12px; font-weight: 600;
+    opacity: 0; pointer-events: none; max-width: 90vw;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: opacity 160ms var(--ease), transform 200ms var(--spring);
   }
-  .suggest-box.open { display: flex; }
-  .suggest-box.down {
-    position: absolute; left: 0; right: 0; top: calc(100% + 6px); text-align: left;
-  }
-  [data-theme="light"] .suggest-box { box-shadow: 0 12px 28px rgba(0,0,0,0.12); }
-  .suggest-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 8px 10px; border-radius: 10px; cursor: pointer; font-size: 13px; color: var(--text);
-    transition: background 120ms var(--ease);
-  }
-  .suggest-item:hover { background: var(--surface-2); }
-  .suggest-item .si-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .suggest-item .si-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .suggest-item .si-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
-  .instant-card {
-    background: var(--surface); border: 1px solid var(--text); border-radius: 16px;
-    padding: 14px 16px; margin-bottom: 12px; display: flex; align-items: center;
-    justify-content: space-between; gap: 12px;
-  }
-  .instant-expr { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
-  .instant-val { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-  .tab-pill.private { border-style: dashed; }
-  .safety-toast {
-    position: fixed; top: 14px; left: 50%; transform: translate3d(-50%, -20px, 0);
-    z-index: 70; background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 999px;
-    padding: 8px 14px; font-size: 12px; font-weight: 600;
-    opacity: 0; pointer-events: none; max-width: 90vw; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis;
-    transition: opacity 180ms var(--ease), transform 220ms var(--spring);
-  }
-  .safety-toast.open { opacity: 1; transform: translate3d(-50%, 0, 0); }
-  .safety-toast.warn { border-color: var(--danger); color: var(--danger); }
-  .chip.green { border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); color: var(--shield); }
-  .dock-wrap { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
-  .stage { padding-top: max(18px, env(safe-area-inset-top)); }
-  .thumb-bar { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
-  .thumb-bar::-webkit-scrollbar { display: none; }
-  .thumb-group { flex-shrink: 0; }
-  @media (max-width: 520px) {
-    .btn.icon { width: 36px; height: 36px; border-radius: 11px; font-size: 14px; }
-    .btn { padding: 7px 9px; font-size: 12px; border-radius: 10px; }
-    .omnibox { height: 40px; }
-    .game-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-    .top-pill-row { flex-wrap: wrap; }
-  }
+  .toast.open { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  .toast.warn { border-color: var(--danger); color: var(--danger); }
 </style>
 </head>
-<body>
+<body class="is-home">
 <div class="shell">
   <main class="stage" id="stage"></main>
 
-  <div class="dock-wrap" id="dockWrap">
+  <div class="dock" id="dockWrap">
     <div class="dock-inner">
       <div class="suggest-box" id="omniSuggest"></div>
       <div class="tab-strip" id="tabStrip"></div>
       <form class="omnibox-row" id="omniForm">
-        <div class="omnibox">
-          <button type="button" class="engine-pill" id="enginePill" title="Switch or Add Search Engine">Cairn ▾</button>
-          <input id="omniInput" type="text" placeholder="Search Cairn, !bang, or paste URL..." autocomplete="off" spellcheck="false">
+        <div class="search-bar">
+          <button type="button" class="eng-btn" id="enginePill">Cairn</button>
+          <input id="omniInput" type="search" enterkeyhint="search" placeholder="Search or URL..." autocomplete="off" spellcheck="false">
+          <button type="submit" class="go-btn" title="Go">→</button>
         </div>
-        <button type="submit" class="btn primary icon" title="Go">→</button>
       </form>
-      <div class="thumb-bar">
-        <div class="thumb-group">
-          <button class="btn icon" id="btnBack" title="Back">‹</button>
-          <button class="btn icon" id="btnFwd" title="Forward">›</button>
-          <button class="btn icon" id="btnReload" title="Reload">↻</button>
-          <button class="btn" id="btnTabs" title="Tabs">Tabs <span class="badge" id="tabCount">1</span></button>
-        </div>
-        <div class="thumb-group">
-          <button class="btn" id="btnGames" title="Game Mode">🎮 Games</button>
-          <button class="btn" id="btnAdblock" title="Adblock Data Hub">🛡 <span class="badge shield" id="blockedBadge">0</span></button>
-          <button class="btn icon" id="btnTheme" title="Toggle Pure Dark / Light">◐</button>
-          <button class="btn icon" id="btnFs" title="Fullscreen (F11)" style="display:none;">⛶</button>
-          <button class="btn icon" id="btnNewTab" title="New Tab">+</button>
-          <button class="btn icon" id="btnSettings" title="Settings">⋯</button>
-        </div>
+      <div class="nav-bar">
+        <button class="nav-btn" id="btnBack" title="Back">‹</button>
+        <button class="nav-btn" id="btnTabs" title="Tabs">▢ <span class="badge" id="tabCount">1</span></button>
+        <button class="nav-btn" id="btnGames" title="Game Mode">🎮</button>
+        <button class="nav-btn" id="btnAdblock" title="Shield">🛡 <span class="badge shield" id="blockedBadge">0</span></button>
+        <button class="nav-btn" id="btnSettings" title="Menu">⋯</button>
       </div>
     </div>
   </div>
 </div>
 
-<div class="safety-toast" id="safetyToast"></div>
+<div class="toast" id="safetyToast"></div>
 
 <div class="fs-pill" id="fsPill">
-  <span>Playing Fullscreen</span>
-  <button class="btn" style="padding:4px 10px;border-radius:999px;" id="btnExitFs">Exit (Esc)</button>
+  <span>Fullscreen</span>
+  <button class="btn sm" id="btnExitFs" style="border-radius:999px;background:#fff;color:#000;">Exit</button>
 </div>
 
 <!-- Search Engines Sheet -->
 <div class="sheet-backdrop" id="enginesSheet">
   <div class="sheet">
-    <h3>Search Engines &amp; !Bangs</h3>
-    <p class="sub">Pick your default engine, use <code>!bang query</code> shortcuts (e.g. <code>!ddg rust</code>, <code>!w linux</code>), or add any custom search engine using <code>{query}</code>.</p>
-    <div id="enginesList" style="margin-bottom:14px;"></div>
+    <h3>Search Engines</h3>
+    <p class="sub">Default engine or <code>!bang</code> shortcut (e.g. <code>!ddg rust</code>).</p>
+    <div id="enginesList" style="margin-bottom:12px;"></div>
     <form id="addEngineForm" style="border-top:1px solid var(--border);padding-top:12px;">
-      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">+ Add Custom Search Engine</div>
-      <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;">
-        <div class="field">
-          <label>Name *</label>
-          <input id="engNameInput" type="text" placeholder="MDN Web Docs" required>
-        </div>
-        <div class="field">
-          <label>Bang *</label>
-          <input id="engBangInput" type="text" placeholder="mdn" required>
-        </div>
+      <div style="display:grid;grid-template-columns:1fr 90px;gap:8px;">
+        <div class="field"><label>Name</label><input id="engNameInput" type="text" placeholder="MDN" required></div>
+        <div class="field"><label>Bang</label><input id="engBangInput" type="text" placeholder="mdn" required></div>
       </div>
-      <div class="field">
-        <label>Search URL Template (must contain <code>{query}</code>) *</label>
-        <input id="engUrlInput" type="text" placeholder="https://developer.mozilla.org/en-US/search?q={query}" required>
-      </div>
+      <div class="field"><label>URL Template (<code>{query}</code>)</label><input id="engUrlInput" type="text" placeholder="https://example.com/search?q={query}" required></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button type="button" class="btn" data-close="enginesSheet">Close</button>
-        <button type="submit" class="btn primary">Add Engine</button>
+        <button type="submit" class="btn primary">Add</button>
       </div>
     </form>
   </div>
 </div>
 
-<!-- Add Game Bottom Sheet -->
+<!-- Add Game Sheet -->
 <div class="sheet-backdrop" id="addGameSheet">
   <div class="sheet">
-    <h3>+ Add Web Game</h3>
-    <p class="sub">Paste any game URL or link. Cairn fetches its title and description and adds a Steam-style tile to Game Mode.</p>
+    <h3>Add Game</h3>
+    <p class="sub">Paste any web game URL to add a tile to Game Mode.</p>
     <form id="addGameForm">
-      <div class="field">
-        <label>Game URL / Link *</label>
-        <input id="gameUrlInput" type="text" placeholder="https://play2048.co/" required>
-      </div>
-      <div class="field">
-        <label>Custom Title (optional — auto-fetched if blank)</label>
-        <input id="gameTitleInput" type="text" placeholder="Auto-detect from page title">
-      </div>
+      <div class="field"><label>Game URL</label><input id="gameUrlInput" type="text" placeholder="https://play2048.co/" required></div>
+      <div class="field"><label>Title (optional)</label><input id="gameTitleInput" type="text" placeholder="Auto-detect"></div>
       <div class="field">
         <label>Category</label>
         <select id="gameCatInput">
@@ -481,90 +421,104 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       </div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button type="button" class="btn" data-close="addGameSheet">Cancel</button>
-        <button type="submit" class="btn primary">Add to Library</button>
+        <button type="submit" class="btn primary">Add</button>
       </div>
     </form>
   </div>
 </div>
 
-<!-- Adblock Data Hub Sheet -->
+<!-- Adblock Sheet -->
 <div class="sheet-backdrop" id="adblockSheet">
   <div class="sheet">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
       <div>
-        <h3>Unified Adblock Shield</h3>
-        <p class="sub" id="adblockSub">Combining 23 major open-source adblocker &amp; tracker databases.</p>
+        <h3>Adblock Shield</h3>
+        <p class="sub" id="adblockSub">23 open-source filter lists merged.</p>
       </div>
-      <button class="btn primary" id="btnAbToggle">ON</button>
+      <button class="btn primary sm" id="btnAbToggle">ON</button>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-      <button class="btn primary" id="btnSyncAll">↻ Sync ALL 23 Filter Lists</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <button class="btn primary sm" id="btnSyncAll">↻ Sync All 23 Lists</button>
       <span class="chip green" id="abRuleChip">0 rules</span>
       <span class="chip" id="abBlockedChip">0 blocked</span>
     </div>
-    <form id="abRuleForm" style="display:flex;gap:8px;margin-bottom:14px;">
-      <input id="abRuleInput" type="text" placeholder="Add custom rule (e.g. ||ads.example.com^ or ##.banner)" style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:8px 12px;color:var(--text);font-size:13px;user-select:text;">
-      <button class="btn" type="submit">Add</button>
+    <form id="abRuleForm" style="display:flex;gap:6px;margin-bottom:10px;">
+      <input id="abRuleInput" type="text" placeholder="||ads.example.com^" style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
+      <button class="btn sm" type="submit">Add</button>
     </form>
     <div id="abSourcesList"></div>
   </div>
 </div>
 
-<!-- Settings Sheet -->
+<!-- Minimal Menu / Settings Sheet -->
 <div class="sheet-backdrop" id="settingsSheet">
   <div class="sheet">
-    <h3>Settings, Safety &amp; Ergonomics</h3>
-    <p class="sub">Simple one-handed pure dark/light browser powered by Cairn Search v0.2.</p>
-    <div class="list-row">
-      <div><strong>Theme</strong><div class="lr-meta">Pure OLED #000000 or Pure #FFFFFF</div></div>
-      <button class="btn" id="setThemeBtn">Switch</button>
+    <h3>Menu</h3>
+    <p class="sub" id="menuMeta">Cairn Search v0.3 • Pure OLED</p>
+    <div class="quick-actions">
+      <button class="btn sm" id="btnNewTab">+ Tab</button>
+      <button class="btn sm" id="btnPrivTab">Private</button>
+      <button class="btn sm" id="btnTheme">◐ Theme</button>
+      <button class="btn sm" id="btnReload">↻ Reload</button>
     </div>
-    <div class="list-row">
-      <div><strong>One-Hand Thumb Dock</strong><div class="lr-meta">Align controls toward your thumb</div></div>
+    <div class="row">
+      <div><strong>Reasoning Loops</strong><div class="sub">Dory-style elastic refinement (1× fast – 4× deep)</div></div>
       <div style="display:flex;gap:4px;">
-        <button class="btn" data-hand="left">L</button>
-        <button class="btn" data-hand="center">C</button>
-        <button class="btn" data-hand="right">R</button>
+        <button class="btn sm" data-loop="1">1×</button>
+        <button class="btn sm" data-loop="2">2×</button>
+        <button class="btn sm" data-loop="3">3×</button>
+        <button class="btn sm" data-loop="4">4×</button>
       </div>
     </div>
-    <div class="list-row">
-      <div><strong>Smooth 120 FPS Animations</strong><div class="lr-meta" id="fpsReadout">Target: 120 FPS (8.33 ms)</div></div>
-      <button class="btn" id="setMotionBtn">120 FPS</button>
+    <div class="row">
+      <div><strong>Search Engines</strong><div class="sub">Default engine &amp; !bang shortcuts</div></div>
+      <button class="btn sm" id="openEnginesFromSettings">Manage</button>
     </div>
-    <div class="list-row">
-      <div><strong>HTTPS-Only Mode</strong><div class="lr-meta">Auto-upgrade http:// to https:// (skips localhost)</div></div>
-      <button class="btn primary" id="setHttpsBtn">ON</button>
+    <div class="row">
+      <div><strong>One-Hand Align</strong><div class="sub">Bottom dock thumb zone</div></div>
+      <div style="display:flex;gap:4px;">
+        <button class="btn sm" data-hand="left">L</button>
+        <button class="btn sm" data-hand="center">C</button>
+        <button class="btn sm" data-hand="right">R</button>
+      </div>
     </div>
-    <div class="list-row">
-      <div><strong>Strip Tracking Parameters</strong><div class="lr-meta">Remove utm_*, fbclid, gclid from URLs</div></div>
-      <button class="btn primary" id="setStripBtn">ON</button>
+    <div class="row">
+      <div><strong>HTTPS-Only</strong><div class="sub">Upgrade http:// links automatically</div></div>
+      <button class="btn sm primary" id="setHttpsBtn">ON</button>
     </div>
-    <div class="list-row">
-      <div><strong>Anti-Fingerprint (DNT / GPC)</strong><div class="lr-meta">Signal Global Privacy Control &amp; Do Not Track</div></div>
-      <button class="btn primary" id="setFpBtn">ON</button>
+    <div class="row">
+      <div><strong>Strip Trackers</strong><div class="sub">Remove utm_*, fbclid, gclid</div></div>
+      <button class="btn sm primary" id="setStripBtn">ON</button>
     </div>
-    <div class="list-row">
-      <div><strong>Search Engines &amp; !Bangs</strong><div class="lr-meta">Add custom engines or change default</div></div>
-      <button class="btn" id="openEnginesFromSettings">Manage</button>
+    <div class="row">
+      <div><strong>DNT / GPC</strong><div class="sub">Anti-fingerprint privacy signal</div></div>
+      <button class="btn sm primary" id="setFpBtn">ON</button>
     </div>
-    <div class="list-row">
-      <div><strong>Cairn WAL &amp; TLS</strong><div class="lr-meta" id="walReadout">WAL 0 B • TLS ready</div></div>
-      <button class="btn" id="btnCompactWal">Compact</button>
+    <div class="row">
+      <div><strong>Index &amp; WAL</strong><div class="sub" id="walReadout">0 docs • WAL 0 B</div></div>
+      <button class="btn sm" id="btnCompactWal">Compact</button>
     </div>
-    <div class="list-row" style="flex-direction:column;align-items:stretch;">
-      <div><strong>Crawl Website into Cairn Search</strong><div class="lr-meta">Supports XML sitemaps &amp; conditional GET (304)</div></div>
-      <form id="crawlForm" style="display:flex;gap:6px;margin-top:6px;">
-        <input id="crawlUrlInput" type="text" placeholder="https://example.com" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
-        <button class="btn primary" type="submit">Crawl</button>
+    <div class="row">
+      <div><strong>Forward / Explain / Fullscreen</strong><div class="sub">Extra controls</div></div>
+      <div style="display:flex;gap:4px;">
+        <button class="btn sm" id="btnFwd">›</button>
+        <button class="btn sm" id="btnExplain">Why</button>
+        <button class="btn sm" id="btnFs">⛶</button>
+      </div>
+    </div>
+    <div style="padding:10px 0;border-bottom:1px solid var(--border);">
+      <form id="crawlForm" style="display:flex;gap:6px;">
+        <input id="crawlUrlInput" type="text" placeholder="Crawl URL (https://...)" style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
+        <button class="btn sm primary" type="submit">Crawl</button>
       </form>
-      <div id="crawlStatus" class="lr-meta" style="margin-top:4px;"></div>
+      <div id="crawlStatus" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
     </div>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;margin-top:14px;">
+    <div style="display:flex;gap:8px;justify-content:space-between;margin-top:12px;">
       <div style="display:flex;gap:6px;">
-        <button class="btn danger" id="btnClearData">Clear Data</button>
-        <button class="btn danger" id="btnResetLearn">Reset Learning</button>
+        <button class="btn sm danger" id="btnClearData">Clear</button>
+        <button class="btn sm danger" id="btnResetLearn">Reset AI</button>
       </div>
-      <button class="btn" data-close="settingsSheet">Done</button>
+      <button class="btn sm" data-close="settingsSheet">Done</button>
     </div>
   </div>
 </div>
@@ -591,25 +545,25 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     engines: { default_id: "cairn", engines: [] },
     tls_backend: "",
     recent_searches: [],
-    search: { documents: 0, total_clicks: 0, mean_reciprocal_rank: 0, wal_bytes: 0 },
+    search: { documents: 0, total_clicks: 0, mean_reciprocal_rank: 0, wal_bytes: 0, recurrent_loops: 2, recurrent_updates: 0 },
     adblock: { enabled: true, blocked_count: 0, total_rules: 0, sources: [] },
     last_results: null,
+    searching_live: false,
     active_category: "All",
-    game_filter: "",
     show_explain: false,
     tab_drawer_open: false,
-    live_fps: 120,
     last_search_ts: 0,
   };
 
   let suggestTimer = null;
   let toastTimer = null;
   let omniSuggestOpen = false;
+  let isTyping = false;
 
   function activeEngine() {
     const list = (app.engines && app.engines.engines) || [];
     const defId = (app.engines && app.engines.default_id) || "cairn";
-    return list.find(e => e.id === defId) || { id: "cairn", name: "Cairn Search", bang: "cairn", is_cairn: true };
+    return list.find(e => e.id === defId) || { id: "cairn", name: "Cairn", bang: "cairn", is_cairn: true };
   }
 
   function formatBytes(n) {
@@ -619,6 +573,10 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     return `${(v / 1048576).toFixed(2)} MB`;
   }
 
+  function esc(s) {
+    return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+
   function showToast(msg, isWarn = false) {
     const el = document.getElementById("safetyToast");
     if (!el || !msg) return;
@@ -626,12 +584,16 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     el.classList.toggle("warn", !!isWarn);
     el.classList.add("open");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("open"), 4200);
+    toastTimer = setTimeout(() => el.classList.remove("open"), 3600);
+  }
+
+  function setTyping(on) {
+    isTyping = !!on;
+    document.body.classList.toggle("typing", isTyping);
   }
 
   function setSuggestOpen(target, open) {
-    const id = target === "hero" ? "heroSuggest" : "omniSuggest";
-    const box = document.getElementById(id);
+    const box = document.getElementById(target === "hero" ? "heroSuggest" : "omniSuggest");
     if (box) box.classList.toggle("open", !!open);
     if (target === "omni" && omniSuggestOpen !== !!open) {
       omniSuggestOpen = !!open;
@@ -642,65 +604,45 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   function requestSuggest(target, value) {
     clearTimeout(suggestTimer);
     const trimmed = String(value || "").trim();
-    if (!trimmed) {
-      setSuggestOpen(target, false);
-      return;
-    }
+    if (!trimmed) { setSuggestOpen(target, false); return; }
     suggestTimer = setTimeout(() => {
       if (trimmed.startsWith("!") && !trimmed.includes(" ")) {
         renderSuggest(target, { query: trimmed, instant_answer: null, suggestions: [] });
         return;
       }
       send({ type: "suggest", target, query: trimmed });
-    }, 55);
+    }, 60);
   }
 
   function renderSuggest(target, payload) {
-    const boxId = target === "hero" ? "heroSuggest" : "omniSuggest";
-    const box = document.getElementById(boxId);
+    const box = document.getElementById(target === "hero" ? "heroSuggest" : "omniSuggest");
     if (!box) return;
     const q = String(payload.query || "").trim();
     const rows = [];
-
     if (payload.instant_answer) {
       const a = payload.instant_answer;
-      rows.push(`<div class="suggest-item" data-pick="${esc(a.result)}">
-        <div class="si-left"><span>=</span><strong class="si-val">${esc(a.result)}</strong></div>
-        <span class="si-meta">${esc(a.kind)} • ${esc(a.expression)}</span>
-      </div>`);
+      rows.push(`<div class="suggest-item" data-pick="${esc(a.result)}"><strong class="si-val">= ${esc(a.result)}</strong><span class="si-meta">${esc(a.kind)}</span></div>`);
     }
-
     if (q.startsWith("!") && !q.includes(" ")) {
       const kw = q.slice(1).toLowerCase();
-      const engines = (app.engines && app.engines.engines) || [];
-      engines
+      ((app.engines && app.engines.engines) || [])
         .filter(e => !kw || e.bang.startsWith(kw) || e.name.toLowerCase().includes(kw))
         .slice(0, 5)
         .forEach(e => {
-          const fill = `!${e.bang} `;
-          rows.push(`<div class="suggest-item" data-fill="${esc(fill)}" data-target="${target}">
-            <div class="si-left"><span>!</span><span class="si-val"><strong>!${esc(e.bang)}</strong> — ${esc(e.name)}</span></div>
-            <span class="si-meta">bang shortcut</span>
-          </div>`);
+          rows.push(`<div class="suggest-item" data-fill="!${esc(e.bang)} "><span class="si-val"><strong>!${esc(e.bang)}</strong> ${esc(e.name)}</span><span class="si-meta">engine</span></div>`);
         });
     } else {
-      (payload.suggestions || []).slice(0, 6).forEach(s => {
-        rows.push(`<div class="suggest-item" data-pick="${esc(s)}">
-          <div class="si-left"><span>⌕</span><span class="si-val">${esc(s)}</span></div>
-          <span class="si-meta">Cairn</span>
-        </div>`);
+      (payload.suggestions || []).slice(0, 5).forEach(s => {
+        rows.push(`<div class="suggest-item" data-pick="${esc(s)}"><span class="si-val">${esc(s)}</span><span class="si-meta">⌕</span></div>`);
       });
     }
-
-    if (!rows.length) {
-      setSuggestOpen(target, false);
-      return;
-    }
+    if (!rows.length) { setSuggestOpen(target, false); return; }
     box.innerHTML = rows.join("");
     box.querySelectorAll("[data-pick]").forEach(el => {
       el.onmousedown = (e) => {
         e.preventDefault();
         setSuggestOpen(target, false);
+        setTyping(false);
         send({ type: "omnibox", value: el.dataset.pick });
       };
     });
@@ -708,72 +650,54 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       el.onmousedown = (e) => {
         e.preventDefault();
         const input = document.getElementById(target === "hero" ? "heroInput" : "omniInput");
-        if (input) {
-          input.value = el.dataset.fill;
-          input.focus();
-        }
+        if (input) { input.value = el.dataset.fill; input.focus(); }
         setSuggestOpen(target, false);
       };
     });
     setSuggestOpen(target, true);
   }
 
-  // Real-time 120 Hz frame meter via requestAnimationFrame.
-  let frameCount = 0, fpsTimer = performance.now();
-  function fpsTick(now) {
-    frameCount++;
-    if (now - fpsTimer >= 500) {
-      app.live_fps = Math.min(240, Math.round((frameCount * 1000) / (now - fpsTimer)));
-      frameCount = 0; fpsTimer = now;
-      const el = document.getElementById("fpsReadout");
-      if (el) el.textContent = `Live: ${app.live_fps} FPS • Target: ${app.smooth_120fps ? "120 FPS (8.33 ms)" : "Reduced"}`;
-      const tel = document.getElementById("fpsChip");
-      if (tel) tel.textContent = `${app.live_fps} FPS`;
-    }
-    requestAnimationFrame(fpsTick);
-  }
-  requestAnimationFrame(fpsTick);
-
-  function esc(s) {
-    return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-  }
-
   window.__CAIRN_UPDATE__ = (state) => {
     const prevResults = app.last_results;
+    const prevLive = app.searching_live;
     app = Object.assign(app, state);
     if (state.last_results === undefined) app.last_results = prevResults;
+    if (state.searching_live === undefined) app.searching_live = prevLive;
     applyChrome();
     render();
   };
 
   window.__CAIRN_SEARCH_RESULTS__ = (res) => {
     app.last_results = res;
+    app.searching_live = !!res.searching_live;
     app.last_search_ts = performance.now();
     app.game_mode = false;
     setSuggestOpen("omni", false);
     setSuggestOpen("hero", false);
+    setTyping(false);
+    applyChrome();
     render();
   };
 
   window.__CAIRN_SUGGEST__ = (payload) => {
-    if (!payload) return;
-    renderSuggest(payload.target === "hero" ? "hero" : "omni", payload);
+    if (payload) renderSuggest(payload.target === "hero" ? "hero" : "omni", payload);
   };
 
   window.__CAIRN_SAFETY_WARN__ = (msg) => showToast(msg, true);
-
   window.__CAIRN_STATUS__ = (msg) => {
     const el = document.getElementById("crawlStatus");
     if (el) el.textContent = msg;
     const ab = document.getElementById("adblockSub");
     if (ab && msg.toLowerCase().includes("filter")) ab.textContent = msg;
-    showToast(msg, msg.toLowerCase().includes("could not") || msg.toLowerCase().includes("error") || msg.toLowerCase().includes("blocked"));
+    showToast(msg, /error|could not|blocked/i.test(msg));
   };
 
   function applyChrome() {
     document.documentElement.setAttribute("data-theme", app.theme);
     document.documentElement.setAttribute("data-hand", app.hand_mode);
     document.documentElement.setAttribute("data-motion", app.smooth_120fps ? "120" : "off");
+    const isHome = !app.compact_dock && !app.game_mode && !app.last_results;
+    document.body.classList.toggle("is-home", isHome);
     document.body.classList.toggle("compact-dock", !!app.compact_dock && !app.game_mode);
     document.body.classList.toggle("fs-mode", !!app.fullscreen);
 
@@ -781,22 +705,14 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const eng = activeEngine();
     document.getElementById("tabCount").textContent = app.tabs.length;
     document.getElementById("blockedBadge").textContent = app.adblock.blocked_count || 0;
-    document.getElementById("btnBack").disabled = !(active && active.can_back);
-    document.getElementById("btnFwd").disabled = !(active && active.can_forward);
-    document.getElementById("btnFs").style.display = (active && !active.is_internal) ? "inline-flex" : "none";
-    document.getElementById("btnGames").classList.toggle("primary", !!app.game_mode);
+    document.getElementById("btnBack").disabled = !(active && active.can_back) && !app.last_results && !app.game_mode;
+    document.getElementById("btnGames").classList.toggle("active", !!app.game_mode);
 
     const pill = document.getElementById("enginePill");
-    if (pill) {
-      const short = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
-      pill.textContent = `${short} ▾`;
-      pill.title = `Default: ${eng.name} (click to switch or add)`;
-    }
-
-    const input = document.getElementById("omniInput");
-    input.placeholder = `Search ${eng.name}, !bang, or URL...`;
-    if (document.activeElement !== input && active) {
-      input.value = active.is_internal ? "" : active.url;
+    if (pill) pill.textContent = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
+    const omniIn = document.getElementById("omniInput");
+    if (document.activeElement !== omniIn && active) {
+      omniIn.value = active.is_internal ? (app.last_results ? app.last_results.query : "") : active.url;
     }
 
     const strip = document.getElementById("tabStrip");
@@ -805,10 +721,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
         <span>${t.is_game ? "🎮" : (t.is_private ? "🕶" : "◌")}</span>
         <span class="t-title">${esc(t.title || "New Tab")}</span>
-        <span class="t-close" data-close-tab="${t.id}">×</span>
+        <span data-close-tab="${t.id}" style="opacity:0.65;">×</span>
       </div>
-    `).join("") + `<button class="tab-pill" id="stripNewTab">+ New</button><button class="tab-pill private" id="stripPrivateTab">🕶 Private</button>`;
-
+    `).join("") + `<button class="tab-pill" id="stripNewTab">+ Tab</button>`;
     strip.querySelectorAll("[data-switch]").forEach(el => {
       el.onclick = (e) => {
         if (e.target.dataset.closeTab) return;
@@ -816,82 +731,58 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       };
     });
     strip.querySelectorAll("[data-close-tab]").forEach(el => {
-      el.onclick = (e) => {
-        e.stopPropagation();
-        send({ type: "close_tab", id: Number(el.dataset.closeTab) });
-      };
+      el.onclick = (e) => { e.stopPropagation(); send({ type: "close_tab", id: Number(el.dataset.closeTab) }); };
     });
     const snt = document.getElementById("stripNewTab");
     if (snt) snt.onclick = () => send({ type: "new_tab" });
-    const spt = document.getElementById("stripPrivateTab");
-    if (spt) spt.onclick = () => send({ type: "new_private_tab" });
 
-    // Search engines sheet list
+    // Engines sheet
     const engList = document.getElementById("enginesList");
     if (engList && app.engines && app.engines.engines) {
       engList.innerHTML = app.engines.engines.map(e => `
-        <div class="list-row">
+        <div class="row">
           <div style="min-width:0;">
-            <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span> ${e.is_default ? `<span class="chip green" style="padding:2px 6px;font-size:10px;">Default</span>` : ""}
-            <div class="lr-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${e.is_cairn ? "Local self-improving Cairn Search engine" : esc(e.url_template)}</div>
+            <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span>
+            <div class="sub">${e.is_cairn ? "Local + Live AI Search" : esc(e.url_template)}</div>
           </div>
-          <div style="display:flex;gap:5px;flex-shrink:0;">
-            <button class="btn ${e.is_default ? "primary" : ""}" style="padding:5px 10px;" data-use-eng="${esc(e.id)}">${e.is_default ? "Active" : "Use"}</button>
-            ${e.builtin ? "" : `<button class="btn danger" style="padding:5px 9px;" data-rm-eng="${esc(e.id)}" title="Remove">×</button>`}
+          <div style="display:flex;gap:4px;">
+            <button class="btn sm ${e.is_default ? "primary" : ""}" data-use-eng="${esc(e.id)}">${e.is_default ? "On" : "Use"}</button>
+            ${e.builtin ? "" : `<button class="btn sm danger" data-rm-eng="${esc(e.id)}">×</button>`}
           </div>
         </div>
       `).join("");
-      engList.querySelectorAll("[data-use-eng]").forEach(btn => {
-        btn.onclick = () => send({ type: "set_search_engine", id: btn.dataset.useEng });
-      });
-      engList.querySelectorAll("[data-rm-eng]").forEach(btn => {
-        btn.onclick = () => send({ type: "remove_search_engine", id: btn.dataset.rmEng });
-      });
+      engList.querySelectorAll("[data-use-eng]").forEach(b => b.onclick = () => send({ type: "set_search_engine", id: b.dataset.useEng }));
+      engList.querySelectorAll("[data-rm-eng]").forEach(b => b.onclick = () => send({ type: "remove_search_engine", id: b.dataset.rmEng }));
     }
 
-    // Adblock sheet content
+    // Adblock sheet
     const abBtn = document.getElementById("btnAbToggle");
-    if (abBtn) {
-      abBtn.textContent = app.adblock.enabled ? "ON" : "OFF";
-      abBtn.classList.toggle("primary", !!app.adblock.enabled);
-    }
-    const rChip = document.getElementById("abRuleChip");
-    if (rChip) rChip.textContent = `${(app.adblock.total_rules || 0).toLocaleString()} unique rules`;
-    const bChip = document.getElementById("abBlockedChip");
-    if (bChip) bChip.textContent = `${app.adblock.blocked_count || 0} blocked`;
+    if (abBtn) { abBtn.textContent = app.adblock.enabled ? "ON" : "OFF"; abBtn.classList.toggle("primary", !!app.adblock.enabled); }
+    document.getElementById("abRuleChip").textContent = `${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("abBlockedChip").textContent = `${app.adblock.blocked_count || 0} blocked`;
     const listEl = document.getElementById("abSourcesList");
     if (listEl && app.adblock.sources) {
       listEl.innerHTML = app.adblock.sources.map(s => `
-        <div class="list-row">
-          <div style="min-width:0;">
-            <strong>${esc(s.name)}</strong> <span class="badge">${esc(s.ecosystem)}</span>
-            <div class="lr-meta">${esc(s.last_status)}</div>
-          </div>
-          <button class="btn ${s.enabled ? "primary" : ""}" style="padding:5px 10px;" data-toggle-src="${esc(s.id)}">${s.enabled ? "On" : "Off"}</button>
+        <div class="row">
+          <div style="min-width:0;"><strong>${esc(s.name)}</strong><div class="sub">${esc(s.last_status)}</div></div>
+          <button class="btn sm ${s.enabled ? "primary" : ""}" data-toggle-src="${esc(s.id)}">${s.enabled ? "On" : "Off"}</button>
         </div>
       `).join("");
-      listEl.querySelectorAll("[data-toggle-src]").forEach(btn => {
-        btn.onclick = () => send({ type: "adblock_toggle_source", id: btn.dataset.toggleSrc });
-      });
+      listEl.querySelectorAll("[data-toggle-src]").forEach(b => b.onclick = () => send({ type: "adblock_toggle_source", id: b.dataset.toggleSrc }));
     }
 
-    const setM = document.getElementById("setMotionBtn");
-    if (setM) setM.textContent = app.smooth_120fps ? "120 FPS" : "Reduced";
-
-    const syncToggle = (id, on) => {
-      const b = document.getElementById(id);
-      if (b) { b.textContent = on ? "ON" : "OFF"; b.classList.toggle("primary", !!on); }
-    };
-    syncToggle("setHttpsBtn", app.https_only);
-    syncToggle("setStripBtn", app.strip_tracking);
-    syncToggle("setFpBtn", app.anti_fingerprint);
-
-    const walEl = document.getElementById("walReadout");
-    if (walEl) {
-      const wb = (app.search && app.search.wal_bytes) || 0;
-      const tls = app.tls_backend || (app.search && app.search.tls_backend) || "rustls";
-      walEl.textContent = `WAL ${formatBytes(wb)} • ${tls}`;
-    }
+    // Settings readouts
+    const syncT = (id, on) => { const b = document.getElementById(id); if (b) { b.textContent = on ? "ON" : "OFF"; b.classList.toggle("primary", !!on); } };
+    syncT("setHttpsBtn", app.https_only);
+    syncT("setStripBtn", app.strip_tracking);
+    syncT("setFpBtn", app.anti_fingerprint);
+    const loops = (app.search && app.search.recurrent_loops) || 2;
+    document.querySelectorAll("[data-loop]").forEach(b => b.classList.toggle("primary", Number(b.dataset.loop) === loops));
+    const docs = (app.search && app.search.documents) || 0;
+    const wal = (app.search && app.search.wal_bytes) || 0;
+    const ups = (app.search && app.search.recurrent_updates) || 0;
+    document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} learns`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.3 • ${loops}× loops • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
   }
 
   function render() {
@@ -902,256 +793,186 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     } else if (app.last_results) {
       renderSearchResults(stage, app.last_results);
     } else {
-      // Preserve live typing in hero search input across background state updates.
       if (document.activeElement && document.activeElement.id === "heroInput") return;
       renderHome(stage);
     }
   }
 
   function renderHome(stage) {
-    const games = (app.games || []).slice(0, 6);
     const eng = activeEngine();
     const active = app.tabs.find(t => t.active);
     const isPriv = active && active.is_private;
+    const loops = (app.search && app.search.recurrent_loops) || 2;
     stage.innerHTML = `
-      <div class="top-pill-row">
-        <div class="brand"><span class="brand-dot"></span>${isPriv ? "PRIVATE TAB" : "CAIRN BROWSER"}</div>
-        <div class="telemetry">
-          <span class="chip" id="fpsChip">${app.live_fps} FPS</span>
-          <span class="chip green">🛡 ${(app.adblock.total_rules || 0).toLocaleString()} rules</span>
-          <span class="chip">Index ${app.search.documents || 0}</span>
-          <span class="chip">MRR ${(app.search.mean_reciprocal_rank || 0).toFixed(2)}</span>
-        </div>
+      <div class="topbar">
+        <div class="wordmark"><span class="dot ${isPriv ? "priv" : ""}"></span>${isPriv ? "PRIVATE" : "CAIRN"}</div>
+        <button class="subtle-pill" id="homeLoopPill">${loops}× AI</button>
       </div>
-      <div class="home-hero">
-        <div class="home-title">${isPriv ? "Private. Fast. Zero Ads." : "Search. Play. Zero Ads."}</div>
-        <div class="home-sub">Default: ${esc(eng.name)} • Type <code>!bang</code> for any engine • Math &amp; unit instant answers • 120 FPS</div>
-        <div class="hero-search-wrap">
-          <form class="hero-search" id="heroForm">
-            <button type="button" class="engine-pill" id="heroEngPill">${eng.is_cairn ? "Cairn" : "!" + esc(eng.bang)} ▾</button>
-            <input id="heroInput" type="text" placeholder="Search ${esc(eng.name)}, calculate 2+2, or paste URL..." autocomplete="off" autofocus>
-            <button class="btn primary" type="submit">Search</button>
+      <div class="home-wrap">
+        <div class="home-title">${isPriv ? "Private" : "Cairn"}</div>
+        <div class="search-wrap">
+          <form class="search-bar" id="heroForm">
+            <button type="button" class="eng-btn" id="heroEngPill">${eng.is_cairn ? "Cairn" : "!" + esc(eng.bang)}</button>
+            <input id="heroInput" type="search" enterkeyhint="search" placeholder="Search anything or enter URL" autocomplete="off" spellcheck="false">
+            <button class="go-btn" type="submit">→</button>
           </form>
           <div class="suggest-box down" id="heroSuggest"></div>
         </div>
-        <div class="quick-row">
-          ${(app.recent_searches || []).slice(0, 5).map(q => `<button class="pill" data-q="${esc(q)}">${esc(q)}</button>`).join("")}
-          <button class="pill active" id="homeOpenGames">🎮 Open Game Mode</button>
-          <button class="pill" id="homeDemoCrawl">⚡ Load Demo Web Index</button>
-          <button class="pill" id="homeOpenEngines">⌕ Engines</button>
-        </div>
-      </div>
-      <div class="quick-section">
-        <div class="section-head"><span>Game Library Preview</span><button class="btn" id="homeAddGame" style="padding:5px 10px;font-size:11px;">+ Add Game</button></div>
-        <div class="game-grid">
-          ${games.map(tileHtml).join("")}
-          <div class="game-tile tile-add" id="homeAddTile"><div class="plus">+</div><div style="font-size:12px;font-weight:600;">Add Game URL</div></div>
-        </div>
+        ${(app.recent_searches || []).length ? `
+          <div class="recent-row">
+            ${(app.recent_searches || []).slice(0, 4).map(q => `<button class="chip" data-q="${esc(q)}">${esc(q)}</button>`).join("")}
+          </div>
+        ` : ""}
       </div>
     `;
     const heroIn = document.getElementById("heroInput");
+    heroIn.onfocus = () => {
+      setTyping(true);
+      setTimeout(() => heroIn.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
+    };
     heroIn.oninput = (e) => requestSuggest("hero", e.target.value);
-    heroIn.onblur = () => setTimeout(() => setSuggestOpen("hero", false), 140);
+    heroIn.onblur = () => setTimeout(() => { setSuggestOpen("hero", false); setTyping(false); }, 150);
     document.getElementById("heroEngPill").onclick = () => openSheet("enginesSheet");
+    document.getElementById("homeLoopPill").onclick = () => openSheet("settingsSheet");
     document.getElementById("heroForm").onsubmit = (e) => {
       e.preventDefault();
-      setSuggestOpen("hero", false);
       const v = heroIn.value.trim();
-      if (v) send({ type: "omnibox", value: v });
+      if (!v) return;
+      heroIn.blur();
+      setSuggestOpen("hero", false);
+      setTyping(false);
+      send({ type: "omnibox", value: v });
     };
-    stage.querySelectorAll("[data-q]").forEach(el => {
-      el.onclick = () => send({ type: "omnibox", value: el.dataset.q });
-    });
-    document.getElementById("homeOpenGames").onclick = () => send({ type: "toggle_game_mode", open: true });
-    document.getElementById("homeDemoCrawl").onclick = () => send({ type: "seed_demo" });
-    document.getElementById("homeOpenEngines").onclick = () => openSheet("enginesSheet");
-    document.getElementById("homeAddGame").onclick = () => openSheet("addGameSheet");
-    document.getElementById("homeAddTile").onclick = () => openSheet("addGameSheet");
-    bindTileEvents(stage);
+    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => send({ type: "omnibox", value: el.dataset.q }));
   }
 
   function renderSearchResults(stage, res) {
     const hits = res.hits || [];
     const ans = res.instant_answer;
     stage.innerHTML = `
-      <div class="top-pill-row">
-        <div class="brand" style="cursor:pointer;" id="backHome"><span class="brand-dot"></span>CAIRN SEARCH</div>
-        <div class="telemetry">
-          <span class="chip" id="fpsChip">${app.live_fps} FPS</span>
-          <button class="chip" style="cursor:pointer;" id="toggleExplain">${app.show_explain ? "Hide Explain" : "Explain"}</button>
-          <button class="chip" style="cursor:pointer;" id="clearRes">Home</button>
-        </div>
+      <div class="topbar">
+        <div class="wordmark" id="backHome"><span class="dot"></span>CAIRN</div>
+        <button class="subtle-pill" id="toggleLoops">${res.recurrent_loops || 2}× AI</button>
       </div>
       <div class="results-wrap">
-        <div class="meta-bar">
-          <strong>"${esc(res.query)}"</strong>
-          <span>${res.total_matches} match(es)</span>
-          <span>Query #${res.query_id}</span>
-          ${(res.expanded_terms || []).map(t => `<span class="chip">+${esc(t.term)}</span>`).join("")}
-        </div>
+        ${app.searching_live ? `<div class="live-bar"><span class="pulse"></span>Searching live web &amp; learning…</div>` : ""}
         ${ans ? `
           <div class="instant-card">
-            <div>
-              <div class="instant-expr">${esc(ans.kind)} • ${esc(ans.expression)}</div>
-              <div class="instant-val">${esc(ans.result)}</div>
-            </div>
-            <button class="btn" id="copyInstant">Copy</button>
+            <div><div class="instant-expr">${esc(ans.expression)}</div><div class="instant-val">${esc(ans.result)}</div></div>
+            <button class="btn sm" id="copyInstant">Copy</button>
           </div>
         ` : ""}
-        ${(res.spell_suggestions || []).length ? `<div class="meta-bar">Did you mean: ${(res.spell_suggestions).map(s => `<button class="pill" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join(" ")}</div>` : ""}
-        ${(res.related_queries || []).length ? `<div class="meta-bar">Related: ${(res.related_queries).map(rq => `<button class="pill" data-q="${esc(rq)}">${esc(rq)}</button>`).join(" ")}</div>` : ""}
-        ${hits.length === 0 && !ans ? `<div class="result-card"><div class="result-title">No indexed matches yet</div><div class="result-snippet">Crawl a website from Settings (⋯), try <code>!ddg ${esc(res.query)}</code> to search another engine, or load the demo web index.</div></div>` : ""}
+        ${(res.spell_suggestions || []).length ? `<div class="chip-row"><span style="font-size:12px;color:var(--muted);padding:5px 0;">Did you mean:</span>${res.spell_suggestions.map(s => `<button class="chip" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join("")}</div>` : ""}
+        ${(res.expanded_terms || []).length ? `<div class="chip-row">${res.expanded_terms.map(t => `<span class="chip">+${esc(t.term)}</span>`).join("")}</div>` : ""}
+        ${hits.length === 0 && !ans && !app.searching_live ? `
+          <div class="hit" style="cursor:default;">
+            <div class="hit-title">No results found</div>
+            <div class="hit-snip">Check your connection or try <button class="chip" data-q="!ddg ${esc(res.query)}">!ddg ${esc(res.query)}</button></div>
+          </div>
+        ` : ""}
         ${hits.map(h => `
-          <div class="result-card" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
-            <div class="result-url">${esc(h.url)}</div>
-            <div class="result-title">${esc(h.title)}</div>
-            <div class="result-snippet">${esc(h.snippet)}</div>
-            <div class="result-actions">
-              <span>score ${Number(h.score).toFixed(3)} • pr ${Number(h.pagerank).toFixed(2)} • ctr ${Number(h.query_doc_ctr).toFixed(2)}</span>
+          <div class="hit" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
+            <div class="hit-meta">
+              <span>${esc(shortHost(h.url))}</span>
+              ${h.learned ? `<span class="learned-tag">• Learned</span>` : ""}
+            </div>
+            <div class="hit-title">${esc(h.title)}</div>
+            <div class="hit-snip">${esc(h.snippet)}</div>
+            <div class="hit-foot">
+              <span style="font-size:11px;color:var(--muted);">${app.show_explain ? `score ${Number(h.score).toFixed(2)} • Δ${Number(h.recurrent_delta || 0).toFixed(2)}` : ""}</span>
               <div style="display:flex;gap:6px;">
-                <button class="btn" style="padding:4px 9px;font-size:11px;" data-rate="1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👍</button>
-                <button class="btn" style="padding:4px 9px;font-size:11px;" data-rate="-1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👎</button>
+                <button class="rate-btn" data-rate="1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👍</button>
+                <button class="rate-btn" data-rate="-1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👎</button>
               </div>
             </div>
-            ${app.show_explain && h.contributions ? `<div class="explain-box">${Object.entries(h.contributions).filter(([,v]) => Math.abs(v) > 0.005).map(([k,v]) => `${k}=${v > 0 ? "+" : ""}${Number(v).toFixed(2)}`).join("  ")}</div>` : ""}
           </div>
         `).join("")}
+        ${(res.related_queries || []).length ? `<div class="chip-row" style="margin-top:12px;">${res.related_queries.map(rq => `<button class="chip" data-q="${esc(rq)}">${esc(rq)}</button>`).join("")}</div>` : ""}
       </div>
     `;
     const cp = document.getElementById("copyInstant");
-    if (cp && ans) {
-      cp.onclick = () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(ans.result).catch(() => {});
-        showToast(`Copied: ${ans.result}`);
-      };
-    }
-    document.getElementById("backHome").onclick = () => { app.last_results = null; render(); };
-    document.getElementById("clearRes").onclick = () => { app.last_results = null; render(); };
-    document.getElementById("toggleExplain").onclick = () => { app.show_explain = !app.show_explain; render(); };
-    stage.querySelectorAll("[data-q]").forEach(el => {
-      el.onclick = () => send({ type: "omnibox", value: el.dataset.q });
-    });
+    if (cp && ans) cp.onclick = () => { if (navigator.clipboard) navigator.clipboard.writeText(ans.result).catch(() => {}); showToast(`Copied ${ans.result}`); };
+    document.getElementById("backHome").onclick = () => { app.last_results = null; app.searching_live = false; applyChrome(); render(); };
+    document.getElementById("toggleLoops").onclick = () => openSheet("settingsSheet");
+    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => send({ type: "omnibox", value: el.dataset.q }));
     stage.querySelectorAll("[data-open-url]").forEach(card => {
       card.onclick = (e) => {
         if (e.target.dataset.rate) return;
         const dwell = Math.max(5, Math.min(180, (performance.now() - app.last_search_ts) / 1000));
-        send({
-          type: "search_click",
-          query_id: Number(card.dataset.qid),
-          doc_id: Number(card.dataset.docId),
-          url: card.dataset.openUrl,
-          dwell_secs: dwell,
-        });
+        send({ type: "search_click", query_id: Number(card.dataset.qid), doc_id: Number(card.dataset.docId), url: card.dataset.openUrl, dwell_secs: dwell });
       };
     });
     stage.querySelectorAll("[data-rate]").forEach(btn => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        send({
-          type: "search_rate",
-          query_id: Number(btn.dataset.qid),
-          doc_id: Number(btn.dataset.doc),
-          rating: Number(btn.dataset.rate),
-        });
+        send({ type: "search_rate", query_id: Number(btn.dataset.qid), doc_id: Number(btn.dataset.doc), rating: Number(btn.dataset.rate) });
+        showToast(Number(btn.dataset.rate) > 0 ? "Learned: boosted" : "Learned: lowered");
       };
     });
   }
 
+  function shortHost(u) {
+    try { return new URL(u).hostname.replace(/^www\./, ""); } catch (_) { return u; }
+  }
+
   function renderGameMode(stage) {
     const games = app.games || [];
-    const cats = ["All", "Favorites", "Recent", "Puzzle", "Strategy", "Action", "Arcade", "Sim", "Custom"];
-    const q = (app.game_filter || "").toLowerCase();
-    let list = games.filter(g => {
-      if (q && !g.title.toLowerCase().includes(q) && !g.domain.toLowerCase().includes(q)) return false;
+    const cats = ["All", "Favorites", "Puzzle", "Strategy", "Action", "Arcade", "Sim", "Custom"];
+    const list = games.filter(g => {
       if (app.active_category === "Favorites") return g.favorite;
-      if (app.active_category === "Recent") return g.play_count > 0;
       if (app.active_category !== "All") return g.category === app.active_category;
       return true;
     });
-    if (app.active_category === "Recent") list.sort((a,b) => b.last_played - a.last_played);
-    const featured = [...games].sort((a,b) => b.last_played - a.last_played || b.play_count - a.play_count)[0];
-
     stage.innerHTML = `
-      <div class="top-pill-row">
-        <div class="brand"><span class="brand-dot"></span>GAME MODE</div>
-        <div class="telemetry">
-          <span class="chip" id="fpsChip">${app.live_fps} FPS</span>
-          <span class="chip">${games.length} games</span>
-          <button class="btn primary" style="padding:6px 12px;" id="gmAddBtn">+ Add Game</button>
-          <button class="btn" style="padding:6px 12px;" id="gmExitBtn">Browser</button>
+      <div class="gm-head">
+        <div class="gm-title">Games</div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn sm primary" id="gmAddBtn">+ Add</button>
+          <button class="btn sm" id="gmExitBtn">Done</button>
         </div>
       </div>
-      ${featured ? `
-      <div class="game-hero" style="background:linear-gradient(135deg, ${featured.accent_primary}, ${featured.accent_secondary});">
-        <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:rgba(255,255,255,0.72);">${esc(featured.category)} • ${featured.play_count} plays</div>
-        <h2>${esc(featured.title)}</h2>
-        <p>${esc(featured.description)}</p>
-        <div class="game-hero-actions">
-          <button class="btn" style="background:#fff;color:#000;border-color:#fff;" data-play="${featured.id}" data-fs="0">▶ Play</button>
-          <button class="btn" style="background:rgba(0,0,0,0.45);color:#fff;border-color:rgba(255,255,255,0.35);" data-play="${featured.id}" data-fs="1">⛶ Play Fullscreen</button>
-        </div>
-      </div>` : ""}
-      <div class="game-toolbar">
-        <div class="cat-pills">
-          ${cats.map(c => `<button class="pill ${app.active_category === c ? "active" : ""}" data-cat="${c}">${c}</button>`).join("")}
-        </div>
-        <input id="gmFilter" value="${esc(app.game_filter)}" placeholder="Filter library..." style="background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:7px 14px;color:var(--text);font-size:12px;outline:none;user-select:text;min-width:170px;">
+      <div class="chip-row" style="max-width:960px;margin:0 auto 12px;overflow-x:auto;flex-wrap:nowrap;">
+        ${cats.map(c => `<button class="chip ${app.active_category === c ? "active" : ""}" data-cat="${c}" style="flex-shrink:0;">${c}</button>`).join("")}
       </div>
-      <div class="game-grid">
-        ${list.map(tileHtml).join("")}
-        <div class="game-tile tile-add" id="gmAddTile"><div class="plus">+</div><div style="font-size:13px;font-weight:700;">Add Game Link</div><div style="font-size:11px;">Paste any URL</div></div>
+      <div class="gm-grid">
+        ${list.map(g => `
+          <div class="game-tile" data-tile-play="${g.id}">
+            <div class="tile-cover" style="background:linear-gradient(145deg, ${g.accent_primary}, ${g.accent_secondary});">
+              ${esc(g.monogram)}
+              <button class="tile-act rm" data-rm-game="${g.id}">×</button>
+              <button class="tile-act fav ${g.favorite ? "on" : ""}" data-fav="${g.id}">★</button>
+            </div>
+            <div class="tile-body">
+              <div class="tile-name">${esc(g.title)}</div>
+              <div class="tile-cat">${esc(g.category)}</div>
+            </div>
+          </div>
+        `).join("")}
+        <div class="game-tile tile-add" id="gmAddTile"><span style="font-size:28px;">+</span><span>Add Game URL</span></div>
       </div>
     `;
     document.getElementById("gmAddBtn").onclick = () => openSheet("addGameSheet");
     document.getElementById("gmAddTile").onclick = () => openSheet("addGameSheet");
     document.getElementById("gmExitBtn").onclick = () => send({ type: "toggle_game_mode", open: false });
-    document.getElementById("gmFilter").oninput = (e) => { app.game_filter = e.target.value; renderGameMode(stage); document.getElementById("gmFilter").focus(); };
-    stage.querySelectorAll("[data-cat]").forEach(el => {
-      el.onclick = () => { app.active_category = el.dataset.cat; renderGameMode(stage); };
-    });
-    stage.querySelectorAll("[data-play]").forEach(el => {
-      el.onclick = () => send({ type: "launch_game", id: Number(el.dataset.play), fullscreen: el.dataset.fs === "1" });
-    });
-    bindTileEvents(stage);
-  }
-
-  function tileHtml(g) {
-    return `
-      <div class="game-tile" data-tile-play="${g.id}">
-        <div class="tile-cover" style="background:linear-gradient(145deg, ${g.accent_primary}, ${g.accent_secondary});">
-          ${esc(g.monogram)}
-          <button class="tile-fav" style="right:auto;left:8px;opacity:0.78;" data-rm-game="${g.id}" title="Remove">×</button>
-          <button class="tile-fav ${g.favorite ? "on" : ""}" data-fav="${g.id}" title="Favorite">★</button>
-        </div>
-        <div class="tile-body">
-          <div class="tile-title">${esc(g.title)}</div>
-          <div class="tile-meta"><span>${esc(g.category)}</span><span>${g.play_count > 0 ? g.play_count + " plays" : esc(g.domain)}</span></div>
-        </div>
-      </div>
-    `;
-  }
-
-  function bindTileEvents(root) {
-    root.querySelectorAll("[data-tile-play]").forEach(el => {
+    stage.querySelectorAll("[data-cat]").forEach(el => el.onclick = () => { app.active_category = el.dataset.cat; renderGameMode(stage); });
+    stage.querySelectorAll("[data-tile-play]").forEach(el => {
       el.onclick = (e) => {
         if (e.target.dataset.fav || e.target.dataset.rmGame) return;
-        send({ type: "launch_game", id: Number(el.dataset.tilePlay), fullscreen: false });
+        send({ type: "launch_game", id: Number(el.dataset.tilePlay), fullscreen: true });
       };
     });
-    root.querySelectorAll("[data-fav]").forEach(btn => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        send({ type: "toggle_game_fav", id: Number(btn.dataset.fav) });
-      };
+    stage.querySelectorAll("[data-fav]").forEach(btn => {
+      btn.onclick = (e) => { e.stopPropagation(); send({ type: "toggle_game_fav", id: Number(btn.dataset.fav) }); };
     });
-    root.querySelectorAll("[data-rm-game]").forEach(btn => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        send({ type: "remove_game", id: Number(btn.dataset.rmGame) });
-      };
+    stage.querySelectorAll("[data-rm-game]").forEach(btn => {
+      btn.onclick = (e) => { e.stopPropagation(); send({ type: "remove_game", id: Number(btn.dataset.rmGame) }); };
     });
   }
 
+  function closeAllSheets() {
+    document.querySelectorAll(".sheet-backdrop").forEach(s => s.classList.remove("open"));
+    send({ type: "sheet_open", open: false });
+  }
   function openSheet(id) {
     document.querySelectorAll(".sheet-backdrop").forEach(s => s.classList.remove("open"));
     document.getElementById(id).classList.add("open");
@@ -1164,46 +985,63 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   }
 
   document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => closeSheet(b.dataset.close));
-  document.querySelectorAll(".sheet-backdrop").forEach(bd => {
-    bd.onclick = (e) => { if (e.target === bd) closeSheet(bd.id); };
-  });
+  document.querySelectorAll(".sheet-backdrop").forEach(bd => bd.onclick = (e) => { if (e.target === bd) closeSheet(bd.id); });
 
-  // Dock actions
   const omniIn = document.getElementById("omniInput");
+  omniIn.onfocus = () => setTyping(true);
   omniIn.oninput = (e) => requestSuggest("omni", e.target.value);
-  omniIn.onblur = () => setTimeout(() => setSuggestOpen("omni", false), 140);
+  omniIn.onblur = () => setTimeout(() => { setSuggestOpen("omni", false); setTyping(false); }, 150);
   document.getElementById("omniForm").onsubmit = (e) => {
     e.preventDefault();
-    setSuggestOpen("omni", false);
     const v = omniIn.value.trim();
-    if (v) send({ type: "omnibox", value: v });
+    if (!v) return;
+    omniIn.blur();
+    setSuggestOpen("omni", false);
+    setTyping(false);
+    send({ type: "omnibox", value: v });
   };
   document.getElementById("enginePill").onclick = () => openSheet("enginesSheet");
   document.getElementById("openEnginesFromSettings").onclick = () => openSheet("enginesSheet");
-  document.getElementById("btnBack").onclick = () => send({ type: "go_back" });
-  document.getElementById("btnFwd").onclick = () => send({ type: "go_forward" });
-  document.getElementById("btnReload").onclick = () => send({ type: "reload" });
+
+  document.getElementById("btnBack").onclick = () => {
+    if (app.game_mode) { send({ type: "toggle_game_mode", open: false }); return; }
+    if (app.compact_dock) { send({ type: "go_back" }); return; }
+    if (app.last_results) { app.last_results = null; app.searching_live = false; applyChrome(); render(); return; }
+    send({ type: "go_back" });
+  };
   document.getElementById("btnTabs").onclick = () => {
     app.tab_drawer_open = !app.tab_drawer_open;
     applyChrome();
     send({ type: "tab_drawer", open: app.tab_drawer_open });
   };
-  document.getElementById("btnGames").onclick = () => send({ type: "toggle_game_mode", open: !app.game_mode });
+  document.getElementById("btnGames").onclick = () => {
+    closeAllSheets();
+    setSuggestOpen("omni", false);
+    setSuggestOpen("hero", false);
+    app.tab_drawer_open = false;
+    app.active_category = "All";
+    const openNext = !app.game_mode;
+    send({ type: "tab_drawer", open: false });
+    send({ type: "toggle_game_mode", open: openNext });
+  };
   document.getElementById("btnAdblock").onclick = () => openSheet("adblockSheet");
-  document.getElementById("btnTheme").onclick = () => send({ type: "toggle_theme" });
-  document.getElementById("btnFs").onclick = () => send({ type: "toggle_fullscreen" });
-  document.getElementById("btnExitFs").onclick = () => send({ type: "set_fullscreen", value: false });
-  document.getElementById("btnNewTab").onclick = () => send({ type: "new_tab" });
   document.getElementById("btnSettings").onclick = () => openSheet("settingsSheet");
-  document.getElementById("setThemeBtn").onclick = () => send({ type: "toggle_theme" });
-  document.getElementById("setMotionBtn").onclick = () => send({ type: "toggle_motion" });
+  document.getElementById("btnNewTab").onclick = () => { closeAllSheets(); send({ type: "new_tab" }); };
+  document.getElementById("btnPrivTab").onclick = () => { closeAllSheets(); send({ type: "new_private_tab" }); };
+  document.getElementById("btnTheme").onclick = () => send({ type: "toggle_theme" });
+  document.getElementById("btnReload").onclick = () => { closeAllSheets(); send({ type: "reload" }); };
+  document.getElementById("btnFwd").onclick = () => { closeAllSheets(); send({ type: "go_forward" }); };
+  document.getElementById("btnExplain").onclick = () => { app.show_explain = !app.show_explain; closeAllSheets(); render(); };
+  document.getElementById("btnFs").onclick = () => { closeAllSheets(); send({ type: "toggle_fullscreen" }); };
+  document.getElementById("btnExitFs").onclick = () => send({ type: "set_fullscreen", value: false });
   document.getElementById("setHttpsBtn").onclick = () => send({ type: "toggle_https_only" });
   document.getElementById("setStripBtn").onclick = () => send({ type: "toggle_strip_tracking" });
   document.getElementById("setFpBtn").onclick = () => send({ type: "toggle_anti_fingerprint" });
   document.getElementById("btnCompactWal").onclick = () => send({ type: "compact_wal" });
   document.getElementById("btnClearData").onclick = () => send({ type: "clear_data" });
-  document.querySelectorAll("[data-hand]").forEach(b => b.onclick = () => send({ type: "set_hand", mode: b.dataset.hand }));
   document.getElementById("btnResetLearn").onclick = () => send({ type: "reset_learning" });
+  document.querySelectorAll("[data-hand]").forEach(b => b.onclick = () => send({ type: "set_hand", mode: b.dataset.hand }));
+  document.querySelectorAll("[data-loop]").forEach(b => b.onclick = () => send({ type: "set_loops", loops: Number(b.dataset.loop) }));
 
   document.getElementById("addEngineForm").onsubmit = (e) => {
     e.preventDefault();
@@ -1216,7 +1054,6 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("engBangInput").value = "";
     document.getElementById("engUrlInput").value = "";
   };
-
   document.getElementById("addGameForm").onsubmit = (e) => {
     e.preventDefault();
     const url = document.getElementById("gameUrlInput").value.trim();
@@ -1228,7 +1065,6 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("gameTitleInput").value = "";
     closeSheet("addGameSheet");
   };
-
   document.getElementById("btnAbToggle").onclick = () => send({ type: "adblock_toggle" });
   document.getElementById("btnSyncAll").onclick = () => send({ type: "adblock_sync" });
   document.getElementById("abRuleForm").onsubmit = (e) => {
@@ -1242,10 +1078,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     e.preventDefault();
     const url = document.getElementById("crawlUrlInput").value.trim();
     if (!url) return;
-    document.getElementById("crawlStatus").textContent = "Crawling...";
+    document.getElementById("crawlStatus").textContent = "Crawling…";
     send({ type: "crawl", url });
   };
-
   window.addEventListener("keydown", (e) => {
     if (e.key === "F11") { e.preventDefault(); send({ type: "toggle_fullscreen" }); }
     else if (e.key === "Escape") {
@@ -1254,7 +1089,6 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       if (app.fullscreen) send({ type: "set_fullscreen", value: false });
     }
   });
-
   send({ type: "ready" });
 </script>
 </body>

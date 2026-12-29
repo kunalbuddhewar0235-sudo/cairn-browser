@@ -270,10 +270,21 @@ impl AppCore {
                                 .active_mut()
                                 .navigate(HOME_URL.to_string(), Some(title));
                             let resp = self.search_engine.search(&stripped_q, 12, true);
+                            let mut payload = CairnEngine::search_response_json(&resp, true);
+                            let needs_live = resp.hits.len() < 6
+                                && !stripped_q.is_empty()
+                                && resp.instant_answer.is_none();
+                            payload.insert("searching_live", Json::Bool(needs_live));
                             let mut op = Json::object();
                             op.insert("op", Json::String("search_results".to_string()));
-                            op.insert("data", CairnEngine::search_response_json(&resp, true));
+                            op.insert("data", payload);
                             ops.push(op);
+                            if needs_live {
+                                let mut bg = Json::object();
+                                bg.insert("op", Json::String("bg_live_search".to_string()));
+                                bg.insert("query", Json::String(stripped_q));
+                                ops.push(bg);
+                            }
                         } else if let Some(raw_dest) = dest_url {
                             match apply_navigation_safety(
                                 &raw_dest,
@@ -507,8 +518,25 @@ impl AppCore {
                     .get("open")
                     .and_then(Json::as_bool)
                     .unwrap_or(!self.browser_state.game_mode_open);
+                if self.browser_state.game_mode_open {
+                    self.sheet_open = false;
+                    self.tab_drawer_open = false;
+                    self.suggest_open = false;
+                    self.browser_state.fullscreen = false;
+                }
                 ops.push(self.layout_action());
                 ops.push(self.push_state_action());
+            }
+            "set_loops" => {
+                if let Some(k) = msg.get("loops").and_then(Json::as_u64) {
+                    let clamped = (k as u8).clamp(1, 4);
+                    self.search_engine.set_recurrent_loops(clamped);
+                    let _ = self.search_engine.save();
+                    ops.push(Self::status_action(format!(
+                        "Reasoning loops set to {clamped}×."
+                    )));
+                    ops.push(self.push_state_action());
+                }
             }
             "add_game" => {
                 let mut o = Json::object();
@@ -877,6 +905,29 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSeedDemo(
     })
     .unwrap_or_else(|| "Core not initialized".to_string());
     to_jstring(&env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
+    mut env: JNIEnv,
+    _cls: JClass,
+    query: JString,
+) -> jstring {
+    let q = jstr(&mut env, query);
+    // Perform network I/O outside CORE mutex so the 120 Hz UI thread never blocks!
+    let live_hits = cairn_search::live_keyword_search(&q, 10);
+    let json = with_core(|c| {
+        let added = c.search_engine.ingest_live_results(&live_hits);
+        if added > 0 {
+            let _ = c.search_engine.save();
+        }
+        let resp = c.search_engine.search(&q, 12, true);
+        let mut payload = CairnEngine::search_response_json(&resp, true);
+        payload.insert("searching_live", Json::Bool(false));
+        payload.to_json_string()
+    })
+    .unwrap_or_else(|| "{\"hits\":[],\"searching_live\":false}".to_string());
+    to_jstring(&env, &json)
 }
 
 #[unsafe(no_mangle)]
