@@ -116,12 +116,7 @@ impl GameLibrary {
         custom_desc: Option<&str>,
         category: &str,
     ) -> Result<GameEntry, String> {
-        let trimmed = raw_url.trim();
-        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.to_string()
-        } else {
-            format!("https://{trimmed}")
-        };
+        let normalized = normalize_safe_game_url(raw_url)?;
         let parsed = ParsedUrl::parse(&normalized)?;
         let canon = parsed.canonical();
 
@@ -174,12 +169,7 @@ impl GameLibrary {
         custom_title: Option<&str>,
         category: &str,
     ) -> Result<GameEntry, String> {
-        let trimmed = raw_url.trim();
-        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.to_string()
-        } else {
-            format!("https://{trimmed}")
-        };
+        let normalized = normalize_safe_game_url(raw_url)?;
         let parsed = ParsedUrl::parse(&normalized)?;
         let canon = parsed.canonical();
 
@@ -370,6 +360,26 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn normalize_safe_game_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for bad in ["javascript:", "vbscript:", "data:", "file:", "blob:"] {
+        if lower.starts_with(bad) {
+            return Err(format!("Blocked unsafe game URL scheme '{bad}'"));
+        }
+    }
+    let normalized = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let safety = cairn_search::inspect_url_safety(&normalized);
+    if !safety.safe_to_open {
+        return Err(safety.warning.unwrap_or_else(|| "unsafe game URL".to_string()));
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +399,7 @@ mod tests {
         assert_eq!(launched.play_count, 1);
         assert!(lib.remove_game(added.id));
         assert_eq!(lib.games.len(), start_count);
+        assert!(lib.add_game_offline("javascript:alert(1)", None, None, "Custom").is_err());
+        assert!(lib.add_game_offline("file:///etc/passwd", None, None, "Custom").is_err());
     }
 }

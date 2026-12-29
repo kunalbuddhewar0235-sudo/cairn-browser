@@ -317,6 +317,57 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     border-radius: 12px; margin-bottom: 6px; font-size: 12px;
   }
   .list-row .lr-meta { color: var(--muted); font-size: 11px; }
+
+  /* Multi-engine pill, autocomplete dropdown, instant answers, safety toast & private tabs */
+  .hero-search-wrap { position: relative; max-width: 720px; margin: 0 auto; }
+  .engine-pill {
+    flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text); border-radius: 10px; padding: 4px 8px; font-size: 11px; font-weight: 700;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    transition: transform 150ms var(--spring), border-color 150ms;
+  }
+  .engine-pill:hover { border-color: var(--text); transform: scale(1.03); }
+  .dock-inner { position: relative; }
+  .suggest-box {
+    display: none; flex-direction: column; gap: 3px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 16px;
+    padding: 6px; box-shadow: 0 14px 36px rgba(0,0,0,0.45);
+    max-height: 220px; overflow-y: auto; z-index: 30;
+  }
+  .suggest-box.open { display: flex; }
+  .suggest-box.down {
+    position: absolute; left: 0; right: 0; top: calc(100% + 6px); text-align: left;
+  }
+  [data-theme="light"] .suggest-box { box-shadow: 0 12px 28px rgba(0,0,0,0.12); }
+  .suggest-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 10px; cursor: pointer; font-size: 13px; color: var(--text);
+    transition: background 120ms var(--ease);
+  }
+  .suggest-item:hover { background: var(--surface-2); }
+  .suggest-item .si-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .suggest-item .si-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .suggest-item .si-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .instant-card {
+    background: var(--surface); border: 1px solid var(--text); border-radius: 16px;
+    padding: 14px 16px; margin-bottom: 12px; display: flex; align-items: center;
+    justify-content: space-between; gap: 12px;
+  }
+  .instant-expr { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .instant-val { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .tab-pill.private { border-style: dashed; }
+  .safety-toast {
+    position: fixed; top: 14px; left: 50%; transform: translate3d(-50%, -20px, 0);
+    z-index: 70; background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 8px 14px; font-size: 12px; font-weight: 600;
+    opacity: 0; pointer-events: none; max-width: 90vw; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+    transition: opacity 180ms var(--ease), transform 220ms var(--spring);
+  }
+  .safety-toast.open { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  .safety-toast.warn { border-color: var(--danger); color: var(--danger); }
+  .chip.green { border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); color: var(--shield); }
 </style>
 </head>
 <body>
@@ -325,11 +376,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
   <div class="dock-wrap" id="dockWrap">
     <div class="dock-inner">
+      <div class="suggest-box" id="omniSuggest"></div>
       <div class="tab-strip" id="tabStrip"></div>
       <form class="omnibox-row" id="omniForm">
         <div class="omnibox">
-          <span id="lockIcon" style="color:var(--muted);font-size:12px;">⌕</span>
-          <input id="omniInput" type="text" placeholder="Search Cairn or paste URL..." autocomplete="off" spellcheck="false">
+          <button type="button" class="engine-pill" id="enginePill" title="Switch or Add Search Engine">Cairn ▾</button>
+          <input id="omniInput" type="text" placeholder="Search Cairn, !bang, or paste URL..." autocomplete="off" spellcheck="false">
         </div>
         <button type="submit" class="btn primary icon" title="Go">→</button>
       </form>
@@ -353,9 +405,41 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   </div>
 </div>
 
+<div class="safety-toast" id="safetyToast"></div>
+
 <div class="fs-pill" id="fsPill">
   <span>Playing Fullscreen</span>
   <button class="btn" style="padding:4px 10px;border-radius:999px;" id="btnExitFs">Exit (Esc)</button>
+</div>
+
+<!-- Search Engines Sheet -->
+<div class="sheet-backdrop" id="enginesSheet">
+  <div class="sheet">
+    <h3>Search Engines &amp; !Bangs</h3>
+    <p class="sub">Pick your default engine, use <code>!bang query</code> shortcuts (e.g. <code>!ddg rust</code>, <code>!w linux</code>), or add any custom search engine using <code>{query}</code>.</p>
+    <div id="enginesList" style="margin-bottom:14px;"></div>
+    <form id="addEngineForm" style="border-top:1px solid var(--border);padding-top:12px;">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">+ Add Custom Search Engine</div>
+      <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;">
+        <div class="field">
+          <label>Name *</label>
+          <input id="engNameInput" type="text" placeholder="MDN Web Docs" required>
+        </div>
+        <div class="field">
+          <label>Bang *</label>
+          <input id="engBangInput" type="text" placeholder="mdn" required>
+        </div>
+      </div>
+      <div class="field">
+        <label>Search URL Template (must contain <code>{query}</code>) *</label>
+        <input id="engUrlInput" type="text" placeholder="https://developer.mozilla.org/en-US/search?q={query}" required>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="btn" data-close="enginesSheet">Close</button>
+        <button type="submit" class="btn primary">Add Engine</button>
+      </div>
+    </form>
+  </div>
 </div>
 
 <!-- Add Game Bottom Sheet -->
@@ -397,7 +481,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
       <div>
         <h3>Unified Adblock Shield</h3>
-        <p class="sub" id="adblockSub">Combining 23 major open-source adblocker & tracker databases.</p>
+        <p class="sub" id="adblockSub">Combining 23 major open-source adblocker &amp; tracker databases.</p>
       </div>
       <button class="btn primary" id="btnAbToggle">ON</button>
     </div>
@@ -417,8 +501,8 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <!-- Settings Sheet -->
 <div class="sheet-backdrop" id="settingsSheet">
   <div class="sheet">
-    <h3>Settings &amp; Ergonomics</h3>
-    <p class="sub">Simple one-handed pure dark/light browser powered by Cairn Search.</p>
+    <h3>Settings, Safety &amp; Ergonomics</h3>
+    <p class="sub">Simple one-handed pure dark/light browser powered by Cairn Search v0.2.</p>
     <div class="list-row">
       <div><strong>Theme</strong><div class="lr-meta">Pure OLED #000000 or Pure #FFFFFF</div></div>
       <button class="btn" id="setThemeBtn">Switch</button>
@@ -435,16 +519,39 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       <div><strong>Smooth 120 FPS Animations</strong><div class="lr-meta" id="fpsReadout">Target: 120 FPS (8.33 ms)</div></div>
       <button class="btn" id="setMotionBtn">120 FPS</button>
     </div>
+    <div class="list-row">
+      <div><strong>HTTPS-Only Mode</strong><div class="lr-meta">Auto-upgrade http:// to https:// (skips localhost)</div></div>
+      <button class="btn primary" id="setHttpsBtn">ON</button>
+    </div>
+    <div class="list-row">
+      <div><strong>Strip Tracking Parameters</strong><div class="lr-meta">Remove utm_*, fbclid, gclid from URLs</div></div>
+      <button class="btn primary" id="setStripBtn">ON</button>
+    </div>
+    <div class="list-row">
+      <div><strong>Anti-Fingerprint (DNT / GPC)</strong><div class="lr-meta">Signal Global Privacy Control &amp; Do Not Track</div></div>
+      <button class="btn primary" id="setFpBtn">ON</button>
+    </div>
+    <div class="list-row">
+      <div><strong>Search Engines &amp; !Bangs</strong><div class="lr-meta">Add custom engines or change default</div></div>
+      <button class="btn" id="openEnginesFromSettings">Manage</button>
+    </div>
+    <div class="list-row">
+      <div><strong>Cairn WAL &amp; TLS</strong><div class="lr-meta" id="walReadout">WAL 0 B • TLS ready</div></div>
+      <button class="btn" id="btnCompactWal">Compact</button>
+    </div>
     <div class="list-row" style="flex-direction:column;align-items:stretch;">
-      <div><strong>Crawl Website into Cairn Search</strong><div class="lr-meta">Index pages so Cairn learns as you browse</div></div>
+      <div><strong>Crawl Website into Cairn Search</strong><div class="lr-meta">Supports XML sitemaps &amp; conditional GET (304)</div></div>
       <form id="crawlForm" style="display:flex;gap:6px;margin-top:6px;">
         <input id="crawlUrlInput" type="text" placeholder="https://example.com" style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
         <button class="btn primary" type="submit">Crawl</button>
       </form>
       <div id="crawlStatus" class="lr-meta" style="margin-top:4px;"></div>
     </div>
-    <div style="display:flex;gap:8px;justify-content:space-between;margin-top:14px;">
-      <button class="btn danger" id="btnResetLearn">Reset Search Learning</button>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;margin-top:14px;">
+      <div style="display:flex;gap:6px;">
+        <button class="btn danger" id="btnClearData">Clear Data</button>
+        <button class="btn danger" id="btnResetLearn">Reset Learning</button>
+      </div>
       <button class="btn" data-close="settingsSheet">Done</button>
     </div>
   </div>
@@ -461,13 +568,18 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     theme: "dark",
     hand_mode: "right",
     smooth_120fps: true,
+    https_only: true,
+    strip_tracking: true,
+    anti_fingerprint: true,
     fullscreen: false,
     compact_dock: false,
     game_mode: false,
     tabs: [],
     games: [],
+    engines: { default_id: "cairn", engines: [] },
+    tls_backend: "",
     recent_searches: [],
-    search: { documents: 0, total_clicks: 0, mean_reciprocal_rank: 0 },
+    search: { documents: 0, total_clicks: 0, mean_reciprocal_rank: 0, wal_bytes: 0 },
     adblock: { enabled: true, blocked_count: 0, total_rules: 0, sources: [] },
     last_results: null,
     active_category: "All",
@@ -477,6 +589,122 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     live_fps: 120,
     last_search_ts: 0,
   };
+
+  let suggestTimer = null;
+  let toastTimer = null;
+  let omniSuggestOpen = false;
+
+  function activeEngine() {
+    const list = (app.engines && app.engines.engines) || [];
+    const defId = (app.engines && app.engines.default_id) || "cairn";
+    return list.find(e => e.id === defId) || { id: "cairn", name: "Cairn Search", bang: "cairn", is_cairn: true };
+  }
+
+  function formatBytes(n) {
+    const v = Number(n || 0);
+    if (v < 1024) return `${v} B`;
+    if (v < 1048576) return `${(v / 1024).toFixed(1)} KB`;
+    return `${(v / 1048576).toFixed(2)} MB`;
+  }
+
+  function showToast(msg, isWarn = false) {
+    const el = document.getElementById("safetyToast");
+    if (!el || !msg) return;
+    el.textContent = msg;
+    el.classList.toggle("warn", !!isWarn);
+    el.classList.add("open");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("open"), 4200);
+  }
+
+  function setSuggestOpen(target, open) {
+    const id = target === "hero" ? "heroSuggest" : "omniSuggest";
+    const box = document.getElementById(id);
+    if (box) box.classList.toggle("open", !!open);
+    if (target === "omni" && omniSuggestOpen !== !!open) {
+      omniSuggestOpen = !!open;
+      send({ type: "suggest_open", open: omniSuggestOpen });
+    }
+  }
+
+  function requestSuggest(target, value) {
+    clearTimeout(suggestTimer);
+    const trimmed = String(value || "").trim();
+    if (!trimmed) {
+      setSuggestOpen(target, false);
+      return;
+    }
+    suggestTimer = setTimeout(() => {
+      if (trimmed.startsWith("!") && !trimmed.includes(" ")) {
+        renderSuggest(target, { query: trimmed, instant_answer: null, suggestions: [] });
+        return;
+      }
+      send({ type: "suggest", target, query: trimmed });
+    }, 55);
+  }
+
+  function renderSuggest(target, payload) {
+    const boxId = target === "hero" ? "heroSuggest" : "omniSuggest";
+    const box = document.getElementById(boxId);
+    if (!box) return;
+    const q = String(payload.query || "").trim();
+    const rows = [];
+
+    if (payload.instant_answer) {
+      const a = payload.instant_answer;
+      rows.push(`<div class="suggest-item" data-pick="${esc(a.result)}">
+        <div class="si-left"><span>=</span><strong class="si-val">${esc(a.result)}</strong></div>
+        <span class="si-meta">${esc(a.kind)} • ${esc(a.expression)}</span>
+      </div>`);
+    }
+
+    if (q.startsWith("!") && !q.includes(" ")) {
+      const kw = q.slice(1).toLowerCase();
+      const engines = (app.engines && app.engines.engines) || [];
+      engines
+        .filter(e => !kw || e.bang.startsWith(kw) || e.name.toLowerCase().includes(kw))
+        .slice(0, 5)
+        .forEach(e => {
+          const fill = `!${e.bang} `;
+          rows.push(`<div class="suggest-item" data-fill="${esc(fill)}" data-target="${target}">
+            <div class="si-left"><span>!</span><span class="si-val"><strong>!${esc(e.bang)}</strong> — ${esc(e.name)}</span></div>
+            <span class="si-meta">bang shortcut</span>
+          </div>`);
+        });
+    } else {
+      (payload.suggestions || []).slice(0, 6).forEach(s => {
+        rows.push(`<div class="suggest-item" data-pick="${esc(s)}">
+          <div class="si-left"><span>⌕</span><span class="si-val">${esc(s)}</span></div>
+          <span class="si-meta">Cairn</span>
+        </div>`);
+      });
+    }
+
+    if (!rows.length) {
+      setSuggestOpen(target, false);
+      return;
+    }
+    box.innerHTML = rows.join("");
+    box.querySelectorAll("[data-pick]").forEach(el => {
+      el.onmousedown = (e) => {
+        e.preventDefault();
+        setSuggestOpen(target, false);
+        send({ type: "omnibox", value: el.dataset.pick });
+      };
+    });
+    box.querySelectorAll("[data-fill]").forEach(el => {
+      el.onmousedown = (e) => {
+        e.preventDefault();
+        const input = document.getElementById(target === "hero" ? "heroInput" : "omniInput");
+        if (input) {
+          input.value = el.dataset.fill;
+          input.focus();
+        }
+        setSuggestOpen(target, false);
+      };
+    });
+    setSuggestOpen(target, true);
+  }
 
   // Real-time 120 Hz frame meter via requestAnimationFrame.
   let frameCount = 0, fpsTimer = performance.now();
@@ -510,14 +738,24 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     app.last_results = res;
     app.last_search_ts = performance.now();
     app.game_mode = false;
+    setSuggestOpen("omni", false);
+    setSuggestOpen("hero", false);
     render();
   };
+
+  window.__CAIRN_SUGGEST__ = (payload) => {
+    if (!payload) return;
+    renderSuggest(payload.target === "hero" ? "hero" : "omni", payload);
+  };
+
+  window.__CAIRN_SAFETY_WARN__ = (msg) => showToast(msg, true);
 
   window.__CAIRN_STATUS__ = (msg) => {
     const el = document.getElementById("crawlStatus");
     if (el) el.textContent = msg;
     const ab = document.getElementById("adblockSub");
     if (ab && msg.toLowerCase().includes("filter")) ab.textContent = msg;
+    showToast(msg, msg.toLowerCase().includes("could not") || msg.toLowerCase().includes("error") || msg.toLowerCase().includes("blocked"));
   };
 
   function applyChrome() {
@@ -528,6 +766,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.body.classList.toggle("fs-mode", !!app.fullscreen);
 
     const active = app.tabs.find(t => t.active);
+    const eng = activeEngine();
     document.getElementById("tabCount").textContent = app.tabs.length;
     document.getElementById("blockedBadge").textContent = app.adblock.blocked_count || 0;
     document.getElementById("btnBack").disabled = !(active && active.can_back);
@@ -535,7 +774,15 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("btnFs").style.display = (active && !active.is_internal) ? "inline-flex" : "none";
     document.getElementById("btnGames").classList.toggle("primary", !!app.game_mode);
 
+    const pill = document.getElementById("enginePill");
+    if (pill) {
+      const short = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
+      pill.textContent = `${short} ▾`;
+      pill.title = `Default: ${eng.name} (click to switch or add)`;
+    }
+
     const input = document.getElementById("omniInput");
+    input.placeholder = `Search ${eng.name}, !bang, or URL...`;
     if (document.activeElement !== input && active) {
       input.value = active.is_internal ? "" : active.url;
     }
@@ -543,12 +790,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const strip = document.getElementById("tabStrip");
     strip.classList.toggle("open", !!app.tab_drawer_open);
     strip.innerHTML = app.tabs.map(t => `
-      <div class="tab-pill ${t.active ? "active" : ""}" data-switch="${t.id}">
-        <span>${t.is_game ? "🎮" : "◌"}</span>
+      <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
+        <span>${t.is_game ? "🎮" : (t.is_private ? "🕶" : "◌")}</span>
         <span class="t-title">${esc(t.title || "New Tab")}</span>
         <span class="t-close" data-close-tab="${t.id}">×</span>
       </div>
-    `).join("") + `<button class="tab-pill" id="stripNewTab">+ New</button>`;
+    `).join("") + `<button class="tab-pill" id="stripNewTab">+ New</button><button class="tab-pill private" id="stripPrivateTab">🕶 Private</button>`;
 
     strip.querySelectorAll("[data-switch]").forEach(el => {
       el.onclick = (e) => {
@@ -564,6 +811,31 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     });
     const snt = document.getElementById("stripNewTab");
     if (snt) snt.onclick = () => send({ type: "new_tab" });
+    const spt = document.getElementById("stripPrivateTab");
+    if (spt) spt.onclick = () => send({ type: "new_private_tab" });
+
+    // Search engines sheet list
+    const engList = document.getElementById("enginesList");
+    if (engList && app.engines && app.engines.engines) {
+      engList.innerHTML = app.engines.engines.map(e => `
+        <div class="list-row">
+          <div style="min-width:0;">
+            <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span> ${e.is_default ? `<span class="chip green" style="padding:2px 6px;font-size:10px;">Default</span>` : ""}
+            <div class="lr-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${e.is_cairn ? "Local self-improving Cairn Search engine" : esc(e.url_template)}</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button class="btn ${e.is_default ? "primary" : ""}" style="padding:5px 10px;" data-use-eng="${esc(e.id)}">${e.is_default ? "Active" : "Use"}</button>
+            ${e.builtin ? "" : `<button class="btn danger" style="padding:5px 9px;" data-rm-eng="${esc(e.id)}" title="Remove">×</button>`}
+          </div>
+        </div>
+      `).join("");
+      engList.querySelectorAll("[data-use-eng]").forEach(btn => {
+        btn.onclick = () => send({ type: "set_search_engine", id: btn.dataset.useEng });
+      });
+      engList.querySelectorAll("[data-rm-eng]").forEach(btn => {
+        btn.onclick = () => send({ type: "remove_search_engine", id: btn.dataset.rmEng });
+      });
+    }
 
     // Adblock sheet content
     const abBtn = document.getElementById("btnAbToggle");
@@ -593,6 +865,21 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
     const setM = document.getElementById("setMotionBtn");
     if (setM) setM.textContent = app.smooth_120fps ? "120 FPS" : "Reduced";
+
+    const syncToggle = (id, on) => {
+      const b = document.getElementById(id);
+      if (b) { b.textContent = on ? "ON" : "OFF"; b.classList.toggle("primary", !!on); }
+    };
+    syncToggle("setHttpsBtn", app.https_only);
+    syncToggle("setStripBtn", app.strip_tracking);
+    syncToggle("setFpBtn", app.anti_fingerprint);
+
+    const walEl = document.getElementById("walReadout");
+    if (walEl) {
+      const wb = (app.search && app.search.wal_bytes) || 0;
+      const tls = app.tls_backend || (app.search && app.search.tls_backend) || "rustls";
+      walEl.textContent = `WAL ${formatBytes(wb)} • ${tls}`;
+    }
   }
 
   function render() {
@@ -603,15 +890,20 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     } else if (app.last_results) {
       renderSearchResults(stage, app.last_results);
     } else {
+      // Preserve live typing in hero search input across background state updates.
+      if (document.activeElement && document.activeElement.id === "heroInput") return;
       renderHome(stage);
     }
   }
 
   function renderHome(stage) {
     const games = (app.games || []).slice(0, 6);
+    const eng = activeEngine();
+    const active = app.tabs.find(t => t.active);
+    const isPriv = active && active.is_private;
     stage.innerHTML = `
       <div class="top-pill-row">
-        <div class="brand"><span class="brand-dot"></span>CAIRN BROWSER</div>
+        <div class="brand"><span class="brand-dot"></span>${isPriv ? "PRIVATE TAB" : "CAIRN BROWSER"}</div>
         <div class="telemetry">
           <span class="chip" id="fpsChip">${app.live_fps} FPS</span>
           <span class="chip green">🛡 ${(app.adblock.total_rules || 0).toLocaleString()} rules</span>
@@ -620,16 +912,21 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         </div>
       </div>
       <div class="home-hero">
-        <div class="home-title">Search. Play. Zero Ads.</div>
-        <div class="home-sub">Powered by Cairn Search — learns from every click • 23 open-source adblockers • 120 FPS motion</div>
-        <form class="hero-search" id="heroForm">
-          <input id="heroInput" type="text" placeholder="Ask Cairn Search or enter a URL..." autofocus>
-          <button class="btn primary" type="submit">Search</button>
-        </form>
+        <div class="home-title">${isPriv ? "Private. Fast. Zero Ads." : "Search. Play. Zero Ads."}</div>
+        <div class="home-sub">Default: ${esc(eng.name)} • Type <code>!bang</code> for any engine • Math &amp; unit instant answers • 120 FPS</div>
+        <div class="hero-search-wrap">
+          <form class="hero-search" id="heroForm">
+            <button type="button" class="engine-pill" id="heroEngPill">${eng.is_cairn ? "Cairn" : "!" + esc(eng.bang)} ▾</button>
+            <input id="heroInput" type="text" placeholder="Search ${esc(eng.name)}, calculate 2+2, or paste URL..." autocomplete="off" autofocus>
+            <button class="btn primary" type="submit">Search</button>
+          </form>
+          <div class="suggest-box down" id="heroSuggest"></div>
+        </div>
         <div class="quick-row">
           ${(app.recent_searches || []).slice(0, 5).map(q => `<button class="pill" data-q="${esc(q)}">${esc(q)}</button>`).join("")}
           <button class="pill active" id="homeOpenGames">🎮 Open Game Mode</button>
           <button class="pill" id="homeDemoCrawl">⚡ Load Demo Web Index</button>
+          <button class="pill" id="homeOpenEngines">⌕ Engines</button>
         </div>
       </div>
       <div class="quick-section">
@@ -640,9 +937,14 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         </div>
       </div>
     `;
+    const heroIn = document.getElementById("heroInput");
+    heroIn.oninput = (e) => requestSuggest("hero", e.target.value);
+    heroIn.onblur = () => setTimeout(() => setSuggestOpen("hero", false), 140);
+    document.getElementById("heroEngPill").onclick = () => openSheet("enginesSheet");
     document.getElementById("heroForm").onsubmit = (e) => {
       e.preventDefault();
-      const v = document.getElementById("heroInput").value.trim();
+      setSuggestOpen("hero", false);
+      const v = heroIn.value.trim();
       if (v) send({ type: "omnibox", value: v });
     };
     stage.querySelectorAll("[data-q]").forEach(el => {
@@ -650,6 +952,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     });
     document.getElementById("homeOpenGames").onclick = () => send({ type: "toggle_game_mode", open: true });
     document.getElementById("homeDemoCrawl").onclick = () => send({ type: "seed_demo" });
+    document.getElementById("homeOpenEngines").onclick = () => openSheet("enginesSheet");
     document.getElementById("homeAddGame").onclick = () => openSheet("addGameSheet");
     document.getElementById("homeAddTile").onclick = () => openSheet("addGameSheet");
     bindTileEvents(stage);
@@ -657,6 +960,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
   function renderSearchResults(stage, res) {
     const hits = res.hits || [];
+    const ans = res.instant_answer;
     stage.innerHTML = `
       <div class="top-pill-row">
         <div class="brand" style="cursor:pointer;" id="backHome"><span class="brand-dot"></span>CAIRN SEARCH</div>
@@ -673,8 +977,18 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
           <span>Query #${res.query_id}</span>
           ${(res.expanded_terms || []).map(t => `<span class="chip">+${esc(t.term)}</span>`).join("")}
         </div>
+        ${ans ? `
+          <div class="instant-card">
+            <div>
+              <div class="instant-expr">${esc(ans.kind)} • ${esc(ans.expression)}</div>
+              <div class="instant-val">${esc(ans.result)}</div>
+            </div>
+            <button class="btn" id="copyInstant">Copy</button>
+          </div>
+        ` : ""}
         ${(res.spell_suggestions || []).length ? `<div class="meta-bar">Did you mean: ${(res.spell_suggestions).map(s => `<button class="pill" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join(" ")}</div>` : ""}
-        ${hits.length === 0 ? `<div class="result-card"><div class="result-title">No indexed matches yet</div><div class="result-snippet">Crawl a website from Settings (⋯) or load the embedded demo web index to start searching.</div></div>` : ""}
+        ${(res.related_queries || []).length ? `<div class="meta-bar">Related: ${(res.related_queries).map(rq => `<button class="pill" data-q="${esc(rq)}">${esc(rq)}</button>`).join(" ")}</div>` : ""}
+        ${hits.length === 0 && !ans ? `<div class="result-card"><div class="result-title">No indexed matches yet</div><div class="result-snippet">Crawl a website from Settings (⋯), try <code>!ddg ${esc(res.query)}</code> to search another engine, or load the demo web index.</div></div>` : ""}
         ${hits.map(h => `
           <div class="result-card" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
             <div class="result-url">${esc(h.url)}</div>
@@ -692,6 +1006,13 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         `).join("")}
       </div>
     `;
+    const cp = document.getElementById("copyInstant");
+    if (cp && ans) {
+      cp.onclick = () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(ans.result).catch(() => {});
+        showToast(`Copied: ${ans.result}`);
+      };
+    }
     document.getElementById("backHome").onclick = () => { app.last_results = null; render(); };
     document.getElementById("clearRes").onclick = () => { app.last_results = null; render(); };
     document.getElementById("toggleExplain").onclick = () => { app.show_explain = !app.show_explain; render(); };
@@ -836,11 +1157,17 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   });
 
   // Dock actions
+  const omniIn = document.getElementById("omniInput");
+  omniIn.oninput = (e) => requestSuggest("omni", e.target.value);
+  omniIn.onblur = () => setTimeout(() => setSuggestOpen("omni", false), 140);
   document.getElementById("omniForm").onsubmit = (e) => {
     e.preventDefault();
-    const v = document.getElementById("omniInput").value.trim();
+    setSuggestOpen("omni", false);
+    const v = omniIn.value.trim();
     if (v) send({ type: "omnibox", value: v });
   };
+  document.getElementById("enginePill").onclick = () => openSheet("enginesSheet");
+  document.getElementById("openEnginesFromSettings").onclick = () => openSheet("enginesSheet");
   document.getElementById("btnBack").onclick = () => send({ type: "go_back" });
   document.getElementById("btnFwd").onclick = () => send({ type: "go_forward" });
   document.getElementById("btnReload").onclick = () => send({ type: "reload" });
@@ -858,8 +1185,25 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   document.getElementById("btnSettings").onclick = () => openSheet("settingsSheet");
   document.getElementById("setThemeBtn").onclick = () => send({ type: "toggle_theme" });
   document.getElementById("setMotionBtn").onclick = () => send({ type: "toggle_motion" });
+  document.getElementById("setHttpsBtn").onclick = () => send({ type: "toggle_https_only" });
+  document.getElementById("setStripBtn").onclick = () => send({ type: "toggle_strip_tracking" });
+  document.getElementById("setFpBtn").onclick = () => send({ type: "toggle_anti_fingerprint" });
+  document.getElementById("btnCompactWal").onclick = () => send({ type: "compact_wal" });
+  document.getElementById("btnClearData").onclick = () => send({ type: "clear_data" });
   document.querySelectorAll("[data-hand]").forEach(b => b.onclick = () => send({ type: "set_hand", mode: b.dataset.hand }));
   document.getElementById("btnResetLearn").onclick = () => send({ type: "reset_learning" });
+
+  document.getElementById("addEngineForm").onsubmit = (e) => {
+    e.preventDefault();
+    const name = document.getElementById("engNameInput").value.trim();
+    const bang = document.getElementById("engBangInput").value.trim();
+    const url_template = document.getElementById("engUrlInput").value.trim();
+    if (!name || !bang || !url_template) return;
+    send({ type: "add_search_engine", name, bang, url_template });
+    document.getElementById("engNameInput").value = "";
+    document.getElementById("engBangInput").value = "";
+    document.getElementById("engUrlInput").value = "";
+  };
 
   document.getElementById("addGameForm").onsubmit = (e) => {
     e.preventDefault();
@@ -892,7 +1236,11 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "F11") { e.preventDefault(); send({ type: "toggle_fullscreen" }); }
-    else if (e.key === "Escape" && app.fullscreen) { send({ type: "set_fullscreen", value: false }); }
+    else if (e.key === "Escape") {
+      setSuggestOpen("omni", false);
+      setSuggestOpen("hero", false);
+      if (app.fullscreen) send({ type: "set_fullscreen", value: false });
+    }
   });
 
   send({ type: "ready" });
