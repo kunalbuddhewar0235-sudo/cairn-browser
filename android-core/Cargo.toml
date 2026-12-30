@@ -1,8 +1,8 @@
 [package]
 name = "cairn-android-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-description = "JNI bridge embedding Cairn Search v0.5.0, persistent Downloads manager, unified 23-source adblocker, multi-engine registry, and Game Mode inside the Cairn Browser Android APK"
+description = "JNI bridge embedding Cairn Search v0.5.0, Downloads manager, YouTube/global ad & cookie shield, unified 23-source adblocker, multi-engine registry, and Game Mode inside the Cairn Browser Android APK"
 license = "MIT OR Apache-2.0"
 
 [lib]

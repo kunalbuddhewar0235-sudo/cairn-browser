@@ -22,6 +22,9 @@ mod engines;
 #[path = "../../src/games.rs"]
 mod games;
 #[allow(dead_code)]
+#[path = "../../src/shield.rs"]
+mod shield;
+#[allow(dead_code)]
 #[path = "../../src/state.rs"]
 mod state;
 
@@ -43,6 +46,7 @@ use crate::chrome::render_shell_document;
 use crate::downloads::{DownloadManagerState, DownloadStatus};
 use crate::engines::SearchEngineRegistry;
 use crate::games::{normalize_safe_game_url, GameLibrary};
+use crate::shield::build_shield_js;
 use crate::state::{
     apply_navigation_safety, classify_omnibox, BrowserState, HandMode, OmniboxAction, HOME_URL,
 };
@@ -132,6 +136,7 @@ impl AppCore {
         root.insert("https_only", Json::Bool(self.browser_state.https_only));
         root.insert("strip_tracking", Json::Bool(self.browser_state.strip_tracking));
         root.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
+        root.insert("reject_cookies", Json::Bool(self.browser_state.reject_cookies));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("engines", self.engines.to_json());
         root.insert("downloads", self.downloads.to_json());
@@ -181,6 +186,7 @@ impl AppCore {
         o.insert("game_mode", Json::Bool(self.browser_state.game_mode_open));
         o.insert("theme", Json::String(self.browser_state.theme.as_str().to_string()));
         o.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
+        o.insert("reject_cookies", Json::Bool(self.browser_state.reject_cookies));
         o.insert("is_private", Json::Bool(active.is_private));
         o
     }
@@ -482,18 +488,41 @@ impl AppCore {
                 }
             }
             "go_back" => {
-                if let Some(url) = self.browser_state.active_mut().go_back() {
-                    let tab_id = self.browser_state.active().id;
-                    let is_priv = self.browser_state.active().is_private;
-                    if !url.starts_with("cairn://") {
-                        ops.push(Self::open_url_action(tab_id, url, is_priv));
-                    }
+                let active = self.browser_state.active();
+                if !active.is_internal() {
+                    let mut o = Json::object();
+                    o.insert("op", Json::String("android_go_back".to_string()));
+                    o.insert("tab_id", Json::Number(active.id as f64));
+                    ops.push(o);
+                } else if self.browser_state.active_mut().go_back().is_some() {
                     ops.push(self.layout_action());
                     ops.push(self.push_state_action());
                 }
             }
+            "go_home" => {
+                self.browser_state.game_mode_open = false;
+                let tab = self.browser_state.active_mut();
+                tab.url = HOME_URL.to_string();
+                tab.title = "Cairn Home".to_string();
+                tab.history = vec![HOME_URL.to_string()];
+                tab.history_index = 0;
+                tab.is_game = false;
+                tab.game_id = None;
+                let mut o = Json::object();
+                o.insert("op", Json::String("clear_tab_history".to_string()));
+                o.insert("tab_id", Json::Number(tab.id as f64));
+                ops.push(o);
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
             "go_forward" => {
-                if let Some(url) = self.browser_state.active_mut().go_forward() {
+                let active = self.browser_state.active();
+                if !active.is_internal() {
+                    let mut o = Json::object();
+                    o.insert("op", Json::String("android_go_forward".to_string()));
+                    o.insert("tab_id", Json::Number(active.id as f64));
+                    ops.push(o);
+                } else if let Some(url) = self.browser_state.active_mut().go_forward() {
                     let tab_id = self.browser_state.active().id;
                     let is_priv = self.browser_state.active().is_private;
                     if !url.starts_with("cairn://") {
@@ -554,6 +583,13 @@ impl AppCore {
                 self.browser_state.anti_fingerprint = !self.browser_state.anti_fingerprint;
                 self.prefs_dirty = true;
                 ops.push(Self::bg_save_action());
+                ops.push(self.push_state_action());
+            }
+            "toggle_reject_cookies" => {
+                self.browser_state.reject_cookies = !self.browser_state.reject_cookies;
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
+                ops.push(self.layout_action());
                 ops.push(self.push_state_action());
             }
             "compact_wal" => {
@@ -936,6 +972,46 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCosmeticCssForHost(
     })
     .unwrap_or_default();
     to_jstring(&env, &css)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeShieldJsForHost(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host: JString,
+    reject_cookies: jboolean,
+) -> jstring {
+    let h = jstr(&mut env, host);
+    let rej = reject_cookies == JNI_TRUE;
+    let js = with_core(|c| {
+        let (blocked_json, allow_json) = c.adblock.compact_domains_json(8_000);
+        let extra_css = if c.adblock.enabled {
+            c.adblock.cosmetic_css_for_host(&h)
+        } else {
+            String::new()
+        };
+        build_shield_js(
+            &extra_css,
+            &blocked_json,
+            &allow_json,
+            c.adblock.enabled,
+            c.browser_state.anti_fingerprint,
+            rej,
+            &h,
+            false,
+        )
+    })
+    .unwrap_or_default();
+    to_jstring(&env, &js)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeAdblockNeedsSync(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jboolean {
+    let needs = with_core(|c| c.adblock.needs_auto_sync()).unwrap_or(false);
+    if needs { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[unsafe(no_mangle)]

@@ -11,7 +11,7 @@ PLATFORM_JAR="$SDK_DIR/platforms/android-35/android.jar"
 NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/29.0.14206865}"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
 KEYSTORE="$ANDROID_DIR/cairn-release.keystore"
-OUT_APK="$BUILD_DIR/CairnBrowser-v0.6.0-arm64.apk"
+OUT_APK="$BUILD_DIR/CairnBrowser-v0.7.0-arm64.apk"
 
 echo "==> 1. Building Rust arm64-v8a native core (libcairn_core.so)"
 export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android24-clang"

@@ -6,6 +6,7 @@ mod downloads;
 mod engines;
 mod games;
 mod motion;
+mod shield;
 mod state;
 
 use std::collections::HashMap;
@@ -322,6 +323,7 @@ USAGE:\n  \
                     && html.contains("btnCompactWal")
                     && html.contains("downloadsSheet")
                     && html.contains("openDownloadsFromSettings")
+                    && html.contains("setCookiesBtn")
             );
             let bench = benchmark_120fps(360);
             assert_eq!(bench.missed_budget_frames, 0);
@@ -437,6 +439,7 @@ fn run_browser() -> Result<(), String> {
         root.insert("https_only", Json::Bool(bs.https_only));
         root.insert("strip_tracking", Json::Bool(bs.strip_tracking));
         root.insert("anti_fingerprint", Json::Bool(bs.anti_fingerprint));
+        root.insert("reject_cookies", Json::Bool(bs.reject_cookies));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("engines", eng_reg.to_json());
         {
@@ -540,6 +543,7 @@ fn run_browser() -> Result<(), String> {
                                win: &tao::window::Window,
                                ab: &Arc<Mutex<AdBlockEngine>>,
                                anti_fp: bool,
+                               reject_cookies: bool,
                                px: &tao::event_loop::EventLoopProxy<UserEvent>| {
         if let Some(&prev_priv) = priv_flags.get(&tab_id)
             && prev_priv != is_private
@@ -561,7 +565,16 @@ fn run_browser() -> Result<(), String> {
             let (b, a) = guard.compact_domains_json(8_000);
             (guard.cosmetic_css_for_host(&host), b, a, guard.enabled)
         };
-        let init_js = build_page_injection_js(&cosmetic_css, &blocked_json, &allow_json, ab_on, anti_fp);
+        let init_js = shield::build_shield_js(
+            &cosmetic_css,
+            &blocked_json,
+            &allow_json,
+            ab_on,
+            anti_fp,
+            reject_cookies,
+            &host,
+            true,
+        );
 
         let nav_ab = Arc::clone(ab);
         let nav_px = px.clone();
@@ -786,7 +799,7 @@ fn run_browser() -> Result<(), String> {
                                             let tab_id = browser_state.active().id;
                                             let is_priv = browser_state.active().is_private;
                                             browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                         }
                                         Err(e) => {
                                             let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -856,7 +869,7 @@ fn run_browser() -> Result<(), String> {
                                                 let tab_id = browser_state.active().id;
                                                 let is_priv = browser_state.active().is_private;
                                                 browser_state.active_mut().navigate(safe_url.clone(), Some(title));
-                                                ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                                ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                             }
                                             Err(e) => {
                                                 let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -889,7 +902,7 @@ fn run_browser() -> Result<(), String> {
                                         let tab_id = browser_state.active().id;
                                         let is_priv = browser_state.active().is_private;
                                         browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                        ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                        ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                         apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                         push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                                     }
@@ -1001,7 +1014,7 @@ fn run_browser() -> Result<(), String> {
                                 let id = browser_state.active().id;
                                 let is_priv = browser_state.active().is_private;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
@@ -1013,7 +1026,7 @@ fn run_browser() -> Result<(), String> {
                                 let id = browser_state.active().id;
                                 let is_priv = browser_state.active().is_private;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
@@ -1063,6 +1076,11 @@ fn run_browser() -> Result<(), String> {
                         }
                         "toggle_anti_fingerprint" => {
                             browser_state.anti_fingerprint = !browser_state.anti_fingerprint;
+                            let _ = browser_state.save_prefs(&prefs_path);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
+                        }
+                        "toggle_reject_cookies" => {
+                            browser_state.reject_cookies = !browser_state.reject_cookies;
                             let _ = browser_state.save_prefs(&prefs_path);
                             push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
@@ -1184,7 +1202,7 @@ fn run_browser() -> Result<(), String> {
                                             }
                                             browser_state.game_mode_open = false;
                                             let tab_id = browser_state.open_game_tab(game.id, safe_url.clone(), game.title);
-                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, false, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, false, &safe_url, &window, &adblock, browser_state.anti_fingerprint, browser_state.reject_cookies, &proxy);
                                             if fs_req {
                                                 browser_state.fullscreen = true;
                                                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1450,89 +1468,6 @@ fn run_browser() -> Result<(), String> {
     });
 }
 
-fn build_page_injection_js(
-    cosmetic_css: &str,
-    blocked_domains_json: &str,
-    allow_domains_json: &str,
-    enabled: bool,
-    anti_fingerprint: bool,
-) -> String {
-    let css_json = Json::String(cosmetic_css.to_string()).to_json_string();
-    format!(
-        r#"(function(){{
-  const abEnabled = {enabled};
-  const antiFp = {anti_fingerprint};
-  if (antiFp) {{
-    try {{ Object.defineProperty(navigator, 'globalPrivacyControl', {{ get: () => true, configurable: true }}); }} catch (_) {{}}
-    try {{ Object.defineProperty(navigator, 'doNotTrack', {{ get: () => '1', configurable: true }}); }} catch (_) {{}}
-  }}
-  const css = {css_json};
-  if (abEnabled && css) {{
-    const apply = () => {{
-      if (document.getElementById('__cairn_ab_style__')) return;
-      const st = document.createElement('style');
-      st.id = '__cairn_ab_style__';
-      st.textContent = css;
-      (document.head || document.documentElement).appendChild(st);
-    }};
-    if (document.documentElement) apply();
-    else document.addEventListener('DOMContentLoaded', apply, {{once: true}});
-  }}
-  if (abEnabled) {{
-    const blocked = new Set({blocked_domains_json});
-    const allowed = new Set({allow_domains_json});
-    const hostMatch = (urlStr) => {{
-      try {{
-        const h = new URL(urlStr, location.href).hostname.toLowerCase();
-        let cur = h;
-        while (cur) {{
-          if (allowed.has(cur)) return null;
-          if (blocked.has(cur)) return cur;
-          const idx = cur.indexOf('.');
-          if (idx === -1) break;
-          cur = cur.slice(idx + 1);
-        }}
-      }} catch (_) {{}}
-      return null;
-    }};
-    const notify = (h) => {{
-      try {{ window.ipc && window.ipc.postMessage(JSON.stringify({{type:'ad_blocked', host: h}})); }} catch (_) {{}}
-    }};
-    const origFetch = window.fetch;
-    if (origFetch) {{
-      window.fetch = function(input, init) {{
-        const u = (typeof input === 'string') ? input : (input && input.url);
-        const hit = u ? hostMatch(u) : null;
-        if (hit) {{ notify(hit); return Promise.resolve(new Response('', {{status: 204}})); }}
-        return origFetch.call(this, input, init);
-      }};
-    }}
-    const origOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function(method, url) {{
-      const hit = url ? hostMatch(url) : null;
-      if (hit) {{ notify(hit); return origOpen.call(this, method, 'data:text/plain,', false); }}
-      return origOpen.apply(this, arguments);
-    }};
-    if (navigator.sendBeacon) {{
-      const origBeacon = navigator.sendBeacon.bind(navigator);
-      navigator.sendBeacon = function(url, data) {{
-        const hit = url ? hostMatch(url) : null;
-        if (hit) {{ notify(hit); return true; }}
-        return origBeacon(url, data);
-      }};
-    }}
-  }}
-  window.addEventListener('keydown', (e) => {{
-    if (e.key === 'F11') {{
-      e.preventDefault();
-      window.ipc && window.ipc.postMessage(JSON.stringify({{type:'toggle_fullscreen'}}));
-    }} else if (e.key === 'Escape') {{
-      window.ipc && window.ipc.postMessage(JSON.stringify({{type:'exit_fullscreen'}}));
-    }}
-  }}, true);
-}})();"#
-    )
-}
 
 #[cfg(target_os = "linux")]
 fn attach_webkit_cosmetic_stylesheet(wv: &WebView, cosmetic_css: &str, enabled: bool) {

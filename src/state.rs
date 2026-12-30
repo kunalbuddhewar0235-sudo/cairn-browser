@@ -119,8 +119,8 @@ impl Tab {
     /// Sync the tab URL reported by WebView callbacks (`onPageStarted`, `onPageFinished`,
     /// `doUpdateVisitedHistory`) without wiping forward history on trailing-slash/duplicate updates.
     pub fn sync_url(&mut self, url: String) {
-        let cur_norm = self.url.trim_end_matches('/');
-        let new_norm = url.trim_end_matches('/');
+        let cur_norm = normalize_history_key(&self.url);
+        let new_norm = normalize_history_key(&url);
         if cur_norm == new_norm {
             self.url = url;
             if let Some(slot) = self.history.get_mut(self.history_index) {
@@ -128,10 +128,15 @@ impl Tab {
             }
             return;
         }
+        // Ignore transient consent wall bounce URLs in history mirror.
+        if is_consent_bounce_url(&url) {
+            self.url = url;
+            return;
+        }
         // If WebView reported the previous or next history entry (e.g. swipe gesture / OS back),
         // move history_index instead of truncating forward stack.
         if self.history_index > 0
-            && self.history[self.history_index - 1].trim_end_matches('/') == new_norm
+            && normalize_history_key(&self.history[self.history_index - 1]) == new_norm
         {
             self.history_index -= 1;
             self.url = url;
@@ -139,7 +144,7 @@ impl Tab {
             return;
         }
         if self.history_index + 1 < self.history.len()
-            && self.history[self.history_index + 1].trim_end_matches('/') == new_norm
+            && normalize_history_key(&self.history[self.history_index + 1]) == new_norm
         {
             self.history_index += 1;
             self.url = url;
@@ -170,6 +175,32 @@ impl Tab {
     }
 }
 
+fn is_consent_bounce_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    low.starts_with("https://consent.youtube.com/")
+        || low.starts_with("http://consent.youtube.com/")
+        || low.starts_with("https://consent.google.")
+        || low.starts_with("http://consent.google.")
+}
+
+fn normalize_history_key(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("https://m.youtube.com") {
+        return format!("https://youtube.com{rest}");
+    }
+    if let Some(rest) = low.strip_prefix("https://www.youtube.com") {
+        return format!("https://youtube.com{rest}");
+    }
+    if let Some(rest) = low.strip_prefix("http://m.youtube.com") {
+        return format!("https://youtube.com{rest}");
+    }
+    if let Some(rest) = low.strip_prefix("http://www.youtube.com") {
+        return format!("https://youtube.com{rest}");
+    }
+    low
+}
+
 /// Top-level persistent browser state.
 #[derive(Debug, Clone)]
 pub struct BrowserState {
@@ -183,6 +214,7 @@ pub struct BrowserState {
     pub https_only: bool,
     pub strip_tracking: bool,
     pub anti_fingerprint: bool,
+    pub reject_cookies: bool,
     pub game_mode_open: bool,
     pub fullscreen: bool,
     pub recent_searches: Vec<String>,
@@ -202,6 +234,7 @@ impl BrowserState {
             https_only: true,
             strip_tracking: true,
             anti_fingerprint: true,
+            reject_cookies: true,
             game_mode_open: false,
             fullscreen: false,
             recent_searches: Vec::new(),
@@ -305,6 +338,7 @@ impl BrowserState {
         o.insert("https_only", Json::Bool(self.https_only));
         o.insert("strip_tracking", Json::Bool(self.strip_tracking));
         o.insert("anti_fingerprint", Json::Bool(self.anti_fingerprint));
+        o.insert("reject_cookies", Json::Bool(self.reject_cookies));
         o.insert(
             "recent_searches",
             Json::Array(
@@ -356,6 +390,9 @@ impl BrowserState {
         }
         if let Some(v) = json.get("anti_fingerprint").and_then(Json::as_bool) {
             self.anti_fingerprint = v;
+        }
+        if let Some(v) = json.get("reject_cookies").and_then(Json::as_bool) {
+            self.reject_cookies = v;
         }
         if let Some(arr) = json.get("recent_searches").and_then(Json::as_array) {
             self.recent_searches = arr
@@ -603,6 +640,15 @@ mod tests {
         st.active_mut().sync_url("https://example.com/".to_string());
         assert!(st.active().can_go_forward());
         assert_eq!(st.active_mut().go_forward().as_deref(), Some("https://lichess.org"));
+        // YouTube m./www. swaps and consent bounce pages must not duplicate history.
+        st.active_mut()
+            .navigate("https://www.youtube.com/watch?v=abc".to_string(), None);
+        let hist_len = st.active().history.len();
+        st.active_mut()
+            .sync_url("https://m.youtube.com/watch?v=abc/".to_string());
+        st.active_mut()
+            .sync_url("https://consent.youtube.com/m?continue=https://m.youtube.com".to_string());
+        assert_eq!(st.active().history.len(), hist_len);
         assert!(st.close_tab(t2));
         assert_eq!(st.tabs.len(), 1);
     }

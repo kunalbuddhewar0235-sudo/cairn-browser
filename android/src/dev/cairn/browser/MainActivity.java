@@ -35,7 +35,9 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
 import android.webkit.URLUtil;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -69,6 +71,8 @@ public class MainActivity extends Activity {
     private static native long nativeBlockedCount();
     private static native String nativeCheckUrlSafety(String url);
     private static native String nativeCosmeticCssForHost(String host);
+    private static native String nativeShieldJsForHost(String host, boolean rejectCookies);
+    private static native boolean nativeAdblockNeedsSync();
     private static native void nativeOnNavigated(long tabId, String url);
     private static native void nativeOnTitle(long tabId, String title);
     private static native String nativeSyncAdblock();
@@ -128,6 +132,9 @@ public class MainActivity extends Activity {
     private boolean gameModeOpen = false;
     private volatile boolean hasSearchResults = false;
     private boolean antiFingerprint = true;
+    private boolean rejectCookies = true;
+    private long lastBackAtMs = 0;
+    private String lastBackFromUrl = "";
     private long activeTabId = 1;
     private String currentTheme = "dark";
     private float density = 1.0f;
@@ -203,6 +210,25 @@ public class MainActivity extends Activity {
                 + "</script>";
         String patched = shellHtml.replace("<script>", bridgeShim + "<script>");
         shellView.loadDataWithBaseURL("https://cairn.local/", patched, "text/html", "utf-8", null);
+        mainHandler.postDelayed(this::maybeAutoSyncAdblock, 1500);
+    }
+
+    private void maybeAutoSyncAdblock() {
+        new Thread(() -> {
+            if (!nativeAdblockNeedsSync()) {
+                return;
+            }
+            final String msg = nativeSyncAdblock();
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) {
+                    return;
+                }
+                evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                if (msg != null && !msg.isEmpty()) {
+                    evalShell("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__(" + JSONObject.quote(msg) + ");");
+                }
+            });
+        }).start();
     }
 
     private void initDownloadManager() {
@@ -402,6 +428,35 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
+                    case "android_go_back": {
+                        WebView wv = tabViews.get(op.optLong("tab_id", activeTabId));
+                        if (wv != null) {
+                            performSmartWebBack(wv);
+                        } else {
+                            handleRustOps(nativeHandleIpc("{\"type\":\"go_home\"}"));
+                        }
+                        break;
+                    }
+                    case "android_go_forward": {
+                        WebView wv = tabViews.get(op.optLong("tab_id", activeTabId));
+                        if (wv != null && wv.canGoForward()) {
+                            wv.goForward();
+                        }
+                        break;
+                    }
+                    case "clear_tab_history": {
+                        long tId = op.optLong("tab_id", activeTabId);
+                        WebView wv = tabViews.get(tId);
+                        if (wv != null) {
+                            wv.stopLoading();
+                            wv.clearHistory();
+                            wv.loadUrl("about:blank");
+                        }
+                        tabHosts.remove(tId);
+                        lastBackFromUrl = "";
+                        lastBackAtMs = 0;
+                        break;
+                    }
                     case "reload": {
                         WebView wv = tabViews.get(op.getLong("tab_id"));
                         if (wv != null) {
@@ -434,6 +489,11 @@ public class MainActivity extends Activity {
                         sheetOpen = op.optBoolean("sheet_open", false);
                         gameModeOpen = op.optBoolean("game_mode", false);
                         antiFingerprint = op.optBoolean("anti_fingerprint", true);
+                        boolean nextRejectCookies = op.optBoolean("reject_cookies", true);
+                        if (nextRejectCookies != rejectCookies) {
+                            rejectCookies = nextRejectCookies;
+                            applyThirdPartyCookiePolicyToAllTabs();
+                        }
                         if (showWeb || gameModeOpen) {
                             latestSearchSeq.incrementAndGet();
                         }
@@ -650,15 +710,13 @@ public class MainActivity extends Activity {
                         boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
                         int width = v.getWidth();
 
-                        // Left-edge swipe-right: exit fullscreen or navigate back.
+                        // Left-edge swipe-right: exit fullscreen or loop-free smart back.
                         if (startX <= dp(28) && dx > dp(64) && Math.abs(dx) > Math.abs(dy) * 2.0f) {
                             triggered = true;
                             if (fsActive) {
                                 handleBackAction();
-                            } else if (wv.canGoBack()) {
-                                wv.goBack();
                             } else {
-                                handleRustOps(nativeHandleIpc("{\"type\":\"go_back\"}"));
+                                performSmartWebBack(wv);
                             }
                             return true;
                         }
@@ -805,10 +863,10 @@ public class MainActivity extends Activity {
                 s.setCacheMode(WebSettings.LOAD_NO_CACHE);
                 s.setSaveFormData(false);
                 s.setGeolocationEnabled(false);
-                try {
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false);
-                } catch (Throwable ignored) {
-                }
+            }
+            try {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !rejectCookies && !isPrivate);
+            } catch (Throwable ignored) {
             }
 
             attachWebViewSwipeGestures(wv);
@@ -830,6 +888,10 @@ public class MainActivity extends Activity {
                     }
                     String reqUrl = uri.toString();
                     if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) {
+                        return null;
+                    }
+                    String reqHost = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
+                    if (reqHost.equals("googlevideo.com") || reqHost.endsWith(".googlevideo.com")) {
                         return null;
                     }
                     String pageHost = "";
@@ -857,6 +919,10 @@ public class MainActivity extends Activity {
                             runOnUiThread(() -> evalShell(
                                     "window.__CAIRN_BADGE__ && window.__CAIRN_BADGE__(" + count + ");"
                             ));
+                        }
+                        if (isYouTubeJsonAdPath(reqUrl)) {
+                            return new WebResourceResponse("application/json", "utf-8", 200, "OK",
+                                    null, new ByteArrayInputStream("{}".getBytes()));
                         }
                         return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
                                 null, new ByteArrayInputStream(new byte[0]));
@@ -914,6 +980,7 @@ public class MainActivity extends Activity {
                     }
                     nativeOnNavigated(tabId, startedUrl);
                     updateProgressBar(tabId, 12);
+                    injectShieldJs(ref, host);
                     evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
                 }
 
@@ -927,6 +994,7 @@ public class MainActivity extends Activity {
                         tabHosts.put(tabId, host);
                     }
                     nativeOnNavigated(tabId, histUrl);
+                    injectShieldJs(ref, host);
                     evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
                 }
 
@@ -945,9 +1013,7 @@ public class MainActivity extends Activity {
                     if (title != null && !title.isEmpty()) {
                         nativeOnTitle(tabId, title);
                     }
-                    String css = nativeCosmeticCssForHost(host);
-                    String js = buildPageInjectionJs(css, antiFingerprint);
-                    ref.evaluateJavascript(js, null);
+                    injectShieldJs(ref, host);
                     updateProgressBar(tabId, 100);
                     evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
                 }
@@ -1073,20 +1139,125 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String buildPageInjectionJs(String cosmeticCss, boolean antiFp) {
-        StringBuilder sb = new StringBuilder("(function(){");
-        if (antiFp) {
-            sb.append("try{Object.defineProperty(navigator,'globalPrivacyControl',{get:()=>true,configurable:true});}catch(_){}");
-            sb.append("try{Object.defineProperty(navigator,'doNotTrack',{get:()=>'1',configurable:true});}catch(_){}");
+    private void injectShieldJs(WebView view, String host) {
+        try {
+            String js = nativeShieldJsForHost(host != null ? host : "", rejectCookies);
+            if (js != null && !js.isEmpty()) {
+                view.evaluateJavascript(js, null);
+            }
+        } catch (Throwable ignored) {
         }
-        if (cosmeticCss != null && !cosmeticCss.isEmpty()) {
-            sb.append("if(!document.getElementById('__cairn_ab_style__')){");
-            sb.append("const st=document.createElement('style');st.id='__cairn_ab_style__';");
-            sb.append("st.textContent=").append(JSONObject.quote(cosmeticCss)).append(";");
-            sb.append("(document.head||document.documentElement).appendChild(st);}");
+    }
+
+    private void applyThirdPartyCookiePolicyToAllTabs() {
+        CookieManager cm = null;
+        try {
+            cm = CookieManager.getInstance();
+        } catch (Throwable ignored) {
         }
-        sb.append("})();");
-        return sb.toString();
+        if (cm == null) {
+            return;
+        }
+        for (Map.Entry<Long, WebView> e : tabViews.entrySet()) {
+            boolean isPriv = Boolean.TRUE.equals(tabPrivate.get(e.getKey()));
+            try {
+                cm.setAcceptThirdPartyCookies(e.getValue(), !rejectCookies && !isPriv);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean isYouTubeJsonAdPath(String url) {
+        String low = url.toLowerCase();
+        return (low.contains("youtube.com/") || low.contains("youtube-nocookie.com/"))
+                && (low.contains("/api/stats/ads")
+                        || low.contains("/api/stats/atr")
+                        || low.contains("/pagead/")
+                        || low.contains("/ptracking")
+                        || low.contains("/get_midroll_info")
+                        || low.contains("/youtubei/v1/player/ad_break"));
+    }
+
+    private static boolean isConsentBounceUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        String low = url.toLowerCase();
+        return low.startsWith("https://consent.youtube.com/")
+                || low.startsWith("http://consent.youtube.com/")
+                || low.startsWith("https://consent.google.")
+                || low.startsWith("http://consent.google.");
+    }
+
+    private static String normalizeHistoryUrl(String url) {
+        if (url == null) {
+            return "";
+        }
+        String trimmed = url.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        String low = trimmed.toLowerCase();
+        if (low.startsWith("https://m.youtube.com")) {
+            return "https://youtube.com" + low.substring("https://m.youtube.com".length());
+        }
+        if (low.startsWith("https://www.youtube.com")) {
+            return "https://youtube.com" + low.substring("https://www.youtube.com".length());
+        }
+        if (low.startsWith("http://m.youtube.com")) {
+            return "https://youtube.com" + low.substring("http://m.youtube.com".length());
+        }
+        if (low.startsWith("http://www.youtube.com")) {
+            return "https://youtube.com" + low.substring("http://www.youtube.com".length());
+        }
+        return low;
+    }
+
+    private void performSmartWebBack(WebView wv) {
+        long now = SystemClock.uptimeMillis();
+        String curUrl = wv.getUrl() != null ? wv.getUrl() : "";
+        String curNorm = normalizeHistoryUrl(curUrl);
+        boolean bouncedBack = !lastBackFromUrl.isEmpty()
+                && curNorm.equals(lastBackFromUrl)
+                && (now - lastBackAtMs) < 2200;
+
+        WebBackForwardList list = wv.copyBackForwardList();
+        int curIdx = list != null ? list.getCurrentIndex() : -1;
+        int targetIdx = -1;
+        String curSkip = curNorm;
+        boolean skippedBounce = false;
+
+        for (int i = curIdx - 1; i >= 0; i--) {
+            WebHistoryItem item = list.getItemAtIndex(i);
+            String u = item != null ? item.getUrl() : null;
+            if (u == null || u.isEmpty() || u.startsWith("about:") || u.startsWith("data:")) {
+                continue;
+            }
+            if (isConsentBounceUrl(u)) {
+                continue;
+            }
+            String uNorm = normalizeHistoryUrl(u);
+            if (uNorm.equals(curSkip)) {
+                continue;
+            }
+            if (bouncedBack && !skippedBounce) {
+                // Previous back hit a redirector that immediately bounced back to curUrl; skip past it.
+                curSkip = uNorm;
+                skippedBounce = true;
+                continue;
+            }
+            targetIdx = i;
+            break;
+        }
+
+        if (targetIdx >= 0) {
+            lastBackFromUrl = curNorm;
+            lastBackAtMs = now;
+            wv.goBackOrForward(targetIdx - curIdx);
+        } else {
+            // Never reload an old HTTP URL from Rust mirror history — return cleanly to Home!
+            handleRustOps(nativeHandleIpc("{\"type\":\"go_home\"}"));
+        }
     }
 
     private void destroyTabView(long tabId) {
@@ -1193,11 +1364,11 @@ public class MainActivity extends Activity {
         }
         if (showWeb) {
             WebView active = tabViews.get(activeTabId);
-            if (active != null && active.canGoBack()) {
-                active.goBack();
+            if (active != null) {
+                performSmartWebBack(active);
                 return;
             }
-            handleRustOps(nativeHandleIpc("{\"type\":\"go_back\"}"));
+            handleRustOps(nativeHandleIpc("{\"type\":\"go_home\"}"));
             return;
         }
         if (hasSearchResults) {

@@ -271,6 +271,60 @@ const BUILTIN_SEED_RULES: &str = r#"
 ||jsecoin.com^
 ||minero.cc^
 ||webminepool.com^
+||static.doubleclick.net^
+||googleads.g.doubleclick.net^
+||ad.doubleclick.net^
+||stats.g.doubleclick.net^
+||tpc.googlesyndication.com^
+||ads.youtube.com^
+||adservice.google.co.in^
+||fundingchoicesmessages.google.com^
+||youtube.com/pagead/
+||youtube.com/api/stats/ads
+||youtube.com/api/stats/atr
+||youtube.com/ptracking
+||youtube.com/get_midroll_info
+||youtube.com/youtubei/v1/player/ad_break
+||m.youtube.com/pagead/
+||m.youtube.com/api/stats/ads
+||m.youtube.com/ptracking
+||m.youtube.com/get_midroll_info
+||m.youtube.com/youtubei/v1/player/ad_break
+||s.youtube.com/api/stats/ads
+||youtube-nocookie.com/pagead/
+||adsafeprotected.com^
+||doubleverify.com^
+||chartbeat.com^
+||optimizely.com^
+||onetrust.com/scripttemplates/
+||smartadserver.com^
+||rubiconproject.com^
+||teads.tv^
+||outbrainimg.com^
+||sharethrough.com^
+||triplelift.com^
+||mediaforge.com^
+||advertising.yahoo.com^
+||ad.turn.com^
+||ads.linkedin.com^
+||snap.licdn.com^
+||pixel.advertising.com^
+||ads.reddit.com^
+||alb.reddit.com^
+||events.redditmedia.com^
+||ads.pinterest.com^
+||ct.pinterest.com^
+||tr.snapchat.com^
+||sc-static.net/scevent.min.js
+||analytics.yahoo.com^
+||pixel.wp.com^
+||newrelic.com^
+||nr-data.net^
+||browser-intake-datadoghq.com^
+||intercom.io^
+||widget.intercom.io^
+||cdn.onesignal.com^
+||onesignal.com^
 ##.adsbygoogle
 ##.ad-banner
 ##.ad-container
@@ -282,6 +336,9 @@ const BUILTIN_SEED_RULES: &str = r#"
 ##[id^="google_ads_iframe_"]
 ##[data-ad-slot]
 ##[aria-label="Advertisement"]
+##[aria-label="Sponsored"]
+##amp-ad
+##amp-embed
 "#;
 
 /// Per-source synchronization status recorded for the Adblock Data Hub UI.
@@ -759,23 +816,31 @@ impl AdBlockEngine {
     }
 
     /// Generate cosmetic CSS hiding stylesheet string for a given page hostname.
+    /// Separates `:has(...)` rules so older WebView CSS parsers never discard standard selectors.
     pub fn cosmetic_css_for_host(&self, host: &str) -> String {
         if !self.enabled {
             return String::new();
         }
-        let mut selectors: Vec<&str> = self
-            .global_cosmetic
-            .iter()
-            .take(1_200)
-            .map(String::as_str)
-            .collect();
+        let mut standard: Vec<&str> = Vec::new();
+        let mut modern_has: Vec<&str> = Vec::new();
+        for s in self.global_cosmetic.iter().take(1_200) {
+            if s.contains(":has(") {
+                modern_has.push(s.as_str());
+            } else {
+                standard.push(s.as_str());
+            }
+        }
 
         let h = host.trim_end_matches('.').to_ascii_lowercase();
         let mut cur = h.as_str();
         loop {
             if let Some(set) = self.domain_cosmetic.get(cur) {
                 for s in set.iter().take(300) {
-                    selectors.push(s.as_str());
+                    if s.contains(":has(") {
+                        modern_has.push(s.as_str());
+                    } else {
+                        standard.push(s.as_str());
+                    }
                 }
             }
             match cur.split_once('.') {
@@ -784,11 +849,36 @@ impl AdBlockEngine {
             }
         }
 
-        if selectors.is_empty() {
-            String::new()
-        } else {
-            format!("{} {{ display: none !important; visibility: hidden !important; }}", selectors.join(", "))
+        let mut out = String::new();
+        if !standard.is_empty() {
+            out.push_str(&format!(
+                "{} {{ display: none !important; visibility: hidden !important; }}",
+                standard.join(", ")
+            ));
         }
+        if !modern_has.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "{} {{ display: none !important; visibility: hidden !important; }}",
+                modern_has.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// True when the engine is still running on seed-only rules or the cached lists are older than 24h.
+    #[allow(dead_code)]
+    pub fn needs_auto_sync(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_sync_ts == 0 || self.total_rules() < 500 || now.saturating_sub(self.last_sync_ts) > 86_400
     }
 
     /// Snapshot metadata of all currently enabled filter lists so downloads can run without holding a lock.
@@ -1299,5 +1389,18 @@ mod tests {
             ab.check_main_frame_url("https://ads.doubleclick.net/landing")
                 .blocked
         );
+    }
+
+    #[test]
+    fn youtube_ad_paths_blocked_without_breaking_playback() {
+        let mut ab = AdBlockEngine::new();
+        assert!(ab.check_url("https://www.youtube.com/api/stats/ads?ns=yt", Some("www.youtube.com")).blocked);
+        assert!(ab.check_url("https://m.youtube.com/pagead/viewthroughconversion/", Some("m.youtube.com")).blocked);
+        assert!(ab.check_url("https://www.youtube.com/youtubei/v1/player/ad_break", Some("www.youtube.com")).blocked);
+        assert!(ab.check_url("https://fundingchoicesmessages.google.com/i/pub-123", Some("news.com")).blocked);
+        assert!(!ab.check_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Some("www.youtube.com")).blocked);
+        assert!(!ab.check_url("https://www.youtube.com/youtubei/v1/player", Some("www.youtube.com")).blocked);
+        assert!(!ab.check_url("https://rr1---sn-xyz.googlevideo.com/videoplayback?expire=1", Some("m.youtube.com")).blocked);
+        assert!(ab.needs_auto_sync());
     }
 }

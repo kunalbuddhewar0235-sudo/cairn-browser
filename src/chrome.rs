@@ -722,7 +722,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   <div class="sheet">
     <div class="sheet-handle"></div>
     <h3>Menu</h3>
-    <p class="sub" id="menuMeta">Cairn v0.6.0 • Pure OLED</p>
+    <p class="sub" id="menuMeta">Cairn v0.7.0 • Pure OLED</p>
     <div class="quick-actions">
       <button class="btn qa-btn" id="btnNewTab">
         <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
@@ -780,6 +780,10 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     <div class="row">
       <div><strong>DNT / GPC</strong><div class="sub">Send global privacy signals</div></div>
       <button class="switch on" id="setFpBtn">ON</button>
+    </div>
+    <div class="row">
+      <div><strong>Reject Cookies</strong><div class="sub">Block 3rd-party cookies &amp; decline popups</div></div>
+      <button class="switch on" id="setCookiesBtn">ON</button>
     </div>
     <div class="row">
       <div><strong>Index &amp; WAL</strong><div class="sub" id="walReadout">0 docs • WAL 0 B</div></div>
@@ -849,6 +853,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     https_only: true,
     strip_tracking: true,
     anti_fingerprint: true,
+    reject_cookies: true,
     fullscreen: false,
     compact_dock: false,
     game_mode: false,
@@ -1179,7 +1184,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const eng = activeEngine();
     document.getElementById("tabCount").textContent = app.tabs.length;
     document.getElementById("blockedBadge").textContent = app.adblock.blocked_count || 0;
-    document.getElementById("btnBack").disabled = !(active && active.can_back) && !app.last_results && !app.game_mode;
+    document.getElementById("btnBack").disabled = !(active && active.can_back) && !app.compact_dock && !app.last_results && !app.game_mode;
     document.getElementById("btnGames").classList.toggle("active", !!app.game_mode);
 
     const pill = document.getElementById("enginePill");
@@ -1278,6 +1283,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     syncSwitch("setHttpsBtn", app.https_only);
     syncSwitch("setStripBtn", app.strip_tracking);
     syncSwitch("setFpBtn", app.anti_fingerprint);
+    syncSwitch("setCookiesBtn", app.reject_cookies !== false);
     const loops = (app.search && app.search.recurrent_loops) || 2;
     document.querySelectorAll("[data-loop]").forEach(b => b.classList.toggle("active", Number(b.dataset.loop) === loops));
     document.querySelectorAll("[data-hand]").forEach(b => b.classList.toggle("active", b.dataset.hand === app.hand_mode));
@@ -1285,7 +1291,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
     document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} BPTT learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.6.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.7.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
     renderDownloads();
   }
 
@@ -1708,6 +1714,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   document.getElementById("setHttpsBtn").onclick = () => send({ type: "toggle_https_only" });
   document.getElementById("setStripBtn").onclick = () => send({ type: "toggle_strip_tracking" });
   document.getElementById("setFpBtn").onclick = () => send({ type: "toggle_anti_fingerprint" });
+  document.getElementById("setCookiesBtn").onclick = () => send({ type: "toggle_reject_cookies" });
   document.getElementById("btnCompactWal").onclick = () => send({ type: "compact_wal" });
   document.getElementById("btnClearData").onclick = () => send({ type: "clear_data" });
   document.getElementById("btnResetLearn").onclick = () => send({ type: "reset_learning" });
