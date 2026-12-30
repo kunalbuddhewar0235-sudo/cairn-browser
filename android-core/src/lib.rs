@@ -1,9 +1,10 @@
-//! Android JNI core for Cairn Browser v0.2.0.
+//! Android JNI core for Cairn Browser v0.3.1.
 //!
 //! Directly reuses the exact pure-Rust desktop modules (`adblock`, `chrome`,
-//! `engines`, `games`, `motion`, `state`) alongside `cairn-search` v0.2.0
-//! (post-quantum `rustls`, WAL compaction, XML sitemaps, 304 conditional GET,
-//! BK-tree autocomplete, instant answers, and URL safety guards).
+//! `engines`, `games`, `state`) alongside `cairn-search` v0.3.1
+//! (post-quantum `rustls`, incremental live ingest, concurrent live search,
+//! Dory-2.0-style Elastic Latent Recurrent Ranker, WAL compaction, XML sitemaps,
+//! 304 conditional GET, BK-tree autocomplete, instant answers, and URL safety guards).
 
 #[allow(dead_code)]
 #[path = "../../src/adblock.rs"]
@@ -17,11 +18,11 @@ mod games;
 #[path = "../../src/state.rs"]
 mod state;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use cairn_search::crawler::CrawlConfig;
+use cairn_search::crawler::{crawl_with_validators, CrawlConfig};
 use cairn_search::demo::start_demo_site;
 use cairn_search::engine::{tls_backend_name, CairnEngine};
 use cairn_search::inspect_url_safety;
@@ -30,10 +31,10 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
-use crate::adblock::AdBlockEngine;
+use crate::adblock::{fetch_page_title_and_desc, AdBlockEngine};
 use crate::chrome::render_shell_document;
 use crate::engines::SearchEngineRegistry;
-use crate::games::GameLibrary;
+use crate::games::{normalize_safe_game_url, GameLibrary};
 use crate::state::{
     apply_navigation_safety, classify_omnibox, BrowserState, HandMode, OmniboxAction, HOME_URL,
 };
@@ -51,9 +52,23 @@ struct AppCore {
     tab_drawer_open: bool,
     suggest_open: bool,
     sheet_open: bool,
+    prefs_dirty: bool,
+    games_dirty: bool,
+    engines_dirty: bool,
+    search_dirty: bool,
 }
 
 static CORE: OnceLock<Mutex<AppCore>> = OnceLock::new();
+
+fn atomic_write_file(path: &Path, content: &str, ext: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(ext);
+    std::fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
 
 impl AppCore {
     fn open(data_dir: PathBuf) -> Self {
@@ -86,6 +101,10 @@ impl AppCore {
             tab_drawer_open: false,
             suggest_open: false,
             sheet_open: false,
+            prefs_dirty: false,
+            games_dirty: false,
+            engines_dirty: false,
+            search_dirty: false,
         }
     }
 
@@ -125,12 +144,10 @@ impl AppCore {
         root
     }
 
-    fn save_all(&self) {
-        let _ = self.browser_state.save_prefs(&self.prefs_path);
-        let _ = self.games.save(&self.games_path);
-        let _ = self.engines.save(&self.engines_path);
-        let _ = self.adblock.save_cache(&self.adblock_path);
-        let _ = self.search_engine.save();
+    fn bg_save_action() -> Json {
+        let mut o = Json::object();
+        o.insert("op", Json::String("bg_save_all".to_string()));
+        o
     }
 
     fn layout_action(&self) -> Json {
@@ -265,6 +282,7 @@ impl AppCore {
                             }
                         };
                         self.browser_state.push_recent_search(&q);
+                        self.prefs_dirty = true;
                         if is_cairn {
                             self.browser_state
                                 .active_mut()
@@ -330,6 +348,7 @@ impl AppCore {
                                 .unwrap_or(10.0)
                                 .max(0.0);
                             let _ = self.search_engine.record_click(qid, did as u32, dwell);
+                            self.search_dirty = true;
                             let tab = self.browser_state.active_mut();
                             let tab_id = tab.id;
                             let is_priv = tab.is_private;
@@ -351,6 +370,7 @@ impl AppCore {
                     let _ = self
                         .search_engine
                         .record_rating(qid, did as u32, if rating >= 0 { 1 } else { -1 });
+                    self.search_dirty = true;
                 }
                 ops.push(self.push_state_action());
             }
@@ -358,7 +378,8 @@ impl AppCore {
                 if let Some(id) = msg.get("id").and_then(Json::as_str)
                     && self.engines.set_default(id)
                 {
-                    let _ = self.engines.save(&self.engines_path);
+                    self.engines_dirty = true;
+                    ops.push(Self::bg_save_action());
                     ops.push(Self::status_action(format!(
                         "Default search engine: {}",
                         self.engines.active().name
@@ -372,7 +393,8 @@ impl AppCore {
                 let tpl = msg.get("url_template").and_then(Json::as_str).unwrap_or("");
                 let note = match self.engines.add_custom(name, bang, tpl) {
                     Ok(e) => {
-                        let _ = self.engines.save(&self.engines_path);
+                        self.engines_dirty = true;
+                        ops.push(Self::bg_save_action());
                         format!("Added search engine '{}' (!{})", e.name, e.bang)
                     }
                     Err(err) => format!("Could not add engine: {err}"),
@@ -384,7 +406,8 @@ impl AppCore {
                 if let Some(id) = msg.get("id").and_then(Json::as_str)
                     && self.engines.remove_custom(id)
                 {
-                    let _ = self.engines.save(&self.engines_path);
+                    self.engines_dirty = true;
+                    ops.push(Self::bg_save_action());
                 }
                 ops.push(self.push_state_action());
             }
@@ -458,39 +481,46 @@ impl AppCore {
             }
             "toggle_theme" => {
                 self.browser_state.theme = self.browser_state.theme.toggle();
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.layout_action());
                 ops.push(self.push_state_action());
             }
             "set_hand" => {
                 if let Some(m) = msg.get("mode").and_then(Json::as_str) {
                     self.browser_state.hand_mode = HandMode::parse(m);
-                    let _ = self.browser_state.save_prefs(&self.prefs_path);
+                    self.prefs_dirty = true;
+                    ops.push(Self::bg_save_action());
                     ops.push(self.push_state_action());
                 }
             }
             "toggle_motion" => {
                 self.browser_state.smooth_120fps = !self.browser_state.smooth_120fps;
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.push_state_action());
             }
             "toggle_https_only" => {
                 self.browser_state.https_only = !self.browser_state.https_only;
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.push_state_action());
             }
             "toggle_strip_tracking" => {
                 self.browser_state.strip_tracking = !self.browser_state.strip_tracking;
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.push_state_action());
             }
             "toggle_anti_fingerprint" => {
                 self.browser_state.anti_fingerprint = !self.browser_state.anti_fingerprint;
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.push_state_action());
             }
             "compact_wal" => {
                 let reclaimed = self.search_engine.compact().unwrap_or(0);
+                self.search_dirty = false;
                 ops.push(Self::status_action(format!(
                     "Compacted Cairn WAL ({reclaimed} bytes reclaimed)."
                 )));
@@ -499,7 +529,8 @@ impl AppCore {
             "clear_data" => {
                 let removed = self.browser_state.close_private_tabs();
                 self.browser_state.recent_searches.clear();
-                let _ = self.browser_state.save_prefs(&self.prefs_path);
+                self.prefs_dirty = true;
+                ops.push(Self::bg_save_action());
                 let mut o = Json::object();
                 o.insert("op", Json::String("clear_private_data".to_string()));
                 o.insert(
@@ -531,7 +562,8 @@ impl AppCore {
                 if let Some(k) = msg.get("loops").and_then(Json::as_u64) {
                     let clamped = (k as u8).clamp(1, 4);
                     self.search_engine.set_recurrent_loops(clamped);
-                    let _ = self.search_engine.save();
+                    self.search_dirty = true;
+                    ops.push(Self::bg_save_action());
                     ops.push(Self::status_action(format!(
                         "Reasoning loops set to {clamped}×."
                     )));
@@ -563,7 +595,8 @@ impl AppCore {
             "toggle_game_fav" => {
                 if let Some(id) = msg.get("id").and_then(Json::as_u64) {
                     let _ = self.games.toggle_favorite(id);
-                    let _ = self.games.save(&self.games_path);
+                    self.games_dirty = true;
+                    ops.push(Self::bg_save_action());
                 }
                 ops.push(self.push_state_action());
             }
@@ -571,7 +604,8 @@ impl AppCore {
                 if let Some(id) = msg.get("id").and_then(Json::as_u64)
                     && self.games.remove_game(id)
                 {
-                    let _ = self.games.save(&self.games_path);
+                    self.games_dirty = true;
+                    ops.push(Self::bg_save_action());
                 }
                 ops.push(self.push_state_action());
             }
@@ -579,7 +613,8 @@ impl AppCore {
                 if let Some(id) = msg.get("id").and_then(Json::as_u64) {
                     let fs_req = msg.get("fullscreen").and_then(Json::as_bool).unwrap_or(false);
                     if let Some(game) = self.games.mark_launched(id) {
-                        let _ = self.games.save(&self.games_path);
+                        self.games_dirty = true;
+                        ops.push(Self::bg_save_action());
                         match apply_navigation_safety(
                             &game.url,
                             self.browser_state.https_only,
@@ -618,7 +653,8 @@ impl AppCore {
             }
             "adblock_toggle" => {
                 self.adblock.enabled = !self.adblock.enabled;
-                let _ = self.adblock.save_cache(&self.adblock_path);
+                self.adblock.dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(self.push_state_action());
             }
             "adblock_toggle_source" => {
@@ -626,14 +662,18 @@ impl AppCore {
                     && let Some(src) = self.adblock.sources.get_mut(id)
                 {
                     src.enabled = !src.enabled;
-                    let _ = self.adblock.save_cache(&self.adblock_path);
+                    self.adblock.dirty = true;
+                    ops.push(Self::bg_save_action());
                 }
                 ops.push(self.push_state_action());
             }
             "adblock_add_rule" => {
-                if let Some(rule) = msg.get("rule").and_then(Json::as_str) {
-                    self.adblock.add_custom_rule(rule);
-                    let _ = self.adblock.save_cache(&self.adblock_path);
+                if let Some(rule) = msg.get("rule").and_then(Json::as_str)
+                    && self.adblock.add_custom_rule(rule)
+                {
+                    ops.push(Self::bg_save_action());
+                } else if self.adblock.dirty {
+                    ops.push(Self::bg_save_action());
                 }
                 ops.push(self.push_state_action());
             }
@@ -657,6 +697,8 @@ impl AppCore {
             }
             "reset_learning" => {
                 self.search_engine.reset_learning();
+                self.search_dirty = true;
+                ops.push(Self::bg_save_action());
                 ops.push(Self::status_action("Search learning reset.".to_string()));
                 ops.push(self.push_state_action());
             }
@@ -813,17 +855,33 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSyncAdblock(
     env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let msg = with_core(|c| {
-        let summary = c.adblock.sync_all_sources();
-        let _ = c.adblock.save_cache(&c.adblock_path);
-        format!(
-            "Synced {}/{} filter lists — {} unique rules active.",
-            summary.sources_succeeded,
-            summary.sources_attempted,
-            c.adblock.total_rules()
+    let Some(targets) = with_core(|c| c.adblock.enabled_sources()) else {
+        return to_jstring(&env, "Core not initialized");
+    };
+    // Perform all 23 filter list downloads outside CORE mutex so WebView adblocking & UI stay instant.
+    let drained = AdBlockEngine::fetch_sources(targets);
+    let Some((summary, total_rules, cache_opt, ab_path)) = with_core(|c| {
+        let s = c.adblock.apply_fetched_lists(drained);
+        (
+            s,
+            c.adblock.total_rules(),
+            c.adblock.take_dirty_cache_payload(),
+            c.adblock_path.clone(),
         )
-    })
-    .unwrap_or_else(|| "Core not initialized".to_string());
+    }) else {
+        return to_jstring(&env, "Core not initialized");
+    };
+    if let Some(payload) = cache_opt
+        && AdBlockEngine::write_cache_atomic(&ab_path, &payload).is_err()
+    {
+        let _ = with_core(|c| {
+            c.adblock.dirty = true;
+        });
+    }
+    let msg = format!(
+        "Synced {}/{} filter lists — {} unique rules active.",
+        summary.sources_succeeded, summary.sources_attempted, total_rules
+    );
     to_jstring(&env, &msg)
 }
 
@@ -838,21 +896,45 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeAddGame(
     let u = jstr(&mut env, url);
     let t = jstr(&mut env, title);
     let cat = jstr(&mut env, category);
-    let msg = with_core(|c| {
-        let res = c.games.add_game_from_url(
-            &u,
-            if t.is_empty() { None } else { Some(&t) },
-            if cat.is_empty() { "Custom" } else { &cat },
-        );
+    let canon = match normalize_safe_game_url(&u)
+        .and_then(|norm| cairn_search::url::ParsedUrl::parse(&norm).map(|p| p.canonical()))
+    {
+        Ok(c) => c,
+        Err(e) => return to_jstring(&env, &format!("Could not add game: {e}")),
+    };
+    // Fetch page title & description outside CORE mutex so UI never freezes on slow game hosts.
+    let (fetched_title, fetched_desc) = fetch_page_title_and_desc(&canon);
+    let title_opt = if t.trim().is_empty() {
+        fetched_title.as_deref()
+    } else {
+        Some(t.as_str())
+    };
+    let cat_s = if cat.is_empty() { "Custom" } else { &cat };
+    let snapshot = with_core(|c| {
+        let res = c
+            .games
+            .add_game_offline(&canon, title_opt, fetched_desc.as_deref(), cat_s);
         match res {
             Ok(g) => {
-                let _ = c.games.save(&c.games_path);
-                format!("Added game: {}", g.title)
+                let payload = c.games.to_json().to_pretty_string();
+                c.games_dirty = false;
+                Ok((g.title, payload, c.games_path.clone()))
             }
-            Err(e) => format!("Could not add game: {e}"),
+            Err(e) => Err(e),
         }
-    })
-    .unwrap_or_else(|| "Core not initialized".to_string());
+    });
+    let msg = match snapshot {
+        Some(Ok((title_added, payload, games_path))) => {
+            if atomic_write_file(&games_path, &payload, "games.tmp").is_err() {
+                let _ = with_core(|c| {
+                    c.games_dirty = true;
+                });
+            }
+            format!("Added game: {title_added}")
+        }
+        Some(Err(e)) => format!("Could not add game: {e}"),
+        None => "Core not initialized".to_string(),
+    };
     to_jstring(&env, &msg)
 }
 
@@ -863,9 +945,16 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCrawl(
     url: JString,
 ) -> jstring {
     let u = jstr(&mut env, url);
+    let Some((priorities, validators)) = with_core(|c| c.search_engine.prepare_crawl()) else {
+        return to_jstring(&env, "Core not initialized");
+    };
+    // Crawl network pages completely outside CORE mutex.
+    let rep = crawl_with_validators(&[u], &CrawlConfig::default(), &priorities, &validators);
     let msg = with_core(|c| {
-        let rep = c.search_engine.crawl(&[u], &CrawlConfig::default());
-        let _ = c.search_engine.save();
+        c.search_engine.apply_crawl_report(&rep);
+        if c.search_engine.save().is_ok() {
+            c.search_dirty = false;
+        }
         format!(
             "Crawled {} pages ({} 304 skipped, {} sitemap URLs, {} total indexed).",
             rep.pages_indexed,
@@ -883,25 +972,36 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSeedDemo(
     env: JNIEnv,
     _cls: JClass,
 ) -> jstring {
-    let msg = with_core(|c| match start_demo_site() {
-        Ok(site) => {
-            let cfg = CrawlConfig {
-                max_pages: 30,
-                max_depth: 3,
-                threads: 4,
-                politeness_delay: Duration::from_millis(2),
-                ..CrawlConfig::default()
-            };
-            let rep = c
-                .search_engine
-                .crawl(std::slice::from_ref(&site.base_url), &cfg);
-            let _ = c.search_engine.save();
-            format!(
-                "Loaded demo web index: {} pages indexed ({} sitemap URLs).",
-                rep.pages_indexed, rep.sitemap_urls_found
-            )
+    let site = match start_demo_site() {
+        Ok(s) => s,
+        Err(e) => return to_jstring(&env, &format!("Demo crawl error: {e}")),
+    };
+    let Some((priorities, validators)) = with_core(|c| c.search_engine.prepare_crawl()) else {
+        return to_jstring(&env, "Core not initialized");
+    };
+    let cfg = CrawlConfig {
+        max_pages: 30,
+        max_depth: 3,
+        threads: 4,
+        politeness_delay: Duration::from_millis(2),
+        ..CrawlConfig::default()
+    };
+    // Crawl demo site outside CORE mutex.
+    let rep = crawl_with_validators(
+        std::slice::from_ref(&site.base_url),
+        &cfg,
+        &priorities,
+        &validators,
+    );
+    let msg = with_core(|c| {
+        c.search_engine.apply_crawl_report(&rep);
+        if c.search_engine.save().is_ok() {
+            c.search_dirty = false;
         }
-        Err(e) => format!("Demo crawl error: {e}"),
+        format!(
+            "Loaded demo web index: {} pages indexed ({} sitemap URLs).",
+            rep.pages_indexed, rep.sitemap_urls_found
+        )
     })
     .unwrap_or_else(|| "Core not initialized".to_string());
     to_jstring(&env, &msg)
@@ -918,8 +1018,8 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
     let live_hits = cairn_search::live_keyword_search(&q, 10);
     let json = with_core(|c| {
         let added = c.search_engine.ingest_live_results(&live_hits);
-        if added > 0 {
-            let _ = c.search_engine.save();
+        if added > 0 && c.search_engine.save().is_ok() {
+            c.search_dirty = false;
         }
         let resp = c.search_engine.search(&q, 12, true);
         let mut payload = CairnEngine::search_response_json(&resp, true);
@@ -935,5 +1035,72 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
     _env: JNIEnv,
     _cls: JClass,
 ) {
-    let _ = with_core(|c| c.save_all());
+    let Some((prefs_opt, games_opt, engines_opt, adblock_opt, do_search_save)) = with_core(|c| {
+        let prefs = if c.prefs_dirty {
+            c.prefs_dirty = false;
+            Some((c.prefs_path.clone(), c.browser_state.prefs_json_string()))
+        } else {
+            None
+        };
+        let games = if c.games_dirty {
+            c.games_dirty = false;
+            Some((c.games_path.clone(), c.games.to_json().to_pretty_string()))
+        } else {
+            None
+        };
+        let engines = if c.engines_dirty {
+            c.engines_dirty = false;
+            Some((c.engines_path.clone(), c.engines.to_json().to_pretty_string()))
+        } else {
+            None
+        };
+        let ab = c
+            .adblock
+            .take_dirty_cache_payload()
+            .map(|payload| (c.adblock_path.clone(), payload));
+        let search = c.search_dirty;
+        if search {
+            c.search_dirty = false;
+        }
+        (prefs, games, engines, ab, search)
+    }) else {
+        return;
+    };
+
+    if let Some((path, body)) = prefs_opt
+        && atomic_write_file(&path, &body, "prefs.tmp").is_err()
+    {
+        let _ = with_core(|c| {
+            c.prefs_dirty = true;
+        });
+    }
+    if let Some((path, body)) = games_opt
+        && atomic_write_file(&path, &body, "games.tmp").is_err()
+    {
+        let _ = with_core(|c| {
+            c.games_dirty = true;
+        });
+    }
+    if let Some((path, body)) = engines_opt
+        && atomic_write_file(&path, &body, "eng.tmp").is_err()
+    {
+        let _ = with_core(|c| {
+            c.engines_dirty = true;
+        });
+    }
+    if let Some((path, body)) = adblock_opt
+        && AdBlockEngine::write_cache_atomic(&path, &body).is_err()
+    {
+        let _ = with_core(|c| {
+            c.adblock.dirty = true;
+        });
+    }
+    if do_search_save {
+        let ok = with_core(|c| c.search_engine.save().is_ok()).unwrap_or(false);
+        if !ok {
+            let _ = with_core(|c| {
+                c.search_dirty = true;
+            });
+        }
+    }
 }

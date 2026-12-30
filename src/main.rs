@@ -403,6 +403,7 @@ fn run_browser() -> Result<(), String> {
         .map_err(|e| format!("failed to create shell webview: {e}"))?;
 
     let mut content_views: HashMap<u64, WebView> = HashMap::new();
+    let mut tab_hosts: HashMap<u64, Arc<Mutex<String>>> = HashMap::new();
     let mut motion = MotionState::new(browser_state.theme == state::Theme::PureLight);
     let mut tab_drawer_open = false;
     let mut suggest_open = false;
@@ -515,17 +516,21 @@ fn run_browser() -> Result<(), String> {
     };
 
     let ensure_content_view = |views: &mut HashMap<u64, WebView>,
+                               hosts: &mut HashMap<u64, Arc<Mutex<String>>>,
                                tab_id: u64,
                                url: &str,
                                win: &tao::window::Window,
                                ab: &Arc<Mutex<AdBlockEngine>>,
                                anti_fp: bool,
                                px: &tao::event_loop::EventLoopProxy<UserEvent>| {
+        let host = ParsedUrl::parse(url).ok().map(|u| u.host).unwrap_or_default();
         if let Some(existing) = views.get(&tab_id) {
+            if let Some(h) = hosts.get(&tab_id) {
+                *h.lock().unwrap_or_else(|e| e.into_inner()) = host;
+            }
             let _ = existing.load_url(url);
             return;
         }
-        let host = ParsedUrl::parse(url).ok().map(|u| u.host).unwrap_or_default();
         let (cosmetic_css, blocked_json, allow_json, ab_on) = {
             let guard = ab.lock().unwrap_or_else(|e| e.into_inner());
             let (b, a) = guard.compact_domains_json(8_000);
@@ -535,7 +540,8 @@ fn run_browser() -> Result<(), String> {
 
         let nav_ab = Arc::clone(ab);
         let nav_px = px.clone();
-        let nav_host = host.clone();
+        let nav_host = Arc::new(Mutex::new(host));
+        hosts.insert(tab_id, Arc::clone(&nav_host));
         let title_px = px.clone();
         let ipc_px = px.clone();
 
@@ -565,13 +571,22 @@ fn run_browser() -> Result<(), String> {
                     if let Some(w) = safety.warning {
                         let _ = nav_px.send_event(UserEvent::SafetyWarning(w));
                     }
+                    let current_host = nav_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let host_opt = if current_host.is_empty() {
+                        None
+                    } else {
+                        Some(current_host.as_str())
+                    };
                     let decision = nav_ab
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .check_url(&target_url, Some(&nav_host));
+                        .check_url(&target_url, host_opt);
                     if decision.blocked {
                         let _ = nav_px.send_event(UserEvent::AdblockBlocked);
                         return false;
+                    }
+                    if let Ok(parsed) = ParsedUrl::parse(&target_url) {
+                        *nav_host.lock().unwrap_or_else(|e| e.into_inner()) = parsed.host;
                     }
                     let _ = nav_px.send_event(UserEvent::Navigated(tab_id, target_url));
                 }
@@ -731,7 +746,7 @@ fn run_browser() -> Result<(), String> {
                                             browser_state.game_mode_open = false;
                                             let tab_id = browser_state.active().id;
                                             browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                            ensure_content_view(&mut content_views, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                         }
                                         Err(e) => {
                                             let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -792,7 +807,7 @@ fn run_browser() -> Result<(), String> {
                                                 }
                                                 let tab_id = browser_state.active().id;
                                                 browser_state.active_mut().navigate(safe_url.clone(), Some(title));
-                                                ensure_content_view(&mut content_views, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                                ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                             }
                                             Err(e) => {
                                                 let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -823,7 +838,7 @@ fn run_browser() -> Result<(), String> {
                                         }
                                         let tab_id = browser_state.active().id;
                                         browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                        ensure_content_view(&mut content_views, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                        ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                         apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                         push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
                                     }
@@ -903,6 +918,7 @@ fn run_browser() -> Result<(), String> {
                             if let Some(id) = msg.get("id").and_then(Json::as_u64) {
                                 if browser_state.close_tab(id) {
                                     content_views.remove(&id);
+                                    tab_hosts.remove(&id);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -912,7 +928,7 @@ fn run_browser() -> Result<(), String> {
                             if let Some(url) = browser_state.active_mut().go_back() {
                                 let id = browser_state.active().id;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -922,7 +938,7 @@ fn run_browser() -> Result<(), String> {
                             if let Some(url) = browser_state.active_mut().go_forward() {
                                 let id = browser_state.active().id;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -986,6 +1002,7 @@ fn run_browser() -> Result<(), String> {
                             let removed = browser_state.close_private_tabs();
                             for id in removed {
                                 content_views.remove(&id);
+                                tab_hosts.remove(&id);
                             }
                             browser_state.recent_searches.clear();
                             let _ = browser_state.save_prefs(&prefs_path);
@@ -1029,17 +1046,24 @@ fn run_browser() -> Result<(), String> {
                             let gp = games_path.clone();
                             let px = proxy.clone();
                             thread::spawn(move || {
-                                let res = {
-                                    let mut lib = gl.lock().unwrap_or_else(|e| e.into_inner());
-                                    let r = lib.add_game_from_url(
-                                        &url,
-                                        if title.is_empty() { None } else { Some(&title) },
-                                        &cat,
-                                    );
-                                    if r.is_ok() {
-                                        let _ = lib.save(&gp);
+                                let res = match games::normalize_safe_game_url(&url)
+                                    .and_then(|norm| ParsedUrl::parse(&norm).map(|p| p.canonical()))
+                                {
+                                    Ok(canon) => {
+                                        let (fetched_title, fetched_desc) = adblock::fetch_page_title_and_desc(&canon);
+                                        let title_opt = if title.trim().is_empty() {
+                                            fetched_title.as_deref()
+                                        } else {
+                                            Some(title.as_str())
+                                        };
+                                        let mut lib = gl.lock().unwrap_or_else(|e| e.into_inner());
+                                        let r = lib.add_game_offline(&canon, title_opt, fetched_desc.as_deref(), &cat);
+                                        if r.is_ok() {
+                                            let _ = lib.save(&gp);
+                                        }
+                                        r
                                     }
-                                    r
+                                    Err(e) => Err(e),
                                 };
                                 let note = match res {
                                     Ok(g) => format!("Added game: {}", g.title),
@@ -1082,7 +1106,7 @@ fn run_browser() -> Result<(), String> {
                                             }
                                             browser_state.game_mode_open = false;
                                             let tab_id = browser_state.open_game_tab(game.id, safe_url.clone(), game.title);
-                                            ensure_content_view(&mut content_views, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                             if fs_req {
                                                 browser_state.fullscreen = true;
                                                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1117,6 +1141,7 @@ fn run_browser() -> Result<(), String> {
                             {
                                 let mut ab = adblock.lock().unwrap_or_else(|e| e.into_inner());
                                 ab.enabled = !ab.enabled;
+                                ab.dirty = true;
                                 let _ = ab.save_cache(&adblock_path);
                             }
                             push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -1126,6 +1151,7 @@ fn run_browser() -> Result<(), String> {
                                 let mut ab = adblock.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(src) = ab.sources.get_mut(id) {
                                     src.enabled = !src.enabled;
+                                    ab.dirty = true;
                                 }
                                 let _ = ab.save_cache(&adblock_path);
                             }
@@ -1144,14 +1170,23 @@ fn run_browser() -> Result<(), String> {
                             let ap = adblock_path.clone();
                             let px = proxy.clone();
                             thread::spawn(move || {
-                                let mut ab = ab_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                let summary = ab.sync_all_sources();
-                                let _ = ab.save_cache(&ap);
+                                let targets = ab_arc.lock().unwrap_or_else(|e| e.into_inner()).enabled_sources();
+                                let drained = AdBlockEngine::fetch_sources(targets);
+                                let (summary, cache_opt, total_rules) = {
+                                    let mut ab = ab_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                    let s = ab.apply_fetched_lists(drained);
+                                    (s, ab.take_dirty_cache_payload(), ab.total_rules())
+                                };
+                                if let Some(payload) = cache_opt
+                                    && AdBlockEngine::write_cache_atomic(&ap, &payload).is_err()
+                                {
+                                    ab_arc.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                                }
                                 let msg = format!(
                                     "Synced {}/{} filter lists — {} unique rules active.",
                                     summary.sources_succeeded,
                                     summary.sources_attempted,
-                                    ab.total_rules()
+                                    total_rules
                                 );
                                 let _ = px.send_event(UserEvent::AdblockSynced(msg));
                             });
@@ -1162,15 +1197,25 @@ fn run_browser() -> Result<(), String> {
                                 let se = Arc::clone(&search_engine);
                                 let px = proxy.clone();
                                 thread::spawn(move || {
-                                    let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
-                                    let rep = eng.crawl(&[url], &CrawlConfig::default());
-                                    let _ = eng.save();
+                                    let (priorities, validators) = se.lock().unwrap_or_else(|e| e.into_inner()).prepare_crawl();
+                                    let rep = cairn_search::crawler::crawl_with_validators(
+                                        &[url],
+                                        &CrawlConfig::default(),
+                                        &priorities,
+                                        &validators,
+                                    );
+                                    let total_docs = {
+                                        let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                        eng.apply_crawl_report(&rep);
+                                        let _ = eng.save();
+                                        eng.index.doc_count()
+                                    };
                                     let _ = px.send_event(UserEvent::CrawlFinished(format!(
                                         "Crawled {} pages ({} 304 skipped, {} sitemap URLs, {} total indexed).",
                                         rep.pages_indexed,
                                         rep.not_modified_skipped,
                                         rep.sitemap_urls_found,
-                                        eng.index.doc_count()
+                                        total_docs
                                     )));
                                 });
                             }
@@ -1181,7 +1226,7 @@ fn run_browser() -> Result<(), String> {
                             thread::spawn(move || {
                                 let msg = match start_demo_site() {
                                     Ok(site) => {
-                                        let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                        let (priorities, validators) = se.lock().unwrap_or_else(|e| e.into_inner()).prepare_crawl();
                                         let cfg = CrawlConfig {
                                             max_pages: 30,
                                             max_depth: 3,
@@ -1189,7 +1234,14 @@ fn run_browser() -> Result<(), String> {
                                             politeness_delay: Duration::from_millis(2),
                                             ..CrawlConfig::default()
                                         };
-                                        let rep = eng.crawl(std::slice::from_ref(&site.base_url), &cfg);
+                                        let rep = cairn_search::crawler::crawl_with_validators(
+                                            std::slice::from_ref(&site.base_url),
+                                            &cfg,
+                                            &priorities,
+                                            &validators,
+                                        );
+                                        let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
+                                        eng.apply_crawl_report(&rep);
                                         let _ = eng.save();
                                         format!(
                                             "Loaded demo web index: {} pages indexed ({} sitemap URLs).",

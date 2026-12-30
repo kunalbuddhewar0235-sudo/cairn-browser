@@ -263,7 +263,7 @@ impl BrowserState {
         self.recent_searches.truncate(12);
     }
 
-    pub fn save_prefs(&self, path: &Path) -> Result<(), String> {
+    pub fn prefs_json_string(&self) -> String {
         let mut o = Json::object();
         o.insert("theme", Json::String(self.theme.as_str().to_string()));
         o.insert("hand_mode", Json::String(self.hand_mode.as_str().to_string()));
@@ -281,10 +281,15 @@ impl BrowserState {
                     .collect(),
             ),
         );
+        o.to_pretty_string()
+    }
+
+    pub fn save_prefs(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(path, o.to_pretty_string()).map_err(|e| format!("failed to save prefs: {e}"))
+        fs::write(path, self.prefs_json_string())
+            .map_err(|e| format!("failed to save prefs: {e}"))
     }
 
     pub fn load_prefs(&mut self, path: &Path) {

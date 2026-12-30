@@ -360,7 +360,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn normalize_safe_game_url(raw_url: &str) -> Result<String, String> {
+pub fn normalize_safe_game_url(raw_url: &str) -> Result<String, String> {
     let trimmed = raw_url.trim();
     let lower = trimmed.to_ascii_lowercase();
     for bad in ["javascript:", "vbscript:", "data:", "file:", "blob:"] {

@@ -30,6 +30,8 @@ import android.widget.FrameLayout;
 import java.io.ByteArrayInputStream;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -53,6 +55,7 @@ public class MainActivity extends Activity {
     private static native String nativeLiveSearch(String query);
     private static native void nativeSaveAll();
 
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private FrameLayout root;
     private FrameLayout contentContainer;
     private FrameLayout fullscreenContainer;
@@ -300,6 +303,9 @@ public class MainActivity extends Activity {
                         runBg(() -> nativeAddGame(url, title, cat));
                         break;
                     }
+                    case "bg_save_all":
+                        scheduleSaveAll();
+                        break;
                     default:
                         break;
                 }
@@ -680,15 +686,24 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    private void scheduleSaveAll() {
+        if (!ioExecutor.isShutdown()) {
+            ioExecutor.execute(MainActivity::nativeSaveAll);
+        }
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
-        nativeSaveAll();
+        scheduleSaveAll();
     }
 
     @Override
     protected void onDestroy() {
-        nativeSaveAll();
+        if (!ioExecutor.isShutdown()) {
+            ioExecutor.execute(MainActivity::nativeSaveAll);
+            ioExecutor.shutdown();
+        }
         for (WebView wv : tabViews.values()) {
             wv.destroy();
         }

@@ -339,6 +339,8 @@ pub struct AdBlockEngine {
     pub custom_rules: Vec<String>,
     /// Blocked domains indexed by recently matched hits (for live shield stats).
     pub recent_blocked_hosts: BTreeMap<String, u64>,
+    /// True when rules, source toggles, or enabled state changed since last cache write.
+    pub dirty: bool,
 }
 
 impl Default for AdBlockEngine {
@@ -378,6 +380,7 @@ impl AdBlockEngine {
             sources,
             custom_rules: Vec::new(),
             recent_blocked_hosts: BTreeMap::new(),
+            dirty: false,
         };
         engine.ingest_list_text("builtin-seed", BUILTIN_SEED_RULES);
         engine
@@ -418,8 +421,13 @@ impl AdBlockEngine {
             return false;
         }
         let ok = self.parse_rule(trimmed);
+        let mut recorded = false;
         if !self.custom_rules.iter().any(|r| r == trimmed) {
             self.custom_rules.push(trimmed.to_string());
+            recorded = true;
+        }
+        if ok || recorded {
+            self.dirty = true;
         }
         ok
     }
@@ -716,16 +724,19 @@ impl AdBlockEngine {
         }
     }
 
-    /// Download, parse, merge, and deduplicate ALL enabled open-source adblocker lists concurrently.
-    pub fn sync_all_sources(&mut self) -> SyncSummary {
-        let targets: Vec<FilterSource> = FILTER_SOURCES
+    /// Snapshot metadata of all currently enabled filter lists so downloads can run without holding a lock.
+    pub fn enabled_sources(&self) -> Vec<FilterSource> {
+        FILTER_SOURCES
             .iter()
             .filter(|s| self.sources.get(s.id).is_some_and(|st| st.enabled))
             .cloned()
-            .collect();
+            .collect()
+    }
 
+    /// Download all provided filter lists concurrently without locking any engine state.
+    pub fn fetch_sources(targets: Vec<FilterSource>) -> Vec<(String, Result<String, String>)> {
         let http_cfg = HttpConfig {
-            user_agent: "CairnBrowser/0.1 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)".to_string(),
+            user_agent: "CairnBrowser/0.3.1 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)".to_string(),
             timeout: Duration::from_secs(20),
             max_body_bytes: 32 * 1024 * 1024,
             max_redirects: 4,
@@ -761,15 +772,18 @@ impl AdBlockEngine {
         for h in handles {
             let _ = h.join();
         }
-
-        let now = unix_now();
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-        let drained = results
+        results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// Merge previously downloaded filter lists into the engine and mark the cache dirty.
+    pub fn apply_fetched_lists(&mut self, drained: Vec<(String, Result<String, String>)>) -> SyncSummary {
+        let now = unix_now();
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
 
         for (id, outcome) in drained {
             match outcome {
@@ -792,6 +806,9 @@ impl AdBlockEngine {
             }
         }
         self.last_sync_ts = now;
+        if succeeded > 0 || failed > 0 {
+            self.dirty = true;
+        }
 
         SyncSummary {
             sources_attempted: succeeded + failed,
@@ -803,6 +820,13 @@ impl AdBlockEngine {
             total_cosmetic_rules: self.global_cosmetic.len()
                 + self.domain_cosmetic.values().map(HashSet::len).sum::<usize>(),
         }
+    }
+
+    /// Download, parse, merge, and deduplicate ALL enabled open-source adblocker lists concurrently.
+    pub fn sync_all_sources(&mut self) -> SyncSummary {
+        let targets = self.enabled_sources();
+        let drained = Self::fetch_sources(targets);
+        self.apply_fetched_lists(drained)
     }
 
     /// Export native Apple/WebKit Content Blocker JSON (`[{trigger, action}, ...]`)
@@ -869,8 +893,8 @@ impl AdBlockEngine {
         Json::Array(rules).to_json_string()
     }
 
-    /// Persist deduplicated domains, exceptions, cosmetic selectors, custom rules, and source metadata.
-    pub fn save_cache(&self, path: &Path) -> Result<(), String> {
+    /// Serialize all deduplicated adblock rules and source metadata to cache text.
+    pub fn serialize_cache(&self) -> String {
         let mut lines = Vec::with_capacity(
             self.blocked_domains.len() + self.allow_domains.len() + self.pattern_rules.len() + 64,
         );
@@ -905,15 +929,33 @@ impl AdBlockEngine {
                 st.last_status.replace('\n', " ")
             ));
         }
+        lines.join("\n")
+    }
 
+    /// Return serialized cache contents and clear `dirty` if any rule/source changed since last save.
+    pub fn take_dirty_cache_payload(&mut self) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.serialize_cache())
+    }
+
+    /// Atomically write serialized adblock cache contents to `path` without holding any lock.
+    pub fn write_cache_atomic(path: &Path, payload: &str) -> Result<(), String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("ab.tmp");
-        fs::write(&tmp, lines.join("\n"))
+        fs::write(&tmp, payload)
             .map_err(|e| format!("failed to write adblock cache: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("failed to commit adblock cache: {e}"))?;
         Ok(())
+    }
+
+    /// Persist deduplicated domains, exceptions, cosmetic selectors, custom rules, and source metadata.
+    pub fn save_cache(&self, path: &Path) -> Result<(), String> {
+        Self::write_cache_atomic(path, &self.serialize_cache())
     }
 
     /// Load cached rules on top of built-in defaults.
@@ -949,6 +991,7 @@ impl AdBlockEngine {
                 self.parse_rule(line);
             }
         }
+        self.dirty = false;
         Ok(())
     }
 
@@ -1064,6 +1107,7 @@ pub fn fetch_page_title_and_desc(url: &str) -> (Option<String>, Option<String>) 
     let cfg = HttpConfig {
         timeout: Duration::from_secs(6),
         max_body_bytes: 512 * 1024,
+        block_private_ips: true,
         ..HttpConfig::default()
     };
     let Ok(resp) = fetch(&parsed, &cfg) else {
@@ -1128,5 +1172,33 @@ mod tests {
         assert!(ab.check_url("https://ads.doubleclick.net/pixel.js", Some("news.com")).blocked);
         assert!(ab.check_url("https://analytics.google.com/g/collect", Some("news.com")).blocked);
         assert!(ab.check_url("https://pagead2.googlesyndication.com/ad.js", Some("news.com")).blocked);
+    }
+
+    #[test]
+    fn dirty_flag_tracks_mutations_and_apply_fetched_lists() {
+        let mut ab = AdBlockEngine::new();
+        assert!(!ab.dirty);
+        assert!(ab.take_dirty_cache_payload().is_none());
+
+        // Blocking hits do not dirty the 25MB rule cache.
+        assert!(ab.check_url("https://ads.doubleclick.net/ad.js", Some("news.com")).blocked);
+        assert!(!ab.dirty);
+
+        // apply_fetched_lists merges rules and sets dirty.
+        let summary = ab.apply_fetched_lists(vec![(
+            "easylist".to_string(),
+            Ok("||new-tracker.invalid^".to_string()),
+        )]);
+        assert_eq!(summary.sources_succeeded, 1);
+        assert!(ab.dirty);
+        assert!(ab.check_url("https://sub.new-tracker.invalid/p", Some("news.com")).blocked);
+        let payload = ab.take_dirty_cache_payload().expect("expected dirty cache payload");
+        assert!(payload.contains("||new-tracker.invalid^"));
+        assert!(!ab.dirty);
+        assert!(ab.take_dirty_cache_payload().is_none());
+
+        // Custom rule also marks dirty.
+        assert!(ab.add_custom_rule("||custom-ad.invalid^"));
+        assert!(ab.dirty);
     }
 }

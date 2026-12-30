@@ -559,6 +559,11 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   let toastTimer = null;
   let omniSuggestOpen = false;
   let isTyping = false;
+  let lastStageKey = "";
+  let lastStageKind = "";
+  let lastTabStripKey = "";
+  let lastEnginesKey = "";
+  let lastAbSourcesKey = "";
 
   function activeEngine() {
     const list = (app.engines && app.engines.engines) || [];
@@ -657,6 +662,32 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     setSuggestOpen(target, true);
   }
 
+  function currentStageKind() {
+    if (app.compact_dock && !app.game_mode) return "web";
+    if (app.game_mode) return "gm";
+    if (app.last_results) return "res";
+    return "home";
+  }
+
+  function currentStageKey() {
+    const kind = currentStageKind();
+    if (kind === "web") return "web";
+    if (kind === "gm") {
+      const gSig = (app.games || []).map(g => `${g.id}:${g.favorite?1:0}:${g.title}:${g.category}`).join("|");
+      return `gm|${app.active_category}|${gSig}`;
+    }
+    if (kind === "res") {
+      const r = app.last_results;
+      const hSig = (r.hits || []).map(h => `${h.doc_id}:${h.learned?1:0}`).join(",");
+      return `res|${r.query_id}|${r.query}|${hSig}|${app.searching_live?1:0}|${app.show_explain?1:0}|${r.recurrent_loops||2}`;
+    }
+    const active = app.tabs.find(t => t.active);
+    const eng = activeEngine();
+    const loops = (app.search && app.search.recurrent_loops) || 2;
+    const rec = (app.recent_searches || []).slice(0, 4).join("|");
+    return `home|${active?active.id:0}|${active&&active.is_private?1:0}|${eng.id}|${loops}|${rec}`;
+  }
+
   window.__CAIRN_UPDATE__ = (state) => {
     const prevResults = app.last_results;
     const prevLive = app.searching_live;
@@ -664,7 +695,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     if (state.last_results === undefined) app.last_results = prevResults;
     if (state.searching_live === undefined) app.searching_live = prevLive;
     applyChrome();
-    render();
+    if (currentStageKey() !== lastStageKey) {
+      render();
+    }
   };
 
   window.__CAIRN_SEARCH_RESULTS__ = (res) => {
@@ -676,6 +709,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     setSuggestOpen("hero", false);
     setTyping(false);
     applyChrome();
+    lastStageKey = "";
     render();
   };
 
@@ -717,42 +751,54 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
     const strip = document.getElementById("tabStrip");
     strip.classList.toggle("open", !!app.tab_drawer_open);
-    strip.innerHTML = app.tabs.map(t => `
-      <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
-        <span>${t.is_game ? "🎮" : (t.is_private ? "🕶" : "◌")}</span>
-        <span class="t-title">${esc(t.title || "New Tab")}</span>
-        <span data-close-tab="${t.id}" style="opacity:0.65;">×</span>
-      </div>
-    `).join("") + `<button class="tab-pill" id="stripNewTab">+ Tab</button>`;
-    strip.querySelectorAll("[data-switch]").forEach(el => {
-      el.onclick = (e) => {
-        if (e.target.dataset.closeTab) return;
-        send({ type: "switch_tab", id: Number(el.dataset.switch) });
-      };
-    });
-    strip.querySelectorAll("[data-close-tab]").forEach(el => {
-      el.onclick = (e) => { e.stopPropagation(); send({ type: "close_tab", id: Number(el.dataset.closeTab) }); };
-    });
-    const snt = document.getElementById("stripNewTab");
-    if (snt) snt.onclick = () => send({ type: "new_tab" });
+    const stripKey = app.tabs.map(t => `${t.id}|${t.active?1:0}|${t.is_private?1:0}|${t.is_game?1:0}|${t.title||""}`).join("\n");
+    if (stripKey !== lastTabStripKey) {
+      lastTabStripKey = stripKey;
+      const stripScroll = strip.scrollLeft;
+      strip.innerHTML = app.tabs.map(t => `
+        <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
+          <span>${t.is_game ? "🎮" : (t.is_private ? "🕶" : "◌")}</span>
+          <span class="t-title">${esc(t.title || "New Tab")}</span>
+          <span data-close-tab="${t.id}" style="opacity:0.65;">×</span>
+        </div>
+      `).join("") + `<button class="tab-pill" id="stripNewTab">+ Tab</button>`;
+      strip.querySelectorAll("[data-switch]").forEach(el => {
+        el.onclick = (e) => {
+          if (e.target.dataset.closeTab) return;
+          send({ type: "switch_tab", id: Number(el.dataset.switch) });
+        };
+      });
+      strip.querySelectorAll("[data-close-tab]").forEach(el => {
+        el.onclick = (e) => { e.stopPropagation(); send({ type: "close_tab", id: Number(el.dataset.closeTab) }); };
+      });
+      const snt = document.getElementById("stripNewTab");
+      if (snt) snt.onclick = () => send({ type: "new_tab" });
+      strip.scrollLeft = stripScroll;
+    }
 
     // Engines sheet
     const engList = document.getElementById("enginesList");
     if (engList && app.engines && app.engines.engines) {
-      engList.innerHTML = app.engines.engines.map(e => `
-        <div class="row">
-          <div style="min-width:0;">
-            <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span>
-            <div class="sub">${e.is_cairn ? "Local + Live AI Search" : esc(e.url_template)}</div>
+      const engKey = app.engines.engines.map(e => `${e.id}|${e.is_default?1:0}|${e.bang}|${e.name}`).join("\n");
+      if (engKey !== lastEnginesKey) {
+        lastEnginesKey = engKey;
+        const prevScroll = engList.scrollTop;
+        engList.innerHTML = app.engines.engines.map(e => `
+          <div class="row">
+            <div style="min-width:0;">
+              <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span>
+              <div class="sub">${e.is_cairn ? "Local + Live AI Search" : esc(e.url_template)}</div>
+            </div>
+            <div style="display:flex;gap:4px;">
+              <button class="btn sm ${e.is_default ? "primary" : ""}" data-use-eng="${esc(e.id)}">${e.is_default ? "On" : "Use"}</button>
+              ${e.builtin ? "" : `<button class="btn sm danger" data-rm-eng="${esc(e.id)}">×</button>`}
+            </div>
           </div>
-          <div style="display:flex;gap:4px;">
-            <button class="btn sm ${e.is_default ? "primary" : ""}" data-use-eng="${esc(e.id)}">${e.is_default ? "On" : "Use"}</button>
-            ${e.builtin ? "" : `<button class="btn sm danger" data-rm-eng="${esc(e.id)}">×</button>`}
-          </div>
-        </div>
-      `).join("");
-      engList.querySelectorAll("[data-use-eng]").forEach(b => b.onclick = () => send({ type: "set_search_engine", id: b.dataset.useEng }));
-      engList.querySelectorAll("[data-rm-eng]").forEach(b => b.onclick = () => send({ type: "remove_search_engine", id: b.dataset.rmEng }));
+        `).join("");
+        engList.querySelectorAll("[data-use-eng]").forEach(b => b.onclick = () => send({ type: "set_search_engine", id: b.dataset.useEng }));
+        engList.querySelectorAll("[data-rm-eng]").forEach(b => b.onclick = () => send({ type: "remove_search_engine", id: b.dataset.rmEng }));
+        engList.scrollTop = prevScroll;
+      }
     }
 
     // Adblock sheet
@@ -762,13 +808,19 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("abBlockedChip").textContent = `${app.adblock.blocked_count || 0} blocked`;
     const listEl = document.getElementById("abSourcesList");
     if (listEl && app.adblock.sources) {
-      listEl.innerHTML = app.adblock.sources.map(s => `
-        <div class="row">
-          <div style="min-width:0;"><strong>${esc(s.name)}</strong><div class="sub">${esc(s.last_status)}</div></div>
-          <button class="btn sm ${s.enabled ? "primary" : ""}" data-toggle-src="${esc(s.id)}">${s.enabled ? "On" : "Off"}</button>
-        </div>
-      `).join("");
-      listEl.querySelectorAll("[data-toggle-src]").forEach(b => b.onclick = () => send({ type: "adblock_toggle_source", id: b.dataset.toggleSrc }));
+      const abKey = app.adblock.sources.map(s => `${s.id}|${s.enabled?1:0}|${s.rules_loaded||0}|${s.last_status}`).join("\n");
+      if (abKey !== lastAbSourcesKey) {
+        lastAbSourcesKey = abKey;
+        const prevScroll = listEl.scrollTop;
+        listEl.innerHTML = app.adblock.sources.map(s => `
+          <div class="row">
+            <div style="min-width:0;"><strong>${esc(s.name)}</strong><div class="sub">${esc(s.last_status)}</div></div>
+            <button class="btn sm ${s.enabled ? "primary" : ""}" data-toggle-src="${esc(s.id)}">${s.enabled ? "On" : "Off"}</button>
+          </div>
+        `).join("");
+        listEl.querySelectorAll("[data-toggle-src]").forEach(b => b.onclick = () => send({ type: "adblock_toggle_source", id: b.dataset.toggleSrc }));
+        listEl.scrollTop = prevScroll;
+      }
     }
 
     // Settings readouts
@@ -782,20 +834,30 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
     document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.3 • ${loops}× loops • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.3.1 • ${loops}× loops • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
   }
 
   function render() {
-    if (app.compact_dock && !app.game_mode) return;
+    const kind = currentStageKind();
+    if (kind === "web") {
+      lastStageKind = kind;
+      lastStageKey = "web";
+      return;
+    }
     const stage = document.getElementById("stage");
-    if (app.game_mode) {
+    const sameKind = kind === lastStageKind;
+    const prevScroll = sameKind ? stage.scrollTop : 0;
+    if (kind === "gm") {
       renderGameMode(stage);
-    } else if (app.last_results) {
+    } else if (kind === "res") {
       renderSearchResults(stage, app.last_results);
     } else {
       if (document.activeElement && document.activeElement.id === "heroInput") return;
       renderHome(stage);
     }
+    lastStageKind = kind;
+    lastStageKey = currentStageKey();
+    if (sameKind) stage.scrollTop = prevScroll;
   }
 
   function renderHome(stage) {
@@ -954,7 +1016,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("gmAddBtn").onclick = () => openSheet("addGameSheet");
     document.getElementById("gmAddTile").onclick = () => openSheet("addGameSheet");
     document.getElementById("gmExitBtn").onclick = () => send({ type: "toggle_game_mode", open: false });
-    stage.querySelectorAll("[data-cat]").forEach(el => el.onclick = () => { app.active_category = el.dataset.cat; renderGameMode(stage); });
+    stage.querySelectorAll("[data-cat]").forEach(el => el.onclick = () => {
+      app.active_category = el.dataset.cat;
+      renderGameMode(stage);
+      lastStageKind = "gm";
+      lastStageKey = currentStageKey();
+    });
     stage.querySelectorAll("[data-tile-play]").forEach(el => {
       el.onclick = (e) => {
         if (e.target.dataset.fav || e.target.dataset.rmGame) return;
