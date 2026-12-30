@@ -11,10 +11,13 @@
 mod adblock;
 #[path = "../../src/chrome.rs"]
 mod chrome;
+#[allow(dead_code)]
 #[path = "../../src/engines.rs"]
 mod engines;
+#[allow(dead_code)]
 #[path = "../../src/games.rs"]
 mod games;
+#[allow(dead_code)]
 #[path = "../../src/state.rs"]
 mod state;
 
@@ -1017,10 +1020,8 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
     // Perform network I/O outside CORE mutex so the 120 Hz UI thread never blocks!
     let live_hits = cairn_search::live_keyword_search(&q, 10);
     let json = with_core(|c| {
-        let added = c.search_engine.ingest_live_results(&live_hits);
-        if added > 0 && c.search_engine.save().is_ok() {
-            c.search_dirty = false;
-        }
+        // UpsertDoc records append durably to the companion WAL (auto-compacts at 4 MB).
+        let _ = c.search_engine.ingest_live_results(&live_hits);
         let resp = c.search_engine.search(&q, 12, true);
         let mut payload = CairnEngine::search_response_json(&resp, true);
         payload.insert("searching_live", Json::Bool(false));

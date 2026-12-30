@@ -404,6 +404,7 @@ fn run_browser() -> Result<(), String> {
 
     let mut content_views: HashMap<u64, WebView> = HashMap::new();
     let mut tab_hosts: HashMap<u64, Arc<Mutex<String>>> = HashMap::new();
+    let mut tab_private_flags: HashMap<u64, bool> = HashMap::new();
     let mut motion = MotionState::new(browser_state.theme == state::Theme::PureLight);
     let mut tab_drawer_open = false;
     let mut suggest_open = false;
@@ -517,12 +518,21 @@ fn run_browser() -> Result<(), String> {
 
     let ensure_content_view = |views: &mut HashMap<u64, WebView>,
                                hosts: &mut HashMap<u64, Arc<Mutex<String>>>,
+                               priv_flags: &mut HashMap<u64, bool>,
                                tab_id: u64,
+                               is_private: bool,
                                url: &str,
                                win: &tao::window::Window,
                                ab: &Arc<Mutex<AdBlockEngine>>,
                                anti_fp: bool,
                                px: &tao::event_loop::EventLoopProxy<UserEvent>| {
+        if let Some(&prev_priv) = priv_flags.get(&tab_id)
+            && prev_priv != is_private
+        {
+            views.remove(&tab_id);
+            hosts.remove(&tab_id);
+            priv_flags.remove(&tab_id);
+        }
         let host = ParsedUrl::parse(url).ok().map(|u| u.host).unwrap_or_default();
         if let Some(existing) = views.get(&tab_id) {
             if let Some(h) = hosts.get(&tab_id) {
@@ -545,7 +555,9 @@ fn run_browser() -> Result<(), String> {
         let title_px = px.clone();
         let ipc_px = px.clone();
 
+        // True ephemeral/incognito WebsiteDataManager (cookies, localStorage, cache isolated).
         let builder = WebViewBuilder::new()
+            .with_incognito(is_private)
             .with_url(url)
             .with_initialization_script(&init_js)
             .with_navigation_handler(move |target_url| {
@@ -603,6 +615,7 @@ fn run_browser() -> Result<(), String> {
             #[cfg(target_os = "linux")]
             attach_webkit_cosmetic_stylesheet(&wv, &cosmetic_css, ab_on);
             views.insert(tab_id, wv);
+            priv_flags.insert(tab_id, is_private);
         }
     };
 
@@ -745,8 +758,9 @@ fn run_browser() -> Result<(), String> {
                                             }
                                             browser_state.game_mode_open = false;
                                             let tab_id = browser_state.active().id;
+                                            let is_priv = browser_state.active().is_private;
                                             browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                            ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                         }
                                         Err(e) => {
                                             let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -786,11 +800,9 @@ fn run_browser() -> Result<(), String> {
                                             thread::spawn(move || {
                                                 let live_hits = cairn_search::live_keyword_search(&q_bg, 10);
                                                 let updated = {
+                                                    // Durably appended as UpsertDoc WAL records (auto-compacts at 4 MB).
                                                     let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
-                                                    let added = eng.ingest_live_results(&live_hits);
-                                                    if added > 0 {
-                                                        let _ = eng.save();
-                                                    }
+                                                    let _ = eng.ingest_live_results(&live_hits);
                                                     let resp = eng.search(&q_bg, 12, true);
                                                     let mut payload = CairnEngine::search_response_json(&resp, true);
                                                     payload.insert("searching_live", Json::Bool(false));
@@ -806,8 +818,9 @@ fn run_browser() -> Result<(), String> {
                                                     let _ = proxy.send_event(UserEvent::SafetyWarning(w));
                                                 }
                                                 let tab_id = browser_state.active().id;
+                                                let is_priv = browser_state.active().is_private;
                                                 browser_state.active_mut().navigate(safe_url.clone(), Some(title));
-                                                ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                                ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                             }
                                             Err(e) => {
                                                 let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -837,8 +850,9 @@ fn run_browser() -> Result<(), String> {
                                             let _ = eng.record_click(qid, did as u32, dwell);
                                         }
                                         let tab_id = browser_state.active().id;
+                                        let is_priv = browser_state.active().is_private;
                                         browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
-                                        ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                        ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                         apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                         push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
                                     }
@@ -919,6 +933,7 @@ fn run_browser() -> Result<(), String> {
                                 if browser_state.close_tab(id) {
                                     content_views.remove(&id);
                                     tab_hosts.remove(&id);
+                                    tab_private_flags.remove(&id);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -927,8 +942,9 @@ fn run_browser() -> Result<(), String> {
                         "go_back" => {
                             if let Some(url) = browser_state.active_mut().go_back() {
                                 let id = browser_state.active().id;
+                                let is_priv = browser_state.active().is_private;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, &mut tab_hosts, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -937,8 +953,9 @@ fn run_browser() -> Result<(), String> {
                         "go_forward" => {
                             if let Some(url) = browser_state.active_mut().go_forward() {
                                 let id = browser_state.active().id;
+                                let is_priv = browser_state.active().is_private;
                                 if !url.starts_with("cairn://") {
-                                    ensure_content_view(&mut content_views, &mut tab_hosts, id, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                    ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
@@ -1003,6 +1020,7 @@ fn run_browser() -> Result<(), String> {
                             for id in removed {
                                 content_views.remove(&id);
                                 tab_hosts.remove(&id);
+                                tab_private_flags.remove(&id);
                             }
                             browser_state.recent_searches.clear();
                             let _ = browser_state.save_prefs(&prefs_path);
@@ -1106,7 +1124,7 @@ fn run_browser() -> Result<(), String> {
                                             }
                                             browser_state.game_mode_open = false;
                                             let tab_id = browser_state.open_game_tab(game.id, safe_url.clone(), game.title);
-                                            ensure_content_view(&mut content_views, &mut tab_hosts, tab_id, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
+                                            ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, false, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                             if fs_req {
                                                 browser_state.fullscreen = true;
                                                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));

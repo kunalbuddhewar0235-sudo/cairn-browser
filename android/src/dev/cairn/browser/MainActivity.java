@@ -400,6 +400,10 @@ public class MainActivity extends Activity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void openInTab(final long tabId, final String url, final boolean isPrivate) {
+        Boolean prevPriv = tabPrivate.get(tabId);
+        if (prevPriv != null && prevPriv != isPrivate) {
+            destroyTabView(tabId);
+        }
         WebView wv = tabViews.get(tabId);
         if (wv == null) {
             wv = new WebView(this);
@@ -420,6 +424,11 @@ public class MainActivity extends Activity {
             if (isPrivate) {
                 s.setCacheMode(WebSettings.LOAD_NO_CACHE);
                 s.setSaveFormData(false);
+                s.setGeolocationEnabled(false);
+                try {
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false);
+                } catch (Throwable ignored) {
+                }
             }
 
             final WebView ref = wv;
@@ -587,10 +596,19 @@ public class MainActivity extends Activity {
 
     private void destroyTabView(long tabId) {
         WebView wv = tabViews.remove(tabId);
-        tabPrivate.remove(tabId);
+        Boolean wasPriv = tabPrivate.remove(tabId);
         if (wv != null) {
-            contentContainer.removeView(wv);
             wv.stopLoading();
+            if (Boolean.TRUE.equals(wasPriv)) {
+                try {
+                    wv.clearFormData();
+                    wv.clearHistory();
+                    wv.clearCache(false);
+                    wv.clearSslPreferences();
+                } catch (Throwable ignored) {
+                }
+            }
+            contentContainer.removeView(wv);
             wv.destroy();
         }
     }

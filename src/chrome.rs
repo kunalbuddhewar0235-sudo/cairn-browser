@@ -1,10 +1,12 @@
 //! 100% pure-Rust generated minimal UI shell for Cairn Browser (`cairn://shell`).
 //!
 //! Pure OLED dark (`#000000`) & pure light (`#FFFFFF`), calm uncluttered layout,
-//! single-screen IME-safe search bar, slim 5-button one-handed bottom thumb dock,
-//! Dory-2.0-style Elastic Loop dial (`1x`–`4x`), live keyword search with automatic
-//! local learning, instant answers, multi-engine `!bangs`, unified 23-source adblock hub,
-//! and instant Steam-like Game Mode showing every game in one tap.
+//! crisp monochrome vector icons (no emojis), translucent hairline surfaces,
+//! segmented controls, drag-handle sheets, single-screen IME-safe search bar,
+//! slim 5-button one-handed thumb dock, Dory-2.0-style Elastic Loop dial (`1x`–`4x`),
+//! live keyword search with UpsertDoc WAL + full BPTT learning, instant answers,
+//! multi-engine `!bangs`, unified 23-source adblock hub, and instant Steam-like
+//! Game Mode showing every game in one tap.
 
 /// Return the self-contained browser chrome document string served via `cairn://shell`.
 pub fn render_shell_document() -> String {
@@ -20,42 +22,76 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <style>
   :root {
     --bg: #000000;
-    --surface: #0f0f0f;
-    --surface-2: #191919;
-    --border: #242424;
-    --text: #ffffff;
-    --muted: #888888;
+    --surface: #0d0d0f;
+    --surface-2: #17171a;
+    --surface-3: #222227;
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.24);
+    --halo: rgba(255, 255, 255, 0.11);
+    --text: #f5f5f7;
+    --text-soft: #c7c7cc;
+    --muted: #8b8b93;
     --accent: #ffffff;
     --accent-fg: #000000;
-    --shield: #22c55e;
-    --danger: #ef4444;
-    --spring: cubic-bezier(0.22, 1.16, 0.36, 1);
+    --shield: #34d399;
+    --shield-bg: rgba(52, 211, 153, 0.12);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.12);
+    --star: #fbbf24;
+    --backdrop: rgba(0, 0, 0, 0.68);
+    --spring: cubic-bezier(0.22, 1.14, 0.36, 1);
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
-    --dur: 220ms;
+    --dur: 210ms;
+    --radius-lg: 24px;
+    --radius-md: 16px;
+    --radius-sm: 12px;
   }
   [data-theme="light"] {
     --bg: #ffffff;
-    --surface: #f4f4f4;
-    --surface-2: #eaeaea;
-    --border: #e0e0e0;
-    --text: #000000;
-    --muted: #666666;
-    --accent: #000000;
+    --surface: #f5f5f7;
+    --surface-2: #ececf0;
+    --surface-3: #e1e1e6;
+    --border: rgba(0, 0, 0, 0.085);
+    --border-strong: rgba(0, 0, 0, 0.24);
+    --halo: rgba(0, 0, 0, 0.075);
+    --text: #0a0a0b;
+    --text-soft: #3a3a40;
+    --muted: #6c6c75;
+    --accent: #0a0a0b;
     --accent-fg: #ffffff;
-    --shield: #15803d;
+    --shield: #059669;
+    --shield-bg: rgba(5, 150, 105, 0.10);
     --danger: #dc2626;
+    --danger-bg: rgba(220, 38, 38, 0.09);
+    --star: #d97706;
+    --backdrop: rgba(15, 15, 18, 0.36);
   }
   [data-motion="off"] { --dur: 0ms; }
+  @media (prefers-reduced-motion: reduce) {
+    :root { --dur: 0ms; }
+    .pulse, .live-progress::after { animation: none !important; }
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body {
     width: 100%; height: 100%;
     background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
     overflow: hidden;
     transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
     user-select: none;
   }
   body.compact-dock { background: transparent; }
+  button, input, select { font-family: inherit; }
+  svg.ico {
+    width: 18px; height: 18px; flex-shrink: 0;
+    fill: none; stroke: currentColor; stroke-width: 1.75;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  svg.ico.sm { width: 14px; height: 14px; }
+  svg.ico.xs { width: 12px; height: 12px; }
+  svg.ico.filled { fill: currentColor; stroke: none; }
 
   .shell {
     position: fixed; inset: 0;
@@ -64,70 +100,94 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   }
   .stage {
     flex: 1; width: 100%; overflow-y: auto; overflow-x: hidden;
-    padding: max(14px, env(safe-area-inset-top)) 18px 20px;
+    padding: max(14px, env(safe-area-inset-top)) 18px 24px;
     background: var(--bg); pointer-events: auto;
+    overscroll-behavior-y: contain;
     transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease);
   }
   body.compact-dock .stage,
   body.fs-mode .stage { display: none; pointer-events: none; }
 
-  /* Minimal header */
+  /* Minimal Header */
   .topbar {
-    max-width: 780px; margin: 0 auto 12px;
+    max-width: 780px; margin: 0 auto 14px;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
   .wordmark {
-    font-size: 12px; font-weight: 700; letter-spacing: 0.2em; text-transform: uppercase;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.22em; text-transform: uppercase;
     display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+    color: var(--text); padding: 4px 0;
   }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text); }
-  .dot.priv { background: var(--shield); }
-  .subtle-pill {
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--text);
+    box-shadow: 0 0 0 3px var(--halo);
+  }
+  .dot.priv { background: var(--shield); box-shadow: 0 0 0 3px var(--shield-bg); }
+  .status-pill {
     font-size: 11px; color: var(--muted); border: 1px solid var(--border);
-    border-radius: 999px; padding: 4px 10px; background: transparent;
-    cursor: pointer; font-weight: 500;
+    border-radius: 999px; padding: 5px 11px; background: var(--surface);
+    cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;
+    font-variant-numeric: tabular-nums;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), transform 140ms var(--spring);
   }
-  .subtle-pill.on { color: var(--text); border-color: var(--text); }
+  .status-pill:active { transform: scale(0.96); border-color: var(--border-strong); color: var(--text); }
+  .status-pill .mini-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--shield); }
 
-  /* Ultra-minimal Home */
+  /* Calm Flagship Home */
   .home-wrap {
-    max-width: 560px; min-height: 62vh; margin: 0 auto;
+    max-width: 560px; min-height: 60vh; margin: 0 auto;
     display: flex; flex-direction: column; justify-content: center; gap: 22px;
-    transition: min-height var(--dur) var(--ease), justify-content var(--dur) var(--ease);
+    transition: min-height var(--dur) var(--ease), padding var(--dur) var(--ease), gap var(--dur) var(--ease);
   }
   body.typing .home-wrap {
-    min-height: 0; justify-content: flex-start; padding-top: 4px; gap: 12px;
+    min-height: 0; justify-content: flex-start; padding-top: 2px; gap: 10px;
   }
+  .home-brand { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
   .home-title {
-    font-size: clamp(34px, 9vw, 48px); font-weight: 800; letter-spacing: -0.04em;
-    text-align: center; transition: opacity var(--dur) var(--ease), font-size var(--dur) var(--ease);
+    font-size: clamp(38px, 10vw, 54px); font-weight: 800; letter-spacing: -0.045em; line-height: 1;
+    transition: font-size var(--dur) var(--ease), opacity var(--dur) var(--ease);
   }
-  body.typing .home-title { font-size: 22px; margin-bottom: 0; }
+  .home-sub {
+    font-size: 12px; color: var(--muted); letter-spacing: 0.01em;
+    transition: opacity 140ms var(--ease);
+  }
+  body.typing .home-title { font-size: 20px; }
+  body.typing .home-sub { display: none; }
+
   .search-wrap { position: relative; width: 100%; }
   .search-bar {
     display: flex; align-items: center; gap: 8px;
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 999px; padding: 6px 8px 6px 10px; height: 52px;
-    transition: border-color 160ms var(--ease);
+    border-radius: 999px; padding: 6px 7px 6px 8px; height: 54px;
+    box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset;
+    transition: border-color 160ms var(--ease), box-shadow 180ms var(--ease), background 160ms var(--ease);
   }
-  .search-bar:focus-within { border-color: var(--text); }
+  .search-bar:focus-within {
+    border-color: var(--border-strong);
+    box-shadow: 0 0 0 4px var(--halo);
+  }
   .search-bar input {
     flex: 1; min-width: 0; border: none; outline: none; background: transparent;
-    color: var(--text); font-size: 16px; user-select: text;
+    color: var(--text); font-size: 16px; user-select: text; padding: 0 4px;
   }
+  .search-bar input::placeholder { color: var(--muted); }
   .eng-btn {
-    flex-shrink: 0; border: none; background: var(--surface-2); color: var(--text);
-    border-radius: 999px; padding: 6px 10px; font-size: 11px; font-weight: 700;
-    cursor: pointer; white-space: nowrap;
+    flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    border-radius: 999px; padding: 6px 11px; font-size: 11px; font-weight: 700;
+    cursor: pointer; white-space: nowrap; letter-spacing: 0.01em;
+    transition: background 140ms, border-color 140ms, transform 140ms var(--spring);
   }
+  .eng-btn:active { transform: scale(0.95); background: var(--surface-3); }
   .go-btn {
-    flex-shrink: 0; width: 38px; height: 38px; border-radius: 999px;
+    flex-shrink: 0; width: 40px; height: 40px; border-radius: 999px;
     border: none; background: var(--accent); color: var(--accent-fg);
-    font-size: 16px; font-weight: 700; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    transition: transform 140ms var(--spring), opacity 140ms;
   }
+  .go-btn:active { transform: scale(0.92); opacity: 0.9; }
+
   .recent-row {
-    display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+    display: flex; flex-wrap: wrap; gap: 7px; justify-content: center;
   }
   body.typing .recent-row { display: none; }
 
@@ -135,110 +195,175 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   .suggest-box {
     display: none; flex-direction: column; gap: 2px;
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 18px; padding: 6px; max-height: 220px; overflow-y: auto; z-index: 30;
+    border-radius: 18px; padding: 6px; max-height: 224px; overflow-y: auto; z-index: 30;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
   }
+  [data-theme="light"] .suggest-box { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.10); }
   .suggest-box.open { display: flex; }
   .suggest-box.down { margin-top: 8px; }
   .suggest-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 12px; border-radius: 12px; cursor: pointer; font-size: 14px;
+    color: var(--text-soft); transition: background 110ms;
   }
-  .suggest-item:hover, .suggest-item:active { background: var(--surface-2); }
+  .suggest-item:hover, .suggest-item:active { background: var(--surface-2); color: var(--text); }
   .si-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .si-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .si-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; }
 
-  /* Clean Editorial Results */
-  .results-wrap { max-width: 720px; margin: 0 auto; padding-bottom: 16px; }
+  /* Editorial Search Results */
+  .results-wrap { max-width: 720px; margin: 0 auto; padding-bottom: 18px; }
+  .live-progress {
+    position: relative; height: 2px; background: var(--surface-2);
+    border-radius: 999px; overflow: hidden; margin-bottom: 10px;
+  }
+  .live-progress::after {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: 38%;
+    background: var(--shield); border-radius: 999px;
+    animation: slide-progress 1.15s infinite ease-in-out;
+  }
+  @keyframes slide-progress {
+    0% { transform: translate3d(-110%, 0, 0); }
+    100% { transform: translate3d(290%, 0, 0); }
+  }
   .live-bar {
-    font-size: 12px; color: var(--muted); padding: 8px 0 10px;
-    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--muted); padding: 0 0 12px;
+    display: flex; align-items: center; gap: 8px; font-weight: 500;
   }
   .pulse {
-    width: 7px; height: 7px; border-radius: 50%; background: var(--shield);
+    width: 6px; height: 6px; border-radius: 50%; background: var(--shield);
     animation: pulse 1.1s infinite ease-in-out;
   }
-  @keyframes pulse { 0%,100% { opacity: 0.35; } 50% { opacity: 1; } }
+  @keyframes pulse { 0%,100% { opacity: 0.3; } 50% { opacity: 1; } }
+
   .instant-card {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 18px; padding: 14px 16px; margin-bottom: 14px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    border-radius: 20px; padding: 16px 18px; margin-bottom: 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
-  .instant-expr { font-size: 12px; color: var(--muted); }
-  .instant-val { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+  .instant-expr { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .instant-val { font-size: 28px; font-weight: 800; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; }
+
   .hit {
-    padding: 14px 2px; border-bottom: 1px solid var(--border); cursor: pointer;
+    padding: 15px 12px; margin: 0 -12px; border-radius: 16px;
+    border-bottom: 1px solid var(--border); cursor: pointer;
+    transition: background 140ms var(--ease);
   }
-  .hit:last-child { border-bottom: none; }
+  .hit:last-of-type { border-bottom: none; }
+  .hit:hover { background: var(--surface); }
+  .hit:active { background: var(--surface-2); }
   .hit-meta {
-    font-size: 11px; color: var(--muted); margin-bottom: 3px;
-    display: flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted); margin-bottom: 5px;
+    display: flex; align-items: center; gap: 8px;
   }
-  .learned-tag { color: var(--shield); font-weight: 600; }
-  .hit-title { font-size: 17px; font-weight: 700; margin-bottom: 4px; line-height: 1.25; }
-  .hit-snip { font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .site-ico {
+    width: 20px; height: 20px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--text); font-size: 10px; font-weight: 800;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    text-transform: uppercase;
+  }
+  .learned-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10px; font-weight: 700; color: var(--shield);
+    background: var(--shield-bg); border-radius: 999px; padding: 2px 7px;
+    letter-spacing: 0.02em; text-transform: uppercase;
+  }
+  .hit-title { font-size: 17px; font-weight: 700; margin-bottom: 5px; line-height: 1.28; letter-spacing: -0.01em; }
+  .hit-snip { font-size: 13.5px; color: var(--muted); line-height: 1.5; }
   .hit-foot {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 9px;
   }
-  .explain-box {
-    margin-top: 6px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
+  .explain-line {
+    font-family: ui-monospace, "SF Mono", monospace; font-size: 11px; color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
+  .rate-group { display: flex; gap: 6px; }
   .rate-btn {
     border: 1px solid var(--border); background: transparent; color: var(--muted);
-    border-radius: 999px; padding: 3px 9px; font-size: 12px; cursor: pointer;
+    border-radius: 999px; width: 32px; height: 28px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 120ms, color 120ms, border-color 120ms, transform 120ms var(--spring);
   }
-  .rate-btn:active { background: var(--surface-2); color: var(--text); }
+  .rate-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .rate-btn:active { background: var(--surface-2); transform: scale(0.92); }
+
   .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
   .chip {
-    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 999px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: background 120ms, border-color 120ms, color 120ms, transform 120ms var(--spring);
   }
-  .chip.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .chip.green { color: var(--shield); border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); }
+  .chip:active { transform: scale(0.96); }
+  .chip.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+  .chip.green { color: var(--shield); background: var(--shield-bg); border-color: transparent; }
 
-  /* Minimal Steam-like Game Mode — ALL games visible right away */
+  /* Steam-Inspired Game Mode */
   .gm-head {
     max-width: 960px; margin: 0 auto 12px;
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .gm-title { font-size: 22px; font-weight: 800; letter-spacing: -0.03em; }
+  .gm-title-wrap { display: flex; align-items: baseline; gap: 8px; }
+  .gm-title { font-size: 24px; font-weight: 800; letter-spacing: -0.035em; }
+  .gm-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 600; }
+  .gm-cats {
+    max-width: 960px; margin: 0 auto 14px; display: flex; gap: 6px;
+    overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px;
+    scroll-snap-type: x proximity; scrollbar-width: none;
+  }
+  .gm-cats::-webkit-scrollbar { display: none; }
+  .gm-cats .chip { flex-shrink: 0; scroll-snap-align: start; }
   .gm-grid {
     max-width: 960px; margin: 0 auto;
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px;
-    padding-bottom: 16px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 12px;
+    padding-bottom: 20px;
   }
   @media (max-width: 520px) {
     .gm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   }
   .game-tile {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
     overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
-    transition: transform 180ms var(--spring), border-color 140ms;
+    transition: transform 180ms var(--spring), border-color 140ms var(--ease);
   }
+  .game-tile:hover { border-color: var(--border-strong); }
   .game-tile:active { transform: scale(0.96); border-color: var(--text); }
   .tile-cover {
     aspect-ratio: 4 / 3; display: flex; align-items: center; justify-content: center;
-    font-size: 36px; font-weight: 900; color: #fff; position: relative;
+    font-size: 34px; font-weight: 900; letter-spacing: -0.03em; color: #fff;
+    position: relative;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .tile-cover::after {
+    content: ""; position: absolute; inset: auto 0 0 0; height: 42%;
+    background: linear-gradient(to top, rgba(0,0,0,0.45), transparent);
+    pointer-events: none;
   }
   .tile-act {
-    position: absolute; top: 7px; width: 26px; height: 26px; border-radius: 999px;
-    border: none; background: rgba(0,0,0,0.48); color: #fff; font-size: 12px;
-    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    position: absolute; top: 8px; width: 28px; height: 28px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.16); background: rgba(0,0,0,0.46); color: #fff;
+    backdrop-filter: blur(8px); cursor: pointer; z-index: 2;
+    display: flex; align-items: center; justify-content: center;
+    transition: transform 120ms var(--spring), background 120ms;
   }
-  .tile-act.fav { right: 7px; }
-  .tile-act.fav.on { color: #facc15; }
-  .tile-act.rm { left: 7px; }
-  .tile-body { padding: 10px 11px; }
-  .tile-name { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tile-cat { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .tile-act:active { transform: scale(0.9); background: rgba(0,0,0,0.72); }
+  .tile-act.fav { right: 8px; }
+  .tile-act.fav.on { color: var(--star); }
+  .tile-act.rm { left: 8px; opacity: 0.85; }
+  .tile-body { padding: 10px 12px 11px; }
+  .tile-name { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 3px; }
   .tile-add {
-    border: 1.5px dashed var(--border); background: transparent;
-    align-items: center; justify-content: center; min-height: 158px; color: var(--muted);
-    gap: 4px; font-size: 13px; font-weight: 600;
+    border: 1.5px dashed var(--border-strong); background: transparent;
+    align-items: center; justify-content: center; min-height: 164px; color: var(--muted);
+    gap: 8px; font-size: 13px; font-weight: 600;
   }
+  .tile-add:hover { color: var(--text); background: var(--surface); }
 
   /* Slim 5-Button One-Handed Bottom Dock */
   .dock {
-    pointer-events: auto; background: var(--bg);
+    pointer-events: auto;
+    background: var(--bg);
     border-top: 1px solid var(--border);
     padding: 8px 12px max(10px, env(safe-area-inset-bottom));
   }
@@ -249,99 +374,153 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   body.is-home .omnibox-row { display: none; }
 
   .omnibox-row { display: flex; align-items: center; gap: 6px; }
-  .omnibox-row .search-bar { flex: 1; height: 42px; padding: 4px 6px 4px 8px; }
-  .omnibox-row .search-bar input { font-size: 14px; }
-  .omnibox-row .go-btn { width: 32px; height: 32px; font-size: 14px; }
+  .omnibox-row .search-bar { flex: 1; height: 44px; padding: 4px 5px 4px 7px; }
+  .omnibox-row .search-bar input { font-size: 15px; }
+  .omnibox-row .go-btn { width: 34px; height: 34px; }
 
   .tab-strip {
-    display: none; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none;
+    display: none; gap: 6px; overflow-x: auto; padding-bottom: 3px; scrollbar-width: none;
   }
   .tab-strip::-webkit-scrollbar { display: none; }
   .tab-strip.open { display: flex; }
   .tab-pill {
     display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
     background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
-    max-width: 190px;
+    border-radius: 999px; padding: 7px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    max-width: 196px; transition: border-color 140ms, color 140ms, background 140ms;
   }
-  .tab-pill.active { color: var(--text); border-color: var(--text); }
-  .tab-pill.private { border-style: dashed; }
+  .tab-pill.active { color: var(--text); border-color: var(--border-strong); background: var(--surface-2); }
+  .tab-pill.private { border-style: dashed; border-color: var(--shield); color: var(--shield); }
   .t-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t-close {
+    width: 18px; height: 18px; border-radius: 999px; display: inline-flex;
+    align-items: center; justify-content: center; opacity: 0.65;
+  }
+  .t-close:hover { background: var(--surface-3); opacity: 1; }
 
   .nav-bar {
-    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; align-items: center;
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; align-items: center;
   }
   .nav-btn {
-    height: 40px; border-radius: 12px; border: none; background: transparent;
-    color: var(--muted); font-size: 16px; font-weight: 600; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    height: 42px; border-radius: 13px; border: none; background: transparent;
+    color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     transition: background 120ms, color 120ms, transform 120ms var(--spring);
   }
-  .nav-btn:active { background: var(--surface-2); transform: scale(0.94); }
-  .nav-btn.active { color: var(--text); background: var(--surface); }
-  .nav-btn:disabled { opacity: 0.32; }
+  .nav-btn:hover { color: var(--text-soft); }
+  .nav-btn:active { background: var(--surface-2); transform: scale(0.93); }
+  .nav-btn.active { color: var(--text); background: var(--surface-2); }
+  .nav-btn:disabled { opacity: 0.28; }
   .badge {
     font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
     padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
-    color: var(--text);
+    color: var(--text); line-height: 1.35;
   }
-  .badge.shield { color: var(--shield); border-color: color-mix(in srgb, var(--shield) 45%, var(--border)); }
+  .badge.shield { color: var(--shield); border-color: transparent; background: var(--shield-bg); }
 
-  /* Buttons & Sheets */
+  /* Buttons, Segmented Controls, Switches & Sheets */
   .btn {
     border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
     border-radius: 12px; padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: transform 120ms var(--spring), background 120ms, border-color 120ms;
   }
+  .btn:active { transform: scale(0.96); }
   .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
-  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 10px; }
+  .btn.danger { color: var(--danger); background: var(--danger-bg); border-color: transparent; }
+  .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 10px; }
+
+  .seg {
+    display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 11px; padding: 2px; gap: 2px;
+  }
+  .seg button {
+    border: none; background: transparent; color: var(--muted); border-radius: 8px;
+    padding: 5px 10px; font-size: 12px; font-weight: 700; cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: background 140ms var(--ease), color 140ms var(--ease);
+  }
+  .seg button.active { background: var(--accent); color: var(--accent-fg); }
+
+  .switch {
+    min-width: 48px; height: 28px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--muted); font-size: 10px; font-weight: 800;
+    letter-spacing: 0.04em; cursor: pointer; padding: 0 9px;
+    transition: background 150ms var(--ease), color 150ms var(--ease), border-color 150ms;
+  }
+  .switch.on { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 
   .sheet-backdrop {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 50;
+    position: fixed; inset: 0; background: var(--backdrop); z-index: 50;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     opacity: 0; pointer-events: none; transition: opacity 180ms var(--ease);
     display: flex; align-items: flex-end; justify-content: center; padding: 10px;
   }
   .sheet-backdrop.open { opacity: 1; pointer-events: auto; }
   .sheet {
-    width: 100%; max-width: 560px; max-height: 82vh; overflow-y: auto;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 22px;
-    padding: 18px; transform: translate3d(0, 28px, 0);
+    width: 100%; max-width: 560px; max-height: 84vh; overflow-y: auto;
+    background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+    padding: 10px 18px 18px; transform: translate3d(0, 32px, 0);
     transition: transform var(--dur) var(--spring);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52);
   }
+  [data-theme="light"] .sheet { box-shadow: 0 20px 50px rgba(0, 0, 0, 0.16); }
   .sheet-backdrop.open .sheet { transform: translate3d(0, 0, 0); }
-  .sheet h3 { font-size: 18px; font-weight: 800; margin-bottom: 4px; }
-  .sheet p.sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .sheet-handle {
+    width: 36px; height: 4px; border-radius: 999px; background: var(--surface-3);
+    margin: 2px auto 12px;
+  }
+  .sheet h3 { font-size: 19px; font-weight: 800; letter-spacing: -0.02em; margin-bottom: 3px; }
+  .sheet p.sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; line-height: 1.4; }
   .row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 0; border-bottom: 1px solid var(--border); font-size: 13.5px;
   }
   .row:last-child { border-bottom: none; }
-  .row .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
-  .field label { font-size: 12px; color: var(--muted); }
-  .field input, .field select {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  .row strong { font-weight: 650; }
+  .row .sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .field input, .field select, .inline-input {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
     color: var(--text); padding: 10px 12px; font-size: 15px; outline: none; user-select: text;
+    transition: border-color 140ms, box-shadow 140ms;
   }
-  .quick-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+  .field input:focus, .field select:focus, .inline-input:focus {
+    border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--halo);
+  }
+  .quick-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+  .qa-btn {
+    flex-direction: column; gap: 5px; padding: 10px 6px; border-radius: 14px;
+    background: var(--surface); font-size: 11px; font-weight: 600; color: var(--text-soft);
+  }
+  .qa-btn:hover { color: var(--text); background: var(--surface-2); }
+  .priv-note {
+    font-size: 11px; color: var(--muted); line-height: 1.4;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 9px 11px; margin-top: 10px;
+  }
 
-  /* Floating Fullscreen exit pill */
+  /* Floating Fullscreen Exit Pill */
   .fs-pill {
-    position: fixed; bottom: 14px; right: 14px; z-index: 60;
-    background: rgba(0,0,0,0.82); color: #fff; border: 1px solid rgba(255,255,255,0.22);
-    border-radius: 999px; padding: 7px 14px; font-size: 12px; font-weight: 600;
+    position: fixed; bottom: 16px; right: 16px; z-index: 60;
+    background: rgba(12,12,14,0.86); color: #fff; border: 1px solid rgba(255,255,255,0.2);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border-radius: 999px; padding: 6px 8px 6px 14px; font-size: 12px; font-weight: 600;
     display: none; gap: 10px; align-items: center; pointer-events: auto;
   }
   body.fs-mode .fs-pill { display: inline-flex; }
 
   .toast {
-    position: fixed; top: max(12px, env(safe-area-inset-top)); left: 50%;
-    transform: translate3d(-50%, -18px, 0); z-index: 80;
-    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 999px; padding: 8px 14px; font-size: 12px; font-weight: 600;
+    position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%;
+    transform: translate3d(-50%, -20px, 0); z-index: 80;
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border-radius: 999px; padding: 9px 15px; font-size: 12px; font-weight: 600;
     opacity: 0; pointer-events: none; max-width: 90vw;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     transition: opacity 160ms var(--ease), transform 200ms var(--spring);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
   }
   .toast.open { opacity: 1; transform: translate3d(-50%, 0, 0); }
   .toast.warn { border-color: var(--danger); color: var(--danger); }
@@ -358,16 +537,30 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       <form class="omnibox-row" id="omniForm">
         <div class="search-bar">
           <button type="button" class="eng-btn" id="enginePill">Cairn</button>
-          <input id="omniInput" type="search" enterkeyhint="search" placeholder="Search or URL..." autocomplete="off" spellcheck="false">
-          <button type="submit" class="go-btn" title="Go">→</button>
+          <input id="omniInput" type="search" enterkeyhint="search" placeholder="Search or enter URL" autocomplete="off" spellcheck="false">
+          <button type="submit" class="go-btn" title="Go">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
         </div>
       </form>
       <div class="nav-bar">
-        <button class="nav-btn" id="btnBack" title="Back">‹</button>
-        <button class="nav-btn" id="btnTabs" title="Tabs">▢ <span class="badge" id="tabCount">1</span></button>
-        <button class="nav-btn" id="btnGames" title="Game Mode">🎮</button>
-        <button class="nav-btn" id="btnAdblock" title="Shield">🛡 <span class="badge shield" id="blockedBadge">0</span></button>
-        <button class="nav-btn" id="btnSettings" title="Menu">⋯</button>
+        <button class="nav-btn" id="btnBack" title="Back">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <button class="nav-btn" id="btnTabs" title="Tabs">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="3"/></svg>
+          <span class="badge" id="tabCount">1</span>
+        </button>
+        <button class="nav-btn" id="btnGames" title="Game Mode">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 10v4M6 12h4M15.5 11h.01M17.5 13h.01"/></svg>
+        </button>
+        <button class="nav-btn" id="btnAdblock" title="Shield">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z"/></svg>
+          <span class="badge shield" id="blockedBadge">0</span>
+        </button>
+        <button class="nav-btn" id="btnSettings" title="Menu">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
+        </button>
       </div>
     </div>
   </div>
@@ -377,24 +570,25 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
 <div class="fs-pill" id="fsPill">
   <span>Fullscreen</span>
-  <button class="btn sm" id="btnExitFs" style="border-radius:999px;background:#fff;color:#000;">Exit</button>
+  <button class="btn sm" id="btnExitFs" style="border-radius:999px;background:#fff;color:#000;border:none;padding:5px 12px;">Exit</button>
 </div>
 
 <!-- Search Engines Sheet -->
 <div class="sheet-backdrop" id="enginesSheet">
   <div class="sheet">
+    <div class="sheet-handle"></div>
     <h3>Search Engines</h3>
-    <p class="sub">Default engine or <code>!bang</code> shortcut (e.g. <code>!ddg rust</code>).</p>
+    <p class="sub">Choose your default engine or use <code>!bang</code> shortcuts (e.g. <code>!ddg rust</code>).</p>
     <div id="enginesList" style="margin-bottom:12px;"></div>
     <form id="addEngineForm" style="border-top:1px solid var(--border);padding-top:12px;">
-      <div style="display:grid;grid-template-columns:1fr 90px;gap:8px;">
+      <div style="display:grid;grid-template-columns:1fr 92px;gap:8px;">
         <div class="field"><label>Name</label><input id="engNameInput" type="text" placeholder="MDN" required></div>
         <div class="field"><label>Bang</label><input id="engBangInput" type="text" placeholder="mdn" required></div>
       </div>
       <div class="field"><label>URL Template (<code>{query}</code>)</label><input id="engUrlInput" type="text" placeholder="https://example.com/search?q={query}" required></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button type="button" class="btn" data-close="enginesSheet">Close</button>
-        <button type="submit" class="btn primary">Add</button>
+        <button type="submit" class="btn primary">Add Engine</button>
       </div>
     </form>
   </div>
@@ -403,11 +597,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <!-- Add Game Sheet -->
 <div class="sheet-backdrop" id="addGameSheet">
   <div class="sheet">
+    <div class="sheet-handle"></div>
     <h3>Add Game</h3>
-    <p class="sub">Paste any web game URL to add a tile to Game Mode.</p>
+    <p class="sub">Paste any web game URL to pin a fullscreen tile inside Game Mode.</p>
     <form id="addGameForm">
       <div class="field"><label>Game URL</label><input id="gameUrlInput" type="text" placeholder="https://play2048.co/" required></div>
-      <div class="field"><label>Title (optional)</label><input id="gameTitleInput" type="text" placeholder="Auto-detect"></div>
+      <div class="field"><label>Title (optional)</label><input id="gameTitleInput" type="text" placeholder="Auto-detect from page"></div>
       <div class="field">
         <label>Category</label>
         <select id="gameCatInput">
@@ -421,7 +616,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       </div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button type="button" class="btn" data-close="addGameSheet">Cancel</button>
-        <button type="submit" class="btn primary">Add</button>
+        <button type="submit" class="btn primary">Add Game</button>
       </div>
     </form>
   </div>
@@ -430,20 +625,24 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <!-- Adblock Sheet -->
 <div class="sheet-backdrop" id="adblockSheet">
   <div class="sheet">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+    <div class="sheet-handle"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;">
       <div>
         <h3>Adblock Shield</h3>
-        <p class="sub" id="adblockSub">23 open-source filter lists merged.</p>
+        <p class="sub" id="adblockSub" style="margin-bottom:0;">23 open-source filter lists unified.</p>
       </div>
-      <button class="btn primary sm" id="btnAbToggle">ON</button>
+      <button class="switch on" id="btnAbToggle">ON</button>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-      <button class="btn primary sm" id="btnSyncAll">↻ Sync All 23 Lists</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 12px;">
+      <button class="btn primary sm" id="btnSyncAll">
+        <svg class="ico sm" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
+        Sync All 23 Lists
+      </button>
       <span class="chip green" id="abRuleChip">0 rules</span>
       <span class="chip" id="abBlockedChip">0 blocked</span>
     </div>
     <form id="abRuleForm" style="display:flex;gap:6px;margin-bottom:10px;">
-      <input id="abRuleInput" type="text" placeholder="||ads.example.com^" style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
+      <input id="abRuleInput" class="inline-input" type="text" placeholder="||ads.example.com^" style="flex:1;padding:8px 11px;font-size:13px;">
       <button class="btn sm" type="submit">Add</button>
     </form>
     <div id="abSourcesList"></div>
@@ -453,21 +652,34 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 <!-- Minimal Menu / Settings Sheet -->
 <div class="sheet-backdrop" id="settingsSheet">
   <div class="sheet">
+    <div class="sheet-handle"></div>
     <h3>Menu</h3>
-    <p class="sub" id="menuMeta">Cairn Search v0.3 • Pure OLED</p>
+    <p class="sub" id="menuMeta">Cairn v0.4.0 • Pure OLED</p>
     <div class="quick-actions">
-      <button class="btn sm" id="btnNewTab">+ Tab</button>
-      <button class="btn sm" id="btnPrivTab">Private</button>
-      <button class="btn sm" id="btnTheme">◐ Theme</button>
-      <button class="btn sm" id="btnReload">↻ Reload</button>
+      <button class="btn qa-btn" id="btnNewTab">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        New Tab
+      </button>
+      <button class="btn qa-btn" id="btnPrivTab">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M3 14s3-5 9-5 9 5 9 5-3 5-9 5-9-5-9-5z"/><circle cx="12" cy="14" r="2.5"/></svg>
+        Private
+      </button>
+      <button class="btn qa-btn" id="btnTheme">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        Theme
+      </button>
+      <button class="btn qa-btn" id="btnReload">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
+        Reload
+      </button>
     </div>
     <div class="row">
-      <div><strong>Reasoning Loops</strong><div class="sub">Dory-style elastic refinement (1× fast – 4× deep)</div></div>
-      <div style="display:flex;gap:4px;">
-        <button class="btn sm" data-loop="1">1×</button>
-        <button class="btn sm" data-loop="2">2×</button>
-        <button class="btn sm" data-loop="3">3×</button>
-        <button class="btn sm" data-loop="4">4×</button>
+      <div><strong>Reasoning Loops</strong><div class="sub">Dory-style BPTT ranker (1× fast – 4× deep)</div></div>
+      <div class="seg">
+        <button data-loop="1">1×</button>
+        <button data-loop="2">2×</button>
+        <button data-loop="3">3×</button>
+        <button data-loop="4">4×</button>
       </div>
     </div>
     <div class="row">
@@ -475,43 +687,50 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       <button class="btn sm" id="openEnginesFromSettings">Manage</button>
     </div>
     <div class="row">
-      <div><strong>One-Hand Align</strong><div class="sub">Bottom dock thumb zone</div></div>
-      <div style="display:flex;gap:4px;">
-        <button class="btn sm" data-hand="left">L</button>
-        <button class="btn sm" data-hand="center">C</button>
-        <button class="btn sm" data-hand="right">R</button>
+      <div><strong>Thumb Align</strong><div class="sub">One-handed bottom dock anchor</div></div>
+      <div class="seg">
+        <button data-hand="left">L</button>
+        <button data-hand="center">C</button>
+        <button data-hand="right">R</button>
       </div>
     </div>
     <div class="row">
       <div><strong>HTTPS-Only</strong><div class="sub">Upgrade http:// links automatically</div></div>
-      <button class="btn sm primary" id="setHttpsBtn">ON</button>
+      <button class="switch on" id="setHttpsBtn">ON</button>
     </div>
     <div class="row">
-      <div><strong>Strip Trackers</strong><div class="sub">Remove utm_*, fbclid, gclid</div></div>
-      <button class="btn sm primary" id="setStripBtn">ON</button>
+      <div><strong>Strip Trackers</strong><div class="sub">Remove utm_*, fbclid, gclid params</div></div>
+      <button class="switch on" id="setStripBtn">ON</button>
     </div>
     <div class="row">
-      <div><strong>DNT / GPC</strong><div class="sub">Anti-fingerprint privacy signal</div></div>
-      <button class="btn sm primary" id="setFpBtn">ON</button>
+      <div><strong>DNT / GPC</strong><div class="sub">Send global privacy signals</div></div>
+      <button class="switch on" id="setFpBtn">ON</button>
     </div>
     <div class="row">
       <div><strong>Index &amp; WAL</strong><div class="sub" id="walReadout">0 docs • WAL 0 B</div></div>
       <button class="btn sm" id="btnCompactWal">Compact</button>
     </div>
     <div class="row">
-      <div><strong>Forward / Explain / Fullscreen</strong><div class="sub">Extra controls</div></div>
-      <div style="display:flex;gap:4px;">
-        <button class="btn sm" id="btnFwd">›</button>
+      <div><strong>Controls</strong><div class="sub">Forward, score trace, fullscreen</div></div>
+      <div style="display:flex;gap:5px;">
+        <button class="btn sm" id="btnFwd" title="Forward">
+          <svg class="ico sm" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
         <button class="btn sm" id="btnExplain">Why</button>
-        <button class="btn sm" id="btnFs">⛶</button>
+        <button class="btn sm" id="btnFs" title="Fullscreen">
+          <svg class="ico sm" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3"/></svg>
+        </button>
       </div>
     </div>
-    <div style="padding:10px 0;border-bottom:1px solid var(--border);">
+    <div style="padding:11px 0;border-bottom:1px solid var(--border);">
       <form id="crawlForm" style="display:flex;gap:6px;">
-        <input id="crawlUrlInput" type="text" placeholder="Crawl URL (https://...)" style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;color:var(--text);font-size:13px;user-select:text;">
+        <input id="crawlUrlInput" class="inline-input" type="text" placeholder="Crawl URL (https://...)" style="flex:1;padding:8px 11px;font-size:13px;">
         <button class="btn sm primary" type="submit">Crawl</button>
       </form>
-      <div id="crawlStatus" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
+      <div id="crawlStatus" style="font-size:11px;color:var(--muted);margin-top:5px;"></div>
+    </div>
+    <div class="priv-note">
+      Private tabs use isolated ephemeral storage on desktop. On Android, System WebView shares one process cookie jar, so Cairn disables DOM storage, database, cache, form data, geolocation, and 3rd-party cookies per private tab and wipes history/cache on close.
     </div>
     <div style="display:flex;gap:8px;justify-content:space-between;margin-top:12px;">
       <div style="display:flex;gap:6px;">
@@ -524,6 +743,21 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 </div>
 
 <script>
+  const ICONS = {
+    arrow: `<svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`,
+    search: `<svg class="ico xs" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>`,
+    clock: `<svg class="ico xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+    up: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M7 10v10M15 5.9L14 10h5.8a2 2 0 0 1 1.9 2.6l-2.3 7A2 2 0 0 1 17.5 21H7V10l4.6-6.2A1.8 1.8 0 0 1 15 5.9z"/></svg>`,
+    down: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M17 14V4M9 18.1L10 14H4.2a2 2 0 0 1-1.9-2.6l2.3-7A2 2 0 0 1 6.5 3H17v11l-4.6 6.2A1.8 1.8 0 0 1 9 18.1z"/></svg>`,
+    star: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg>`,
+    starFill: `<svg class="ico xs filled" viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg>`,
+    x: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>`,
+    plus: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>`,
+    gamepad: `<svg class="ico xs" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 10v4M6 12h4"/></svg>`,
+    eye: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="2.5"/></svg>`,
+    globe: `<svg class="ico xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
+  };
+
   const send = (msg) => {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
       window.ipc.postMessage(JSON.stringify(msg));
@@ -589,7 +823,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     el.classList.toggle("warn", !!isWarn);
     el.classList.add("open");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("open"), 3600);
+    toastTimer = setTimeout(() => el.classList.remove("open"), 3400);
   }
 
   function setTyping(on) {
@@ -616,7 +850,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         return;
       }
       send({ type: "suggest", target, query: trimmed });
-    }, 60);
+    }, 55);
   }
 
   function renderSuggest(target, payload) {
@@ -626,7 +860,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const rows = [];
     if (payload.instant_answer) {
       const a = payload.instant_answer;
-      rows.push(`<div class="suggest-item" data-pick="${esc(a.result)}"><strong class="si-val">= ${esc(a.result)}</strong><span class="si-meta">${esc(a.kind)}</span></div>`);
+      rows.push(`<div class="suggest-item" data-pick="${esc(a.result)}"><strong class="si-val" style="font-variant-numeric:tabular-nums;">= ${esc(a.result)}</strong><span class="si-meta">${esc(a.kind)}</span></div>`);
     }
     if (q.startsWith("!") && !q.includes(" ")) {
       const kw = q.slice(1).toLowerCase();
@@ -638,7 +872,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         });
     } else {
       (payload.suggestions || []).slice(0, 5).forEach(s => {
-        rows.push(`<div class="suggest-item" data-pick="${esc(s)}"><span class="si-val">${esc(s)}</span><span class="si-meta">⌕</span></div>`);
+        rows.push(`<div class="suggest-item" data-pick="${esc(s)}"><span class="si-val">${esc(s)}</span><span class="si-meta">${ICONS.search}</span></div>`);
       });
     }
     if (!rows.length) { setSuggestOpen(target, false); return; }
@@ -685,7 +919,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const eng = activeEngine();
     const loops = (app.search && app.search.recurrent_loops) || 2;
     const rec = (app.recent_searches || []).slice(0, 4).join("|");
-    return `home|${active?active.id:0}|${active&&active.is_private?1:0}|${eng.id}|${loops}|${rec}`;
+    return `home|${active?active.id:0}|${active&&active.is_private?1:0}|${eng.id}|${loops}|${rec}|${app.adblock.enabled?1:0}`;
   }
 
   window.__CAIRN_UPDATE__ = (state) => {
@@ -757,14 +991,14 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       const stripScroll = strip.scrollLeft;
       strip.innerHTML = app.tabs.map(t => `
         <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
-          <span>${t.is_game ? "🎮" : (t.is_private ? "🕶" : "◌")}</span>
+          ${t.is_game ? ICONS.gamepad : (t.is_private ? ICONS.eye : ICONS.globe)}
           <span class="t-title">${esc(t.title || "New Tab")}</span>
-          <span data-close-tab="${t.id}" style="opacity:0.65;">×</span>
+          <span class="t-close" data-close-tab="${t.id}">${ICONS.x}</span>
         </div>
-      `).join("") + `<button class="tab-pill" id="stripNewTab">+ Tab</button>`;
+      `).join("") + `<button class="tab-pill" id="stripNewTab" style="color:var(--text);">${ICONS.plus.replace('class="ico"','class="ico xs"')} Tab</button>`;
       strip.querySelectorAll("[data-switch]").forEach(el => {
         el.onclick = (e) => {
-          if (e.target.dataset.closeTab) return;
+          if (e.target.closest("[data-close-tab]")) return;
           send({ type: "switch_tab", id: Number(el.dataset.switch) });
         };
       });
@@ -786,12 +1020,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         engList.innerHTML = app.engines.engines.map(e => `
           <div class="row">
             <div style="min-width:0;">
-              <strong>${esc(e.name)}</strong> <span class="badge">!${esc(e.bang)}</span>
-              <div class="sub">${e.is_cairn ? "Local + Live AI Search" : esc(e.url_template)}</div>
+              <strong>${esc(e.name)}</strong> <span class="badge" style="margin-left:4px;">!${esc(e.bang)}</span>
+              <div class="sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${e.is_cairn ? "Local + Live AI Search (BPTT + WAL)" : esc(e.url_template)}</div>
             </div>
-            <div style="display:flex;gap:4px;">
-              <button class="btn sm ${e.is_default ? "primary" : ""}" data-use-eng="${esc(e.id)}">${e.is_default ? "On" : "Use"}</button>
-              ${e.builtin ? "" : `<button class="btn sm danger" data-rm-eng="${esc(e.id)}">×</button>`}
+            <div style="display:flex;gap:5px;flex-shrink:0;">
+              <button class="btn sm ${e.is_default ? "primary" : ""}" data-use-eng="${esc(e.id)}">${e.is_default ? "Default" : "Use"}</button>
+              ${e.builtin ? "" : `<button class="btn sm danger" data-rm-eng="${esc(e.id)}">${ICONS.x}</button>`}
             </div>
           </div>
         `).join("");
@@ -803,7 +1037,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
     // Adblock sheet
     const abBtn = document.getElementById("btnAbToggle");
-    if (abBtn) { abBtn.textContent = app.adblock.enabled ? "ON" : "OFF"; abBtn.classList.toggle("primary", !!app.adblock.enabled); }
+    if (abBtn) { abBtn.textContent = app.adblock.enabled ? "ON" : "OFF"; abBtn.classList.toggle("on", !!app.adblock.enabled); }
     document.getElementById("abRuleChip").textContent = `${(app.adblock.total_rules || 0).toLocaleString()} rules`;
     document.getElementById("abBlockedChip").textContent = `${app.adblock.blocked_count || 0} blocked`;
     const listEl = document.getElementById("abSourcesList");
@@ -815,7 +1049,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         listEl.innerHTML = app.adblock.sources.map(s => `
           <div class="row">
             <div style="min-width:0;"><strong>${esc(s.name)}</strong><div class="sub">${esc(s.last_status)}</div></div>
-            <button class="btn sm ${s.enabled ? "primary" : ""}" data-toggle-src="${esc(s.id)}">${s.enabled ? "On" : "Off"}</button>
+            <button class="switch ${s.enabled ? "on" : ""}" data-toggle-src="${esc(s.id)}">${s.enabled ? "ON" : "OFF"}</button>
           </div>
         `).join("");
         listEl.querySelectorAll("[data-toggle-src]").forEach(b => b.onclick = () => send({ type: "adblock_toggle_source", id: b.dataset.toggleSrc }));
@@ -824,17 +1058,18 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     }
 
     // Settings readouts
-    const syncT = (id, on) => { const b = document.getElementById(id); if (b) { b.textContent = on ? "ON" : "OFF"; b.classList.toggle("primary", !!on); } };
-    syncT("setHttpsBtn", app.https_only);
-    syncT("setStripBtn", app.strip_tracking);
-    syncT("setFpBtn", app.anti_fingerprint);
+    const syncSwitch = (id, on) => { const b = document.getElementById(id); if (b) { b.textContent = on ? "ON" : "OFF"; b.classList.toggle("on", !!on); } };
+    syncSwitch("setHttpsBtn", app.https_only);
+    syncSwitch("setStripBtn", app.strip_tracking);
+    syncSwitch("setFpBtn", app.anti_fingerprint);
     const loops = (app.search && app.search.recurrent_loops) || 2;
-    document.querySelectorAll("[data-loop]").forEach(b => b.classList.toggle("primary", Number(b.dataset.loop) === loops));
+    document.querySelectorAll("[data-loop]").forEach(b => b.classList.toggle("active", Number(b.dataset.loop) === loops));
+    document.querySelectorAll("[data-hand]").forEach(b => b.classList.toggle("active", b.dataset.hand === app.hand_mode));
     const docs = (app.search && app.search.documents) || 0;
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
-    document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.3.1 • ${loops}× loops • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} BPTT learns`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.4.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
   }
 
   function render() {
@@ -865,24 +1100,30 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const active = app.tabs.find(t => t.active);
     const isPriv = active && active.is_private;
     const loops = (app.search && app.search.recurrent_loops) || 2;
+    const abOn = !!app.adblock.enabled;
     stage.innerHTML = `
       <div class="topbar">
         <div class="wordmark"><span class="dot ${isPriv ? "priv" : ""}"></span>${isPriv ? "PRIVATE" : "CAIRN"}</div>
-        <button class="subtle-pill" id="homeLoopPill">${loops}× AI</button>
+        <button class="status-pill" id="homeLoopPill">
+          ${abOn ? `<span class="mini-dot"></span>` : ""}${loops}× AI · ${(app.adblock.source_count || 23)} lists
+        </button>
       </div>
       <div class="home-wrap">
-        <div class="home-title">${isPriv ? "Private" : "Cairn"}</div>
+        <div class="home-brand">
+          <div class="home-title">${isPriv ? "Private" : "Cairn"}</div>
+          <div class="home-sub">${isPriv ? "Zero history saved to recent searches" : "Self-improving search · Pure Rust"}</div>
+        </div>
         <div class="search-wrap">
           <form class="search-bar" id="heroForm">
             <button type="button" class="eng-btn" id="heroEngPill">${eng.is_cairn ? "Cairn" : "!" + esc(eng.bang)}</button>
             <input id="heroInput" type="search" enterkeyhint="search" placeholder="Search anything or enter URL" autocomplete="off" spellcheck="false">
-            <button class="go-btn" type="submit">→</button>
+            <button class="go-btn" type="submit" title="Search">${ICONS.arrow}</button>
           </form>
           <div class="suggest-box down" id="heroSuggest"></div>
         </div>
         ${(app.recent_searches || []).length ? `
           <div class="recent-row">
-            ${(app.recent_searches || []).slice(0, 4).map(q => `<button class="chip" data-q="${esc(q)}">${esc(q)}</button>`).join("")}
+            ${(app.recent_searches || []).slice(0, 4).map(q => `<button class="chip" data-q="${esc(q)}">${ICONS.clock}${esc(q)}</button>`).join("")}
           </div>
         ` : ""}
       </div>
@@ -914,52 +1155,61 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     stage.innerHTML = `
       <div class="topbar">
         <div class="wordmark" id="backHome"><span class="dot"></span>CAIRN</div>
-        <button class="subtle-pill" id="toggleLoops">${res.recurrent_loops || 2}× AI</button>
+        <button class="status-pill" id="toggleLoops">${res.recurrent_loops || 2}× BPTT</button>
       </div>
       <div class="results-wrap">
-        ${app.searching_live ? `<div class="live-bar"><span class="pulse"></span>Searching live web &amp; learning…</div>` : ""}
+        ${app.searching_live ? `<div class="live-progress"></div><div class="live-bar"><span class="pulse"></span>Searching live web &amp; saving to WAL…</div>` : ""}
         ${ans ? `
           <div class="instant-card">
             <div><div class="instant-expr">${esc(ans.expression)}</div><div class="instant-val">${esc(ans.result)}</div></div>
             <button class="btn sm" id="copyInstant">Copy</button>
           </div>
         ` : ""}
-        ${(res.spell_suggestions || []).length ? `<div class="chip-row"><span style="font-size:12px;color:var(--muted);padding:5px 0;">Did you mean:</span>${res.spell_suggestions.map(s => `<button class="chip" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join("")}</div>` : ""}
+        ${(res.spell_suggestions || []).length ? `<div class="chip-row"><span style="font-size:12px;color:var(--muted);padding:6px 2px;">Did you mean:</span>${res.spell_suggestions.map(s => `<button class="chip" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join("")}</div>` : ""}
         ${(res.expanded_terms || []).length ? `<div class="chip-row">${res.expanded_terms.map(t => `<span class="chip">+${esc(t.term)}</span>`).join("")}</div>` : ""}
         ${hits.length === 0 && !ans && !app.searching_live ? `
           <div class="hit" style="cursor:default;">
             <div class="hit-title">No results found</div>
-            <div class="hit-snip">Check your connection or try <button class="chip" data-q="!ddg ${esc(res.query)}">!ddg ${esc(res.query)}</button></div>
+            <div class="hit-snip" style="margin-top:6px;">Check your connection or try <button class="chip" data-q="!ddg ${esc(res.query)}">!ddg ${esc(res.query)}</button></div>
           </div>
         ` : ""}
-        ${hits.map(h => `
+        ${hits.map(h => {
+          const host = shortHost(h.url);
+          const initial = (host || "C").charAt(0).toUpperCase();
+          return `
           <div class="hit" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
             <div class="hit-meta">
-              <span>${esc(shortHost(h.url))}</span>
-              ${h.learned ? `<span class="learned-tag">• Learned</span>` : ""}
+              <span class="site-ico">${esc(initial)}</span>
+              <span>${esc(host)}</span>
+              ${h.learned ? `<span class="learned-pill">Learned</span>` : ""}
             </div>
             <div class="hit-title">${esc(h.title)}</div>
             <div class="hit-snip">${esc(h.snippet)}</div>
             <div class="hit-foot">
-              <span style="font-size:11px;color:var(--muted);">${app.show_explain ? `score ${Number(h.score).toFixed(2)} • Δ${Number(h.recurrent_delta || 0).toFixed(2)}` : ""}</span>
-              <div style="display:flex;gap:6px;">
-                <button class="rate-btn" data-rate="1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👍</button>
-                <button class="rate-btn" data-rate="-1" data-doc="${h.doc_id}" data-qid="${res.query_id}">👎</button>
+              <span class="explain-line">${app.show_explain ? `score ${Number(h.score).toFixed(2)} · Δ${Number(h.recurrent_delta || 0).toFixed(2)}` : ""}</span>
+              <div class="rate-group">
+                <button class="rate-btn" data-rate="1" data-doc="${h.doc_id}" data-qid="${res.query_id}" title="Boost">${ICONS.up}</button>
+                <button class="rate-btn" data-rate="-1" data-doc="${h.doc_id}" data-qid="${res.query_id}" title="Lower">${ICONS.down}</button>
               </div>
             </div>
-          </div>
-        `).join("")}
-        ${(res.related_queries || []).length ? `<div class="chip-row" style="margin-top:12px;">${res.related_queries.map(rq => `<button class="chip" data-q="${esc(rq)}">${esc(rq)}</button>`).join("")}</div>` : ""}
+          </div>`;
+        }).join("")}
+        ${(res.related_queries || []).length ? `<div class="chip-row" style="margin-top:14px;">${res.related_queries.map(rq => `<button class="chip" data-q="${esc(rq)}">${esc(rq)}</button>`).join("")}</div>` : ""}
       </div>
     `;
     const cp = document.getElementById("copyInstant");
-    if (cp && ans) cp.onclick = () => { if (navigator.clipboard) navigator.clipboard.writeText(ans.result).catch(() => {}); showToast(`Copied ${ans.result}`); };
+    if (cp && ans) cp.onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(ans.result).catch(() => {});
+      cp.textContent = "Copied";
+      showToast(`Copied ${ans.result}`);
+      setTimeout(() => { cp.textContent = "Copy"; }, 1400);
+    };
     document.getElementById("backHome").onclick = () => { app.last_results = null; app.searching_live = false; applyChrome(); render(); };
     document.getElementById("toggleLoops").onclick = () => openSheet("settingsSheet");
     stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => send({ type: "omnibox", value: el.dataset.q }));
     stage.querySelectorAll("[data-open-url]").forEach(card => {
       card.onclick = (e) => {
-        if (e.target.dataset.rate) return;
+        if (e.target.closest("[data-rate]")) return;
         const dwell = Math.max(5, Math.min(180, (performance.now() - app.last_search_ts) / 1000));
         send({ type: "search_click", query_id: Number(card.dataset.qid), doc_id: Number(card.dataset.docId), url: card.dataset.openUrl, dwell_secs: dwell });
       };
@@ -987,30 +1237,33 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     });
     stage.innerHTML = `
       <div class="gm-head">
-        <div class="gm-title">Games</div>
+        <div class="gm-title-wrap">
+          <div class="gm-title">Games</div>
+          <span class="gm-count">${list.length}</span>
+        </div>
         <div style="display:flex;gap:6px;">
           <button class="btn sm primary" id="gmAddBtn">+ Add</button>
           <button class="btn sm" id="gmExitBtn">Done</button>
         </div>
       </div>
-      <div class="chip-row" style="max-width:960px;margin:0 auto 12px;overflow-x:auto;flex-wrap:nowrap;">
-        ${cats.map(c => `<button class="chip ${app.active_category === c ? "active" : ""}" data-cat="${c}" style="flex-shrink:0;">${c}</button>`).join("")}
+      <div class="gm-cats">
+        ${cats.map(c => `<button class="chip ${app.active_category === c ? "active" : ""}" data-cat="${c}">${c}</button>`).join("")}
       </div>
       <div class="gm-grid">
         ${list.map(g => `
           <div class="game-tile" data-tile-play="${g.id}">
             <div class="tile-cover" style="background:linear-gradient(145deg, ${g.accent_primary}, ${g.accent_secondary});">
               ${esc(g.monogram)}
-              <button class="tile-act rm" data-rm-game="${g.id}">×</button>
-              <button class="tile-act fav ${g.favorite ? "on" : ""}" data-fav="${g.id}">★</button>
+              <button class="tile-act rm" data-rm-game="${g.id}" title="Remove">${ICONS.x}</button>
+              <button class="tile-act fav ${g.favorite ? "on" : ""}" data-fav="${g.id}" title="Favorite">${g.favorite ? ICONS.starFill : ICONS.star}</button>
             </div>
             <div class="tile-body">
               <div class="tile-name">${esc(g.title)}</div>
-              <div class="tile-cat">${esc(g.category)}</div>
+              <div class="tile-meta"><span>${esc(g.category)}</span>${g.play_count ? `<span>${g.play_count}×</span>` : ""}</div>
             </div>
           </div>
         `).join("")}
-        <div class="game-tile tile-add" id="gmAddTile"><span style="font-size:28px;">+</span><span>Add Game URL</span></div>
+        <div class="game-tile tile-add" id="gmAddTile">${ICONS.plus}<span>Add Game URL</span></div>
       </div>
     `;
     document.getElementById("gmAddBtn").onclick = () => openSheet("addGameSheet");
@@ -1024,7 +1277,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     });
     stage.querySelectorAll("[data-tile-play]").forEach(el => {
       el.onclick = (e) => {
-        if (e.target.dataset.fav || e.target.dataset.rmGame) return;
+        if (e.target.closest("[data-fav]") || e.target.closest("[data-rm-game]")) return;
         send({ type: "launch_game", id: Number(el.dataset.tilePlay), fullscreen: true });
       };
     });

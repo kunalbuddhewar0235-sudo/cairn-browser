@@ -1,8 +1,8 @@
 [package]
 name = "cairn-android-core"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
-description = "JNI bridge embedding Cairn Search v0.3.1, unified 23-source adblocker, multi-engine registry, and Game Mode inside the Cairn Browser Android APK"
+description = "JNI bridge embedding Cairn Search v0.4.0, unified 23-source adblocker, multi-engine registry, and Game Mode inside the Cairn Browser Android APK"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -10,7 +10,7 @@ name = "cairn_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "41656ec", features = ["rustls-tls"] }
+cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "6425472", features = ["rustls-tls"] }
 jni = "0.21.1"
 
 [profile.release]
