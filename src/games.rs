@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_search::html::decode_entities;
-use cairn_search::http_client::{fetch, is_private_or_local_ip, HttpConfig};
+use cairn_search::http_client::{HttpConfig, fetch, is_private_or_local_ip};
 use cairn_search::json::Json;
 use cairn_search::text::fnv1a_64;
 use cairn_search::url::ParsedUrl;
@@ -631,19 +631,22 @@ impl GameLibrary {
             })
             .collect();
         if sort_recent {
-            list.sort_by(|a, b| b.last_played.cmp(&a.last_played).then_with(|| a.id.cmp(&b.id)));
+            list.sort_by(|a, b| {
+                b.last_played
+                    .cmp(&a.last_played)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
         list
     }
 
     /// Download and locally cache a game's logo bytes safely (no script execution).
     pub fn cache_game_logo(&mut self, id: u64, logo_cache_dir: &Path) -> Result<PathBuf, String> {
-        let Some(logo_url) = self
-            .games
-            .iter()
-            .find(|g| g.id == id)
-            .and_then(|g| g.custom_logo_override.clone().or_else(|| g.logo_url.clone()))
-        else {
+        let Some(logo_url) = self.games.iter().find(|g| g.id == id).and_then(|g| {
+            g.custom_logo_override
+                .clone()
+                .or_else(|| g.logo_url.clone())
+        }) else {
             return Err("no logo URL configured".to_string());
         };
         let norm = normalize_safe_game_url(&logo_url)?;
@@ -809,7 +812,10 @@ impl GameLibrary {
                         .and_then(Json::as_str)
                         .map(str::to_string)
                         .unwrap_or(as_),
-                    logo_url: item.get("logo_url").and_then(Json::as_str).map(str::to_string),
+                    logo_url: item
+                        .get("logo_url")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
                     logo_cache_file: item
                         .get("logo_cache_file")
                         .and_then(Json::as_str)
@@ -840,7 +846,10 @@ impl GameLibrary {
                         .get("allow_adblock_exception")
                         .and_then(Json::as_bool)
                         .unwrap_or(false),
-                    favorite: item.get("favorite").and_then(Json::as_bool).unwrap_or(false),
+                    favorite: item
+                        .get("favorite")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false),
                     play_count: item.get("play_count").and_then(Json::as_u64).unwrap_or(0) as u32,
                     last_played: item.get("last_played").and_then(Json::as_u64).unwrap_or(0),
                     total_play_secs: item
@@ -1073,8 +1082,7 @@ impl PerfMonitor {
             };
         }
         let last_ms = *self.frame_times_ms.back().unwrap_or(&0.0);
-        let avg_ms =
-            self.frame_times_ms.iter().sum::<f64>() / self.frame_times_ms.len() as f64;
+        let avg_ms = self.frame_times_ms.iter().sum::<f64>() / self.frame_times_ms.len() as f64;
         let mut sorted: Vec<f64> = self.frame_times_ms.iter().copied().collect();
         sorted.sort_by(|a, b| b.total_cmp(a));
         let p99_idx = ((sorted.len() as f64) * 0.01).floor() as usize;
@@ -1126,7 +1134,10 @@ fn resolve_meta_url(base_url: &str, raw: &str) -> Option<String> {
     let resolved = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
-        ParsedUrl::parse(base_url).ok()?.resolve(trimmed)?.canonical()
+        ParsedUrl::parse(base_url)
+            .ok()?
+            .resolve(trimmed)?
+            .canonical()
     };
     normalize_safe_game_url(&resolved).ok()
 }
@@ -1282,7 +1293,9 @@ pub fn normalize_safe_game_url(raw_url: &str) -> Result<String, String> {
     if let Ok(ip) = host.parse::<IpAddr>()
         && is_private_or_local_ip(ip)
     {
-        return Err(format!("Blocked private-network IP game destination '{ip}'"));
+        return Err(format!(
+            "Blocked private-network IP game destination '{ip}'"
+        ));
     }
     let safety = cairn_search::inspect_url_safety(&normalized);
     if !safety.safe_to_open {
@@ -1377,11 +1390,21 @@ mod tests {
 
         let mut lib = GameLibrary::with_defaults();
         let custom = lib
-            .add_game_offline("https://play.example.org/arcade/", Some("Star Drift"), None, "Action")
+            .add_game_offline(
+                "https://play.example.org/arcade/",
+                Some("Star Drift"),
+                None,
+                "Action",
+            )
             .unwrap();
         // Duplicate canonical URL does not add another entry.
         let dup = lib
-            .add_game_offline("https://play.example.org/arcade", Some("Star Drift 2"), None, "Action")
+            .add_game_offline(
+                "https://play.example.org/arcade",
+                Some("Star Drift 2"),
+                None,
+                "Action",
+            )
             .unwrap();
         assert_eq!(dup.id, custom.id);
         assert_eq!(lib.games.len(), 10);
@@ -1389,13 +1412,19 @@ mod tests {
         // Attach a fake cached logo file to verify orphan cleanup.
         let logo_file = logos.join("logo-custom.png");
         fs::write(&logo_file, b"\x89PNG\r\n\x1a\n").unwrap();
-        lib.games.iter_mut().find(|g| g.id == custom.id).unwrap().logo_cache_file =
-            Some("logo-custom.png".to_string());
+        lib.games
+            .iter_mut()
+            .find(|g| g.id == custom.id)
+            .unwrap()
+            .logo_cache_file = Some("logo-custom.png".to_string());
 
         // Require explicit confirmation.
         let conf = lib.removal_confirmation(custom.id).unwrap();
         assert!(conf.removes_cached_logo);
-        assert!(lib.remove_game_persisted(custom.id, false, &save_path, Some(&logos)).is_err());
+        assert!(
+            lib.remove_game_persisted(custom.id, false, &save_path, Some(&logos))
+                .is_err()
+        );
         assert_eq!(lib.games.len(), 10);
 
         // Confirmed removal deletes custom game + orphaned logo and persists.
@@ -1418,9 +1447,11 @@ mod tests {
         let mut reloaded = GameLibrary::load(&save_path);
         assert!(reloaded.find_by_url("https://stradagame.com/").is_none());
         // Alternative URL remains intact!
-        assert!(reloaded
-            .find_by_url("https://strada-passo-sera.lexn8.chatgpt.site/")
-            .is_some());
+        assert!(
+            reloaded
+                .find_by_url("https://strada-passo-sera.lexn8.chatgpt.site/")
+                .is_some()
+        );
 
         // Restore defaults adds StradaGame back without duplicating or removing custom games.
         let restored_count = reloaded.restore_defaults();
@@ -1431,9 +1462,11 @@ mod tests {
         let bad_save = dir.join("as_dir");
         fs::create_dir_all(&bad_save).unwrap();
         let before = reloaded.games.len();
-        assert!(reloaded
-            .remove_game_persisted(custom.id, true, &bad_save, Some(&logos))
-            .is_err());
+        assert!(
+            reloaded
+                .remove_game_persisted(custom.id, true, &bad_save, Some(&logos))
+                .is_err()
+        );
         assert_eq!(reloaded.games.len(), before);
 
         let _ = fs::remove_dir_all(&dir);

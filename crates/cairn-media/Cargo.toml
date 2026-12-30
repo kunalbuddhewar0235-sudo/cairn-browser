@@ -6,3 +6,4 @@ description = "HTML audio/video state machine, seeking, playback controls, WebVT
 license.workspace = true
 
 [dependencies]
+symphonia.workspace = true

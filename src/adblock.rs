@@ -35,7 +35,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_search::html::extract_html;
-use cairn_search::http_client::{fetch, HttpConfig};
+use cairn_search::http_client::{HttpConfig, fetch};
 use cairn_search::json::Json;
 use cairn_search::url::ParsedUrl;
 
@@ -872,15 +872,31 @@ impl SafeRegex {
         for pos in 0..=bytes.len() {
             step_id = step_id.wrapping_add(1).max(1);
             next.clear();
-            self.add_state(self.start, pos == 0, pos == bytes.len(), &mut seen, step_id, &mut next);
+            self.add_state(
+                self.start,
+                pos == 0,
+                pos == bytes.len(),
+                &mut seen,
+                step_id,
+                &mut next,
+            );
             for &s in &cur {
-                self.add_state(s, pos == 0, pos == bytes.len(), &mut seen, step_id, &mut next);
+                self.add_state(
+                    s,
+                    pos == 0,
+                    pos == bytes.len(),
+                    &mut seen,
+                    step_id,
+                    &mut next,
+                );
             }
             cur.clear();
             for &s in &next {
                 match &self.states[s] {
                     NfaState::Match => return true,
-                    NfaState::Char(c, out) if pos < bytes.len() && bytes[pos].eq_ignore_ascii_case(c) => {
+                    NfaState::Char(c, out)
+                        if pos < bytes.len() && bytes[pos].eq_ignore_ascii_case(c) =>
+                    {
                         cur.push(*out);
                     }
                     NfaState::Any(out) if pos < bytes.len() => {
@@ -1007,7 +1023,10 @@ impl<'a> RegexParser<'a> {
             // Empty epsilon placeholder using Split to self? Better: StartAnchor isn't epsilon;
             // represent empty fragment by removing unused state and returning safe sentinel.
             self.states.pop();
-            let sp = self.push(NfaState::Split(self.states.len() + 1, self.states.len() + 1));
+            let sp = self.push(NfaState::Split(
+                self.states.len() + 1,
+                self.states.len() + 1,
+            ));
             Frag {
                 start: sp,
                 outs: vec![sp],
@@ -1142,11 +1161,17 @@ impl<'a> RegexParser<'a> {
                     b'1'..=b'9' => Err("backreference unsupported"),
                     b'd' => {
                         let id = self.push(NfaState::Class(vec![(b'0', b'9')], false, usize::MAX));
-                        Ok(Frag { start: id, outs: vec![id] })
+                        Ok(Frag {
+                            start: id,
+                            outs: vec![id],
+                        })
                     }
                     b'D' => {
                         let id = self.push(NfaState::Class(vec![(b'0', b'9')], true, usize::MAX));
-                        Ok(Frag { start: id, outs: vec![id] })
+                        Ok(Frag {
+                            start: id,
+                            outs: vec![id],
+                        })
                     }
                     b'w' => {
                         let id = self.push(NfaState::Class(
@@ -1154,7 +1179,10 @@ impl<'a> RegexParser<'a> {
                             false,
                             usize::MAX,
                         ));
-                        Ok(Frag { start: id, outs: vec![id] })
+                        Ok(Frag {
+                            start: id,
+                            outs: vec![id],
+                        })
                     }
                     b's' => {
                         let id = self.push(NfaState::Class(
@@ -1162,11 +1190,17 @@ impl<'a> RegexParser<'a> {
                             false,
                             usize::MAX,
                         ));
-                        Ok(Frag { start: id, outs: vec![id] })
+                        Ok(Frag {
+                            start: id,
+                            outs: vec![id],
+                        })
                     }
                     other => {
                         let id = self.push(NfaState::Char(other.to_ascii_lowercase(), usize::MAX));
-                        Ok(Frag { start: id, outs: vec![id] })
+                        Ok(Frag {
+                            start: id,
+                            outs: vec![id],
+                        })
                     }
                 }
             }
@@ -1379,11 +1413,19 @@ impl AdBlockEngine {
             + self.allow_domains.len()
             + self.pattern_rules.len()
             + self.global_cosmetic.len()
-            + self.domain_cosmetic.values().map(HashSet::len).sum::<usize>()
+            + self
+                .domain_cosmetic
+                .values()
+                .map(HashSet::len)
+                .sum::<usize>()
     }
 
     pub fn total_blocked_count(&self) -> u64 {
-        let live = self.stats.lock().unwrap_or_else(|e| e.into_inner()).blocked_total;
+        let live = self
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocked_total;
         self.blocked_count.max(live)
     }
 
@@ -1507,7 +1549,10 @@ impl AdBlockEngine {
             let line = raw_line.trim();
             if line.is_empty()
                 || line.starts_with('!')
-                || (line.starts_with('#') && !line.starts_with("##") && !line.starts_with("#@#") && !line.starts_with("#?#"))
+                || (line.starts_with('#')
+                    && !line.starts_with("##")
+                    && !line.starts_with("#@#")
+                    && !line.starts_with("#?#"))
                 || line.starts_with('[')
             {
                 continue;
@@ -1519,7 +1564,9 @@ impl AdBlockEngine {
         if added > 0 {
             self.bump_gen();
         }
-        self.last_compile_us = self.last_compile_us.saturating_add(t0.elapsed().as_micros() as u64);
+        self.last_compile_us = self
+            .last_compile_us
+            .saturating_add(t0.elapsed().as_micros() as u64);
         added
     }
 
@@ -1708,7 +1755,10 @@ impl AdBlockEngine {
                             }
                         }
                     }
-                    other if other.starts_with("redirect=") || other.starts_with("redirect-rule=") => {
+                    other
+                        if other.starts_with("redirect=")
+                            || other.starts_with("redirect-rule=") =>
+                    {
                         let val = other.split_once('=').map(|(_, v)| v).unwrap_or("");
                         match RedirectAction::from_name(val) {
                             Some(act) => redirect = act,
@@ -2014,7 +2064,8 @@ impl AdBlockEngine {
         let page_lower = page_host.map(normalize_host).unwrap_or_default();
 
         // Never block Cairn internal hosts/services or loopback dev servers.
-        if is_internal_host(&host_lower) || (!page_lower.is_empty() && is_internal_host(&page_lower))
+        if is_internal_host(&host_lower)
+            || (!page_lower.is_empty() && is_internal_host(&page_lower))
         {
             return BlockDecision::allow(None, true);
         }
@@ -2064,9 +2115,26 @@ impl AdBlockEngine {
             let p = &self.pattern_rules[idx as usize];
             if !p.is_exception
                 && p.important
-                && pattern_matches_ctx(p, &url_lower, path_only_lower, &host_lower, &page_lower, is_third_party, type_mask)
+                && pattern_matches_ctx(
+                    p,
+                    &url_lower,
+                    path_only_lower,
+                    &host_lower,
+                    &page_lower,
+                    is_third_party,
+                    type_mask,
+                )
             {
-                self.cache_and_record(cache_key, true, p.category, p.redirect, &page_lower, &host_lower, tab_id, is_private);
+                self.cache_and_record(
+                    cache_key,
+                    true,
+                    p.category,
+                    p.redirect,
+                    &page_lower,
+                    &host_lower,
+                    tab_id,
+                    is_private,
+                );
                 return BlockDecision::block(p.raw.clone(), p.category, p.redirect);
             }
         }
@@ -2081,7 +2149,15 @@ impl AdBlockEngine {
         for &idx in &candidates {
             let p = &self.pattern_rules[idx as usize];
             if p.is_exception
-                && pattern_matches_ctx(p, &url_lower, path_only_lower, &host_lower, &page_lower, is_third_party, type_mask)
+                && pattern_matches_ctx(
+                    p,
+                    &url_lower,
+                    path_only_lower,
+                    &host_lower,
+                    &page_lower,
+                    is_third_party,
+                    type_mask,
+                )
             {
                 self.cache_decision(cache_key, false, 0, RedirectAction::Empty);
                 return BlockDecision::allow(Some(p.raw.clone()), true);
@@ -2090,7 +2166,16 @@ impl AdBlockEngine {
 
         // 4. Exact/subdomain blocked domains (`O(labels)` lookup).
         if let Some((dom, cat)) = match_domain_suffix_map(&host_lower, &self.blocked_domains) {
-            self.cache_and_record(cache_key, true, cat, RedirectAction::Empty, &page_lower, &host_lower, tab_id, is_private);
+            self.cache_and_record(
+                cache_key,
+                true,
+                cat,
+                RedirectAction::Empty,
+                &page_lower,
+                &host_lower,
+                tab_id,
+                is_private,
+            );
             return BlockDecision::block(format!("||{dom}^"), cat, RedirectAction::Empty);
         }
 
@@ -2099,9 +2184,26 @@ impl AdBlockEngine {
             let p = &self.pattern_rules[idx as usize];
             if !p.is_exception
                 && !p.important
-                && pattern_matches_ctx(p, &url_lower, path_only_lower, &host_lower, &page_lower, is_third_party, type_mask)
+                && pattern_matches_ctx(
+                    p,
+                    &url_lower,
+                    path_only_lower,
+                    &host_lower,
+                    &page_lower,
+                    is_third_party,
+                    type_mask,
+                )
             {
-                self.cache_and_record(cache_key, true, p.category, p.redirect, &page_lower, &host_lower, tab_id, is_private);
+                self.cache_and_record(
+                    cache_key,
+                    true,
+                    p.category,
+                    p.redirect,
+                    &page_lower,
+                    &host_lower,
+                    tab_id,
+                    is_private,
+                );
                 return BlockDecision::block(p.raw.clone(), p.category, p.redirect);
             }
         }
@@ -2209,8 +2311,13 @@ impl AdBlockEngine {
         let mut blocked: Vec<&String> = self.blocked_domains.keys().collect();
         blocked.sort_unstable();
         blocked.truncate(max_blocked);
-        let b_json = Json::Array(blocked.into_iter().map(|s| Json::String(s.clone())).collect())
-            .to_json_string();
+        let b_json = Json::Array(
+            blocked
+                .into_iter()
+                .map(|s| Json::String(s.clone()))
+                .collect(),
+        )
+        .to_json_string();
 
         let mut allowed: Vec<&String> = self
             .allow_domains
@@ -2221,8 +2328,13 @@ impl AdBlockEngine {
         allowed.sort_unstable();
         allowed.dedup();
         allowed.truncate(2_000);
-        let a_json = Json::Array(allowed.into_iter().map(|s| Json::String(s.clone())).collect())
-            .to_json_string();
+        let a_json = Json::Array(
+            allowed
+                .into_iter()
+                .map(|s| Json::String(s.clone()))
+                .collect(),
+        )
+        .to_json_string();
         (b_json, a_json)
     }
 
@@ -2230,7 +2342,8 @@ impl AdBlockEngine {
     /// honoring `$elemhide`, `$generichide`, per-site allowlists, and `#@#` exceptions.
     pub fn cosmetic_css_for_host(&self, host: &str) -> String {
         let h = normalize_host(host);
-        if self.is_site_exempt(&h) || match_domain_suffix_set(&h, &self.elemhide_exceptions).is_some()
+        if self.is_site_exempt(&h)
+            || match_domain_suffix_set(&h, &self.elemhide_exceptions).is_some()
         {
             return String::new();
         }
@@ -2328,7 +2441,9 @@ impl AdBlockEngine {
     /// Download all provided filter lists concurrently without locking any engine state.
     pub fn fetch_sources(targets: Vec<FilterSource>) -> Vec<(String, Result<String, String>)> {
         let http_cfg = HttpConfig {
-            user_agent: "CairnBrowser/0.8.2 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)".to_string(),
+            user_agent:
+                "CairnBrowser/0.8.2 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)"
+                    .to_string(),
             timeout: Duration::from_secs(20),
             max_body_bytes: 32 * 1024 * 1024,
             max_redirects: 4,
@@ -2344,21 +2459,23 @@ impl AdBlockEngine {
             let q = Arc::clone(&queue);
             let res = Arc::clone(&results);
             let cfg = http_cfg.clone();
-            handles.push(thread::spawn(move || loop {
-                let next = {
-                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pop()
-                };
-                let Some(src) = next else { break };
-                let fetched = ParsedUrl::parse(src.url).and_then(|u| {
-                    let resp = fetch(&u, &cfg)?;
-                    if !(200..300).contains(&resp.status) {
-                        return Err(format!("HTTP {}", resp.status));
-                    }
-                    Ok(resp.text_lossy())
-                });
-                let mut r = res.lock().unwrap_or_else(|e| e.into_inner());
-                r.push((src.id.to_string(), fetched));
+            handles.push(thread::spawn(move || {
+                loop {
+                    let next = {
+                        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop()
+                    };
+                    let Some(src) = next else { break };
+                    let fetched = ParsedUrl::parse(src.url).and_then(|u| {
+                        let resp = fetch(&u, &cfg)?;
+                        if !(200..300).contains(&resp.status) {
+                            return Err(format!("HTTP {}", resp.status));
+                        }
+                        Ok(resp.text_lossy())
+                    });
+                    let mut r = res.lock().unwrap_or_else(|e| e.into_inner());
+                    r.push((src.id.to_string(), fetched));
+                }
             }));
         }
         for h in handles {
@@ -2455,7 +2572,11 @@ impl AdBlockEngine {
             total_allow_domains: self.allow_domains.len(),
             total_pattern_rules: self.pattern_rules.len(),
             total_cosmetic_rules: self.global_cosmetic.len()
-                + self.domain_cosmetic.values().map(HashSet::len).sum::<usize>(),
+                + self
+                    .domain_cosmetic
+                    .values()
+                    .map(HashSet::len)
+                    .sum::<usize>(),
         }
     }
 
@@ -2647,8 +2768,8 @@ impl AdBlockEngine {
             return Ok(());
         }
         let t0 = Instant::now();
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read adblock cache: {e}"))?;
+        let content =
+            fs::read_to_string(path).map_err(|e| format!("failed to read adblock cache: {e}"))?;
         for line in content.lines() {
             if let Some(meta) = line
                 .strip_prefix("#CAIRN_ADBLOCK_CACHE_V2 ")
@@ -2739,15 +2860,34 @@ impl AdBlockEngine {
         o.insert("hide_newsletters", Json::Bool(self.hide_newsletters));
         o.insert("blocked_count", Json::Number(total_blocked as f64));
         o.insert("ads_blocked_total", Json::Number(st.ads_total as f64));
-        o.insert("trackers_blocked_total", Json::Number(st.trackers_total as f64));
+        o.insert(
+            "trackers_blocked_total",
+            Json::Number(st.trackers_total as f64),
+        );
         o.insert("miners_blocked_total", Json::Number(st.miners_total as f64));
-        o.insert("malware_blocked_total", Json::Number(st.malware_total as f64));
+        o.insert(
+            "malware_blocked_total",
+            Json::Number(st.malware_total as f64),
+        );
         o.insert("total_rules", Json::Number(self.total_rules() as f64));
-        o.insert("blocked_domains", Json::Number(self.blocked_domains.len() as f64));
-        o.insert("allow_domains", Json::Number(self.allow_domains.len() as f64));
-        o.insert("pattern_rules", Json::Number(self.pattern_rules.len() as f64));
+        o.insert(
+            "blocked_domains",
+            Json::Number(self.blocked_domains.len() as f64),
+        );
+        o.insert(
+            "allow_domains",
+            Json::Number(self.allow_domains.len() as f64),
+        );
+        o.insert(
+            "pattern_rules",
+            Json::Number(self.pattern_rules.len() as f64),
+        );
         let cosmetic_count = self.global_cosmetic.len()
-            + self.domain_cosmetic.values().map(HashSet::len).sum::<usize>();
+            + self
+                .domain_cosmetic
+                .values()
+                .map(HashSet::len)
+                .sum::<usize>();
         o.insert("cosmetic_rules", Json::Number(cosmetic_count as f64));
         let active_sources = self.sources.values().filter(|s| s.enabled).count();
         o.insert("source_count", Json::Number(self.sources.len() as f64));
@@ -2996,10 +3136,15 @@ pub fn registrable_domain(host: &str) -> &str {
     let tail2 = &parts[parts.len() - 2..];
     let is_cc_sld = matches!(
         (tail2[0], tail2[1]),
-        ("co", "uk" | "in" | "jp" | "nz" | "za" | "kr" | "il" | "id" | "th")
-            | ("org", "uk" | "in" | "au" | "nz")
+        (
+            "co",
+            "uk" | "in" | "jp" | "nz" | "za" | "kr" | "il" | "id" | "th"
+        ) | ("org", "uk" | "in" | "au" | "nz")
             | ("ac", "uk" | "in" | "jp")
-            | ("com", "au" | "br" | "mx" | "sg" | "hk" | "tr" | "tw" | "ar" | "cn")
+            | (
+                "com",
+                "au" | "br" | "mx" | "sg" | "hk" | "tr" | "tw" | "ar" | "cn"
+            )
             | ("net", "au" | "in" | "uk" | "jp")
             | ("gov", "uk" | "in" | "au")
     );
@@ -3038,9 +3183,7 @@ fn split_rule_options(body: &str) -> (&str, Option<&str>) {
 }
 
 fn normalize_host(raw: &str) -> String {
-    raw.trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn extract_host_lower(url: &str) -> String {
@@ -3384,13 +3527,31 @@ mod tests {
     #[test]
     fn blocks_ads_hosts_exceptions_and_cosmetics() {
         let mut ab = AdBlockEngine::new();
-        assert!(ab.check_url("https://ads.doubleclick.net/pixel.js", Some("example.com")).blocked);
-        assert!(ab.check_url("https://sub.taboola.com/feed", Some("news.com")).blocked);
-        assert!(!ab.check_url("https://example.com/app.js", Some("example.com")).blocked);
+        assert!(
+            ab.check_url("https://ads.doubleclick.net/pixel.js", Some("example.com"))
+                .blocked
+        );
+        assert!(
+            ab.check_url("https://sub.taboola.com/feed", Some("news.com"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://example.com/app.js", Some("example.com"))
+                .blocked
+        );
 
-        ab.ingest_list_text("hosts", "0.0.0.0 telemetry.vendor.io\n@@||safe.telemetry.vendor.io^");
-        assert!(ab.check_url("https://telemetry.vendor.io/collect", Some("site.org")).blocked);
-        assert!(!ab.check_url("https://safe.telemetry.vendor.io/ok", Some("site.org")).blocked);
+        ab.ingest_list_text(
+            "hosts",
+            "0.0.0.0 telemetry.vendor.io\n@@||safe.telemetry.vendor.io^",
+        );
+        assert!(
+            ab.check_url("https://telemetry.vendor.io/collect", Some("site.org"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://safe.telemetry.vendor.io/ok", Some("site.org"))
+                .blocked
+        );
 
         let css = ab.cosmetic_css_for_host("example.com");
         assert!(css.contains(".adsbygoogle"));
@@ -3405,9 +3566,18 @@ mod tests {
     fn third_party_option_respected_with_etld_plus_one() {
         let mut ab = AdBlockEngine::new();
         ab.ingest_list_text("test", "||cdn.tracker.test^$third-party");
-        assert!(ab.check_url("https://cdn.tracker.test/a.js", Some("blog.example")).blocked);
-        assert!(!ab.check_url("https://cdn.tracker.test/a.js", Some("www.tracker.test")).blocked);
-        assert!(!ab.check_url("https://cdn.tracker.test/a.js", Some("tracker.test")).blocked);
+        assert!(
+            ab.check_url("https://cdn.tracker.test/a.js", Some("blog.example"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://cdn.tracker.test/a.js", Some("www.tracker.test"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://cdn.tracker.test/a.js", Some("tracker.test"))
+                .blocked
+        );
         assert_eq!(registrable_domain("sub.shop.co.uk"), "shop.co.uk");
         assert_eq!(registrable_domain("static.paypal.com"), "paypal.com");
     }
@@ -3432,27 +3602,108 @@ mod tests {
             ),
         );
         // Domain-scoped exceptions must NOT unblock globally!
-        assert!(ab.check_url("https://ads.doubleclick.net/pixel.js", Some("news.com")).blocked);
-        assert!(!ab.check_url("https://ads.doubleclick.net/pixel.js", Some("example.org")).blocked);
-        assert!(ab.check_request("https://analytics.google.com/g/collect", Some("news.com"), ResourceType::Script, 1, false).blocked);
-        assert!(!ab.check_request("https://analytics.google.com/g/collect", Some("foo.com"), ResourceType::Script, 1, false).blocked);
+        assert!(
+            ab.check_url("https://ads.doubleclick.net/pixel.js", Some("news.com"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://ads.doubleclick.net/pixel.js", Some("example.org"))
+                .blocked
+        );
+        assert!(
+            ab.check_request(
+                "https://analytics.google.com/g/collect",
+                Some("news.com"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_request(
+                "https://analytics.google.com/g/collect",
+                Some("foo.com"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
 
         // Resource-type precision.
-        assert!(ab.check_request("https://imgad.example.net/banner.png", Some("news.com"), ResourceType::Image, 1, false).blocked);
-        assert!(!ab.check_request("https://imgad.example.net/banner.png", Some("news.com"), ResourceType::Script, 1, false).blocked);
-        assert!(ab.check_request("https://video-ad.example.net/vast.xml", Some("news.com"), ResourceType::Media, 1, false).blocked);
-        assert!(ab.check_request("https://miner-ws.example.net/ws", Some("news.com"), ResourceType::WebSocket, 1, false).blocked);
-        assert!(ab.check_request("https://pop.example.net/open", Some("news.com"), ResourceType::Popup, 1, false).blocked);
+        assert!(
+            ab.check_request(
+                "https://imgad.example.net/banner.png",
+                Some("news.com"),
+                ResourceType::Image,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_request(
+                "https://imgad.example.net/banner.png",
+                Some("news.com"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_request(
+                "https://video-ad.example.net/vast.xml",
+                Some("news.com"),
+                ResourceType::Media,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_request(
+                "https://miner-ws.example.net/ws",
+                Some("news.com"),
+                ResourceType::WebSocket,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_request(
+                "https://pop.example.net/open",
+                Some("news.com"),
+                ResourceType::Popup,
+                1,
+                false
+            )
+            .blocked
+        );
 
         // `$important` overrides normal `@@` exception and delivers `NoopJs` redirect stub.
-        let imp = ab.check_request("https://override.example.net/sdk.js", Some("news.com"), ResourceType::Script, 1, false);
+        let imp = ab.check_request(
+            "https://override.example.net/sdk.js",
+            Some("news.com"),
+            ResourceType::Script,
+            1,
+            false,
+        );
         assert!(imp.blocked);
         assert_eq!(imp.redirect, RedirectAction::NoopJs);
 
         // `#@#` removes site-specific cosmetic selector.
-        assert!(!ab.cosmetic_css_for_host("example.com").contains(".promo-slot"));
+        assert!(
+            !ab.cosmetic_css_for_host("example.com")
+                .contains(".promo-slot")
+        );
         // `$generichide` hides generic cosmetic selectors on googlesyndication.com.
-        assert!(!ab.cosmetic_css_for_host("googlesyndication.com").contains(".adsbygoogle"));
+        assert!(
+            !ab.cosmetic_css_for_host("googlesyndication.com")
+                .contains(".adsbygoogle")
+        );
     }
 
     #[test]
@@ -3461,7 +3712,10 @@ mod tests {
         assert!(!ab.dirty);
         assert!(ab.take_dirty_cache_payload().is_none());
 
-        assert!(ab.check_url("https://ads.doubleclick.net/ad.js", Some("news.com")).blocked);
+        assert!(
+            ab.check_url("https://ads.doubleclick.net/ad.js", Some("news.com"))
+                .blocked
+        );
         assert!(!ab.dirty);
 
         let body = "! Title: EasyList test\n||new-tracker.invalid^\n||second-ad.invalid^\n";
@@ -3469,8 +3723,13 @@ mod tests {
         assert_eq!(summary.sources_succeeded, 1);
         assert_eq!(summary.sources_unchanged, 0);
         assert!(ab.dirty);
-        assert!(ab.check_url("https://sub.new-tracker.invalid/p", Some("news.com")).blocked);
-        let payload = ab.take_dirty_cache_payload().expect("expected dirty cache payload");
+        assert!(
+            ab.check_url("https://sub.new-tracker.invalid/p", Some("news.com"))
+                .blocked
+        );
+        let payload = ab
+            .take_dirty_cache_payload()
+            .expect("expected dirty cache payload");
         assert!(payload.contains("#CAIRN_ADBLOCK_CACHE_V2"));
         assert!(payload.contains("#DOM:3:new-tracker.invalid"));
         assert!(payload.contains("||second-ad.invalid^"));
@@ -3488,7 +3747,10 @@ mod tests {
         )]);
         assert_eq!(summary3.sources_failed, 1);
         assert_eq!(ab.sources["easylist"].last_ok_ts, ok_ts);
-        assert!(ab.check_url("https://sub.new-tracker.invalid/p", Some("news.com")).blocked);
+        assert!(
+            ab.check_url("https://sub.new-tracker.invalid/p", Some("news.com"))
+                .blocked
+        );
     }
 
     #[test]
@@ -3498,23 +3760,86 @@ mod tests {
             "test",
             "/ads/$image\n-ad-$script\n||example.com/ad*$image\n||tracker.example.org/collect/beacon",
         );
-        assert!(!ab.check_main_frame_url("https://www.google.com/search?q=google+ads+promo+banner").blocked);
-        assert!(!ab.check_url("https://duckduckgo.com/?q=ad+tracker+pixel", Some("duckduckgo.com")).blocked);
-        assert!(!ab.check_url("https://example.com/guides/ads-guide", Some("example.com")).blocked);
-        assert!(ab.check_url("https://tracker.example.org/collect/beacon", Some("news.com")).blocked);
-        assert!(ab.check_main_frame_url("https://ads.doubleclick.net/landing").blocked);
+        assert!(
+            !ab.check_main_frame_url("https://www.google.com/search?q=google+ads+promo+banner")
+                .blocked
+        );
+        assert!(
+            !ab.check_url(
+                "https://duckduckgo.com/?q=ad+tracker+pixel",
+                Some("duckduckgo.com")
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_url("https://example.com/guides/ads-guide", Some("example.com"))
+                .blocked
+        );
+        assert!(
+            ab.check_url(
+                "https://tracker.example.org/collect/beacon",
+                Some("news.com")
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_main_frame_url("https://ads.doubleclick.net/landing")
+                .blocked
+        );
     }
 
     #[test]
     fn youtube_ad_paths_blocked_without_breaking_playback() {
         let mut ab = AdBlockEngine::new();
-        assert!(ab.check_url("https://www.youtube.com/api/stats/ads?ns=yt", Some("www.youtube.com")).blocked);
-        assert!(ab.check_url("https://m.youtube.com/pagead/viewthroughconversion/", Some("m.youtube.com")).blocked);
-        assert!(ab.check_url("https://www.youtube.com/youtubei/v1/player/ad_break", Some("www.youtube.com")).blocked);
-        assert!(ab.check_url("https://fundingchoicesmessages.google.com/i/pub-123", Some("news.com")).blocked);
-        assert!(!ab.check_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Some("www.youtube.com")).blocked);
-        assert!(!ab.check_url("https://www.youtube.com/youtubei/v1/player", Some("www.youtube.com")).blocked);
-        assert!(!ab.check_url("https://rr1---sn-xyz.googlevideo.com/videoplayback?expire=1", Some("m.youtube.com")).blocked);
+        assert!(
+            ab.check_url(
+                "https://www.youtube.com/api/stats/ads?ns=yt",
+                Some("www.youtube.com")
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_url(
+                "https://m.youtube.com/pagead/viewthroughconversion/",
+                Some("m.youtube.com")
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_url(
+                "https://www.youtube.com/youtubei/v1/player/ad_break",
+                Some("www.youtube.com")
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_url(
+                "https://fundingchoicesmessages.google.com/i/pub-123",
+                Some("news.com")
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_url(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                Some("www.youtube.com")
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_url(
+                "https://www.youtube.com/youtubei/v1/player",
+                Some("www.youtube.com")
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_url(
+                "https://rr1---sn-xyz.googlevideo.com/videoplayback?expire=1",
+                Some("m.youtube.com")
+            )
+            .blocked
+        );
         assert!(ab.needs_auto_sync());
     }
 
@@ -3535,8 +3860,26 @@ mod tests {
                 "example.com#?#.item:has-text(Sponsored)\n",
             ),
         );
-        assert!(ab.check_request("https://ad42.banner.test/loader.js", Some("news.com"), ResourceType::Script, 1, false).blocked);
-        assert!(!ab.check_request("https://ad42.banner.test/loader.png", Some("news.com"), ResourceType::Image, 1, false).blocked);
+        assert!(
+            ab.check_request(
+                "https://ad42.banner.test/loader.js",
+                Some("news.com"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_request(
+                "https://ad42.banner.test/loader.png",
+                Some("news.com"),
+                ResourceType::Image,
+                1,
+                false
+            )
+            .blocked
+        );
         // Unsupported rules must be counted transparently, not silently ignored.
         assert_eq!(ab.unsupported.unsafe_regex, 1);
         assert_eq!(ab.unsupported.scriptlets, 1);
@@ -3548,22 +3891,77 @@ mod tests {
     fn per_site_allowlist_private_isolation_and_internal_exempt() {
         let mut ab = AdBlockEngine::new();
         assert_eq!(ab.site_status("cairn.local"), "internal");
-        assert!(!ab.check_request("https://doubleclick.net/ad.js", Some("cairn.local"), ResourceType::Script, 1, false).blocked);
-        assert!(!ab.check_request("https://doubleclick.net/ad.js", Some("localhost"), ResourceType::Script, 1, false).blocked);
+        assert!(
+            !ab.check_request(
+                "https://doubleclick.net/ad.js",
+                Some("cairn.local"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
+        assert!(
+            !ab.check_request(
+                "https://doubleclick.net/ad.js",
+                Some("localhost"),
+                ResourceType::Script,
+                1,
+                false
+            )
+            .blocked
+        );
 
         // Private tab blocks ads, updates tab stats, and does NOT pollute global recent_blocked_hosts.
-        assert!(ab.check_request("https://ads.doubleclick.net/p.js", Some("secret-site.example"), ResourceType::Script, 99, true).blocked);
+        assert!(
+            ab.check_request(
+                "https://ads.doubleclick.net/p.js",
+                Some("secret-site.example"),
+                ResourceType::Script,
+                99,
+                true
+            )
+            .blocked
+        );
         let stats_priv = ab.stats_json_for_site(Some("secret-site.example"), 99);
-        assert_eq!(stats_priv.get("site").and_then(|s| s.get("counts")).and_then(|c| c.get("ads")).and_then(Json::as_f64), Some(1.0));
-        assert!(stats_priv.get("top_blocked_hosts").and_then(Json::as_array).is_some_and(|a| a.is_empty()));
+        assert_eq!(
+            stats_priv
+                .get("site")
+                .and_then(|s| s.get("counts"))
+                .and_then(|c| c.get("ads"))
+                .and_then(Json::as_f64),
+            Some(1.0)
+        );
+        assert!(
+            stats_priv
+                .get("top_blocked_hosts")
+                .and_then(Json::as_array)
+                .is_some_and(|a| a.is_empty())
+        );
         ab.clear_tab_stats(99);
         let stats_after = ab.stats_json_for_site(Some("secret-site.example"), 99);
-        assert_eq!(stats_after.get("site").and_then(|s| s.get("counts")).and_then(|c| c.get("total")).and_then(Json::as_f64), Some(0.0));
+        assert_eq!(
+            stats_after
+                .get("site")
+                .and_then(|s| s.get("counts"))
+                .and_then(|c| c.get("total"))
+                .and_then(Json::as_f64),
+            Some(0.0)
+        );
 
         // Temp allowlist disables blocking & cosmetic hiding immediately and is NOT saved to cache.
         ab.allow_site_temp("news.example");
         assert_eq!(ab.site_status("news.example"), "paused_temp");
-        assert!(!ab.check_request("https://ads.doubleclick.net/ad.js", Some("news.example"), ResourceType::Script, 2, false).blocked);
+        assert!(
+            !ab.check_request(
+                "https://ads.doubleclick.net/ad.js",
+                Some("news.example"),
+                ResourceType::Script,
+                2,
+                false
+            )
+            .blocked
+        );
         assert!(ab.cosmetic_css_for_host("news.example").is_empty());
         assert!(!ab.serialize_cache().contains("news.example"));
 
@@ -3574,7 +3972,16 @@ mod tests {
         assert!(saved.contains("#ALLOW_PERM:bank.example"));
         ab.restore_site("bank.example");
         assert_eq!(ab.site_status("bank.example"), "protected");
-        assert!(ab.check_request("https://ads.doubleclick.net/ad.js", Some("bank.example"), ResourceType::Script, 3, false).blocked);
+        assert!(
+            ab.check_request(
+                "https://ads.doubleclick.net/ad.js",
+                Some("bank.example"),
+                ResourceType::Script,
+                3,
+                false
+            )
+            .blocked
+        );
     }
 
     #[test]
@@ -3584,7 +3991,9 @@ mod tests {
             list.push_str(&format!("||adnet{i}.example.invalid^\n"));
         }
         for i in 0..1_000 {
-            list.push_str(&format!("||tracker{i}.invalid/collect/v{i}.js$script,third-party\n"));
+            list.push_str(&format!(
+                "||tracker{i}.invalid/collect/v{i}.js$script,third-party\n"
+            ));
         }
         let mut ab = AdBlockEngine::new();
         let t_compile = Instant::now();
@@ -3597,7 +4006,10 @@ mod tests {
         let mut blocked = 0usize;
         for i in 0..1_000 {
             let u = format!("https://tracker{i}.invalid/collect/v{i}.js");
-            if ab.check_request_readonly(&u, Some("publisher.test"), ResourceType::Script, 1, false).blocked {
+            if ab
+                .check_request_readonly(&u, Some("publisher.test"), ResourceType::Script, 1, false)
+                .blocked
+            {
                 blocked += 1;
             }
         }

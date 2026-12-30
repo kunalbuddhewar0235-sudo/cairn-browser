@@ -7,6 +7,7 @@
 
 #[cfg(feature = "gpu-vulkan")]
 pub mod vulkan;
+pub mod webgl;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,14 +15,34 @@ use std::path::Path;
 use cairn_css::Color;
 use cairn_layout::{LayoutBox, LayoutTree, Rect};
 use fontdue::{Font, FontSettings};
-use tiny_skia::{Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect as SkRect, Transform};
+use tiny_skia::{
+    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect as SkRect, Transform,
+};
 
 #[derive(Debug, Clone)]
 pub enum PaintCmd {
-    FillRect { rect: Rect, color: Color, radius: f32 },
-    StrokeRect { rect: Rect, color: Color, width: f32 },
-    Text { text: String, x: f32, y: f32, size: f32, color: Color, underline: bool },
-    Image { rect: Rect, src: String },
+    FillRect {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+    },
+    StrokeRect {
+        rect: Rect,
+        color: Color,
+        width: f32,
+    },
+    Text {
+        text: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Color,
+        underline: bool,
+    },
+    Image {
+        rect: Rect,
+        src: String,
+    },
     ClipPush(Rect),
     ClipPop,
 }
@@ -41,7 +62,12 @@ impl DisplayList {
                 let y0 = prev.y.min(r.y);
                 let x1 = (prev.x + prev.width).max(r.x + r.width);
                 let y1 = (prev.y + prev.height).max(r.y + r.height);
-                Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+                Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                }
             }
         });
     }
@@ -80,7 +106,12 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
             radius: bx.border_radius,
         });
     }
-    let bw = bx.border_width.top.max(bx.border_width.left).max(bx.border_width.right).max(bx.border_width.bottom);
+    let bw = bx
+        .border_width
+        .top
+        .max(bx.border_width.left)
+        .max(bx.border_width.right)
+        .max(bx.border_width.bottom);
     if bw > 0.1 && bx.border_color.a > 0 {
         dl.commands.push(PaintCmd::StrokeRect {
             rect: r,
@@ -89,7 +120,10 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
         });
     }
     if let Some(src) = &bx.img_src {
-        dl.commands.push(PaintCmd::Image { rect: r, src: src.clone() });
+        dl.commands.push(PaintCmd::Image {
+            rect: r,
+            src: src.clone(),
+        });
     }
     for run in &bx.text_runs {
         let ry = run.y + dy;
@@ -236,9 +270,8 @@ impl Rasterizer {
             .as_ref()
             .is_none_or(|p| p.width() != w || p.height() != h);
         if need_alloc {
-            self.frame_pixmap = Some(
-                Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap")),
-            );
+            self.frame_pixmap =
+                Some(Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap")));
         }
         let mut pix = self.frame_pixmap.take().expect("frame_pixmap initialized");
         pix.fill(SkColor::from_rgba8(bg.r, bg.g, bg.b, 255));
@@ -483,7 +516,13 @@ fn draw_rect(pix: &mut Pixmap, rect: Rect, color: Color, radius: f32, clip: Opti
         pb.quad_to(x, y, x + rad, y);
         pb.close();
         if let Some(path) = pb.finish() {
-            pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     } else if let Some(sr) = SkRect::from_xywh(r.x, r.y, r.width, r.height) {
         pix.fill_rect(sr, &paint, Transform::identity(), None);
@@ -567,7 +606,12 @@ impl Canvas2D {
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         draw_rect(
             &mut self.pix,
-            Rect { x, y, width: w, height: h },
+            Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
             self.fill_color,
             0.0,
             None,
@@ -577,18 +621,50 @@ impl Canvas2D {
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let lw = self.line_width.max(1.0);
         let c = self.stroke_color;
-        draw_rect(&mut self.pix, Rect { x, y, width: w, height: lw }, c, 0.0, None);
         draw_rect(
             &mut self.pix,
-            Rect { x, y: y + (h - lw).max(0.0), width: w, height: lw },
+            Rect {
+                x,
+                y,
+                width: w,
+                height: lw,
+            },
             c,
             0.0,
             None,
         );
-        draw_rect(&mut self.pix, Rect { x, y, width: lw, height: h }, c, 0.0, None);
         draw_rect(
             &mut self.pix,
-            Rect { x: x + (w - lw).max(0.0), y, width: lw, height: h },
+            Rect {
+                x,
+                y: y + (h - lw).max(0.0),
+                width: w,
+                height: lw,
+            },
+            c,
+            0.0,
+            None,
+        );
+        draw_rect(
+            &mut self.pix,
+            Rect {
+                x,
+                y,
+                width: lw,
+                height: h,
+            },
+            c,
+            0.0,
+            None,
+        );
+        draw_rect(
+            &mut self.pix,
+            Rect {
+                x: x + (w - lw).max(0.0),
+                y,
+                width: lw,
+                height: h,
+            },
             c,
             0.0,
             None,
@@ -630,8 +706,13 @@ impl Canvas2D {
                 self.fill_color.a,
             );
             paint.anti_alias = true;
-            self.pix
-                .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            self.pix.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -790,7 +871,9 @@ mod tests {
 
     #[test]
     fn renders_dom_and_canvas2d_to_non_empty_pixels() {
-        let parsed = parse_html(r#"<div style="background:#34d399;width:120px;height:60px;border-radius:10px;">Cairn</div>"#);
+        let parsed = parse_html(
+            r#"<div style="background:#34d399;width:120px;height:60px;border-radius:10px;">Cairn</div>"#,
+        );
         let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 320.0, 200.0, true);
         let mut r = Rasterizer::new();
         let tree = compute_layout(&parsed.dom, &styles, 320.0, 200.0, 1.0, r.font.as_ref());

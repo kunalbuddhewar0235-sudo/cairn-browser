@@ -24,8 +24,10 @@ use rustls_pki_types::ServerName;
 
 pub use cache::{CachedResponse, HttpCache};
 pub use cookies::{Cookie, CookieJar, SameSite};
-pub use security::{is_mixed_content, is_same_origin, validate_cors_response, CspPolicy, ReferrerPolicy};
-pub use ws::{build_handshake_request, decode_frame, encode_client_frame, WsFrame, WsOpcode};
+pub use security::{
+    CspPolicy, ReferrerPolicy, is_mixed_content, is_same_origin, validate_cors_response,
+};
+pub use ws::{WsFrame, WsOpcode, build_handshake_request, decode_frame, encode_client_frame};
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_CACHE_MAX: usize = 256;
@@ -113,7 +115,11 @@ pub struct BrowserNetworkClient {
 }
 
 impl BrowserNetworkClient {
-    pub fn new(user_agent: impl Into<String>, reject_third_party_cookies: bool, ephemeral: bool) -> Self {
+    pub fn new(
+        user_agent: impl Into<String>,
+        reject_third_party_cookies: bool,
+        ephemeral: bool,
+    ) -> Self {
         Self {
             cookies: CookieJar::new(reject_third_party_cookies, ephemeral),
             cache: HttpCache::new(16 * 1024 * 1024),
@@ -146,7 +152,8 @@ impl BrowserNetworkClient {
             .next()
             .ok_or_else(|| format!("no address for {host}"))?;
         if self.dns_cache.len() >= DNS_CACHE_MAX {
-            self.dns_cache.retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
+            self.dns_cache
+                .retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
             if self.dns_cache.len() >= DNS_CACHE_MAX {
                 self.dns_cache.clear();
             }
@@ -159,7 +166,10 @@ impl BrowserNetworkClient {
         let mut cur_url = req.url.clone();
         let mut cur_method = req.method.to_ascii_uppercase();
         let mut cur_body = req.body.clone();
-        let origin_parsed = req.referrer.as_deref().and_then(|r| ParsedUrl::parse(r).ok());
+        let origin_parsed = req
+            .referrer
+            .as_deref()
+            .and_then(|r| ParsedUrl::parse(r).ok());
 
         for hop in 0..=self.max_redirects {
             if !inspect_url_safety(&cur_url).safe_to_open {
@@ -180,10 +190,12 @@ impl BrowserNetworkClient {
             }
 
             // Serve fresh cache entry on GET requests without Range override (LRU updated).
-            if cur_method == "GET" && req.range.is_none()
+            if cur_method == "GET"
+                && req.range.is_none()
                 && let Some(cached) = self.cache.get_fresh_lru(&cur_url)
             {
-                let csp = find_hdr(&cached.headers, "content-security-policy").map(CspPolicy::parse);
+                let csp =
+                    find_hdr(&cached.headers, "content-security-policy").map(CspPolicy::parse);
                 return Ok(NetworkResponse {
                     final_url: cached.url.clone(),
                     status: cached.status,
@@ -202,8 +214,14 @@ impl BrowserNetworkClient {
 
             let mut hdrs = req.headers.clone();
             hdrs.push(("User-Agent".to_string(), self.user_agent.clone()));
-            hdrs.push(("Accept".to_string(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string()));
-            hdrs.push(("Accept-Encoding".to_string(), "gzip, deflate, br".to_string()));
+            hdrs.push((
+                "Accept".to_string(),
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+            ));
+            hdrs.push((
+                "Accept-Encoding".to_string(),
+                "gzip, deflate, br".to_string(),
+            ));
             hdrs.push(("Connection".to_string(), "close".to_string()));
             if self.send_gpc_dnt {
                 hdrs.push(("DNT".to_string(), "1".to_string()));
@@ -218,11 +236,17 @@ impl BrowserNetworkClient {
                 hdrs.push(("Referer".to_string(), ref_val));
             }
             if req.with_credentials
-                && let Some(ck) = self.cookies.cookie_header_for_request(&parsed, same_site, req.is_top_level_nav, false)
+                && let Some(ck) = self.cookies.cookie_header_for_request(
+                    &parsed,
+                    same_site,
+                    req.is_top_level_nav,
+                    false,
+                )
             {
                 hdrs.push(("Cookie".to_string(), ck));
             }
-            if cur_method == "GET" && req.range.is_none()
+            if cur_method == "GET"
+                && req.range.is_none()
                 && let Some(stale) = self.cache.get_any(&cur_url)
             {
                 if let Some(etag) = &stale.etag {
@@ -234,8 +258,15 @@ impl BrowserNetworkClient {
             }
 
             let sock_addr = self.resolve_cached(&parsed.host, parsed.port)?;
-            let (status, resp_headers, raw_body) =
-                send_http1(&parsed, sock_addr, &cur_method, &hdrs, cur_body.as_deref(), self.timeout, self.max_body_bytes)?;
+            let (status, resp_headers, raw_body) = send_http1(
+                &parsed,
+                sock_addr,
+                &cur_method,
+                &hdrs,
+                cur_body.as_deref(),
+                self.timeout,
+                self.max_body_bytes,
+            )?;
 
             for (k, v) in &resp_headers {
                 if k.eq_ignore_ascii_case("set-cookie") {
@@ -244,7 +275,8 @@ impl BrowserNetworkClient {
             }
 
             // Conditional 304 revalidation
-            if status == 304 && cur_method == "GET"
+            if status == 304
+                && cur_method == "GET"
                 && let Some(prev) = self.cache.get_any(&cur_url)
             {
                 let csp = find_hdr(&prev.headers, "content-security-policy").map(CspPolicy::parse);
@@ -360,11 +392,12 @@ fn send_http1(
         Some(q) if !q.is_empty() => format!("{}?{q}", url.path),
         _ => url.path.clone(),
     };
-    let host_hdr = if (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80) {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
+    let host_hdr =
+        if (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80) {
+            url.host.clone()
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
     let mut req_buf = format!("{method} {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\n");
     for (k, v) in headers {
         req_buf.push_str(&format!("{k}: {v}\r\n"));
@@ -381,15 +414,18 @@ fn send_http1(
         let conn = ClientConnection::new(shared_tls_config(), sni)
             .map_err(|e| format!("tls init failed: {e}"))?;
         let mut tls = StreamOwned::new(conn, stream);
-        tls.write_all(req_buf.as_bytes()).map_err(|e| format!("tls write: {e}"))?;
+        tls.write_all(req_buf.as_bytes())
+            .map_err(|e| format!("tls write: {e}"))?;
         if let Some(b) = body {
-            tls.write_all(b).map_err(|e| format!("tls write body: {e}"))?;
+            tls.write_all(b)
+                .map_err(|e| format!("tls write body: {e}"))?;
         }
         let _ = tls.flush();
         let _ = tls.take((max_bytes + 65536) as u64).read_to_end(&mut raw);
     } else {
         let mut s = stream;
-        s.write_all(req_buf.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        s.write_all(req_buf.as_bytes())
+            .map_err(|e| format!("write: {e}"))?;
         if let Some(b) = body {
             s.write_all(b).map_err(|e| format!("write body: {e}"))?;
         }
@@ -407,7 +443,9 @@ pub fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<RawHttpRespon
         .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_string())?;
     let head = String::from_utf8_lossy(&raw[..sep]);
     let mut lines = head.lines();
-    let status_line = lines.next().ok_or_else(|| "empty HTTP status line".to_string())?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP status line".to_string())?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -461,26 +499,34 @@ fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     #[test]
     fn cookie_jar_enforces_samesite_secure_httponly_and_third_party() {
         let mut jar = CookieJar::new(true, false);
         let https_url = ParsedUrl::parse("https://app.example/login/step1").unwrap();
-        assert!(jar.store_set_cookie(&https_url, "sid=abc; Secure; HttpOnly; SameSite=Strict", false));
+        assert!(jar.store_set_cookie(
+            &https_url,
+            "sid=abc; Secure; HttpOnly; SameSite=Strict",
+            false
+        ));
         assert!(jar.store_set_cookie(&https_url, "theme=dark; SameSite=Lax", false));
         assert!(!jar.store_set_cookie(&https_url, "ad=1; SameSite=None; Secure", true));
         assert!(!jar.store_set_cookie(&https_url, "evil=1; Domain=other.org", false));
         assert!(!jar.store_set_cookie(&https_url, "bad=1; SameSite=None", false));
 
         // JS cannot see HttpOnly sid cookie.
-        let js_ck = jar.cookie_header_for_request(&https_url, true, false, true).unwrap();
+        let js_ck = jar
+            .cookie_header_for_request(&https_url, true, false, true)
+            .unwrap();
         assert!(!js_ck.contains("sid="));
         assert!(js_ck.contains("theme=dark"));
 
         // Cross-site top-level navigation sends Lax but NOT Strict.
-        let cross_nav = jar.cookie_header_for_request(&https_url, false, true, false).unwrap();
+        let cross_nav = jar
+            .cookie_header_for_request(&https_url, false, true, false)
+            .unwrap();
         assert!(!cross_nav.contains("sid="));
         assert!(cross_nav.contains("theme=dark"));
     }
@@ -493,9 +539,15 @@ mod tests {
         assert!(is_mixed_content(&page, &sub_http));
         assert!(!is_mixed_content(&page, &sub_https));
 
-        assert!(ReferrerPolicy::StrictOriginWhenCrossOrigin.header_value(&page, &sub_http).is_none());
+        assert!(
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+                .header_value(&page, &sub_http)
+                .is_none()
+        );
         assert_eq!(
-            ReferrerPolicy::StrictOriginWhenCrossOrigin.header_value(&page, &sub_https).as_deref(),
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+                .header_value(&page, &sub_https)
+                .as_deref(),
             Some("https://a.example")
         );
 
@@ -521,7 +573,10 @@ mod tests {
         cache.store(
             "https://example.com/",
             200,
-            &[("Cache-Control".into(), "max-age=60".into()), ("ETag".into(), "\"v1\"".into())],
+            &[
+                ("Cache-Control".into(), "max-age=60".into()),
+                ("ETag".into(), "\"v1\"".into()),
+            ],
             b"ok",
         );
         assert!(cache.get_fresh("https://example.com/").is_some());

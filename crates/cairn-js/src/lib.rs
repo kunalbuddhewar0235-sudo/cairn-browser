@@ -10,6 +10,7 @@
 
 pub mod modules;
 pub mod wasm;
+pub mod webgl_js;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -20,10 +21,13 @@ use boa_engine::module::Module;
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
-use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string};
+use boa_engine::{
+    Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string,
+};
 use cairn_css::parse_color;
 use cairn_dom::{DomDocument, DomEvent, EventRegistry, NodeId, parse_html_fragment};
 use cairn_gfx::Canvas2D;
+use cairn_gfx::webgl::WebGlContext;
 use cairn_net::{BrowserNetworkClient, NetworkRequest};
 use modules::CairnModuleLoader;
 
@@ -52,13 +56,18 @@ pub struct HostState {
     pub history_index: usize,
     pub dom_dirty: bool,
     pub canvases: HashMap<usize, Canvas2D>,
+    pub gl_contexts: HashMap<usize, WebGlContext>,
     pub offscreen_canvases: HashMap<usize, Canvas2D>,
     pub next_offscreen_id: usize,
     pub network: Option<BrowserNetworkClient>,
 }
 
 impl HostState {
-    pub fn new(dom: DomDocument, page_url: impl Into<String>, user_agent: impl Into<String>) -> Self {
+    pub fn new(
+        dom: DomDocument,
+        page_url: impl Into<String>,
+        user_agent: impl Into<String>,
+    ) -> Self {
         let u = page_url.into();
         Self {
             dom,
@@ -76,6 +85,7 @@ impl HostState {
             raf_queue: Vec::new(),
             dom_dirty: false,
             canvases: HashMap::new(),
+            gl_contexts: HashMap::new(),
             offscreen_canvases: HashMap::new(),
             next_offscreen_id: 1,
             network: None,
@@ -112,6 +122,8 @@ impl JsRuntime {
             .map_err(|e| format!("js context init failed: {e}"))?;
         install_globals(&mut context).map_err(|e| format!("js bootstrap failed: {e}"))?;
         wasm::install_wasm(&mut context).map_err(|e| format!("wasm bootstrap failed: {e}"))?;
+        webgl_js::install_webgl_and_gpu(&mut context)
+            .map_err(|e| format!("webgl/webgpu bootstrap failed: {e}"))?;
         Ok(Self {
             context,
             loader,
@@ -130,7 +142,11 @@ impl JsRuntime {
         let res = self.context.eval(Source::from_bytes(code));
         let _ = self.context.run_jobs();
         let out = res
-            .map(|v| v.to_string(&mut self.context).map(|s| s.to_std_string_escaped()).unwrap_or_default())
+            .map(|v| {
+                v.to_string(&mut self.context)
+                    .map(|s| s.to_std_string_escaped())
+                    .unwrap_or_default()
+            })
             .map_err(|e| e.to_string());
         ACTIVE_HOST.with(|s| *s.borrow_mut() = None);
         out
@@ -206,11 +222,26 @@ impl JsRuntime {
         let dom = h.dom.clone();
         h.events.dispatch(&dom, &mut ev, |_, _| {})
     }
+
+    /// Dispatch a keyboard `keydown` or `keyup` event into window/document JS listeners.
+    pub fn dispatch_key_event(&mut self, key: &str, code: &str, is_down: bool) {
+        let ev_type = if is_down { "keydown" } else { "keyup" };
+        let k_esc = key.replace('\\', "\\\\").replace('\'', "\\'");
+        let c_esc = code.replace('\\', "\\\\").replace('\'', "\\'");
+        let js = format!(
+            "globalThis.__cairn_dispatch_win_event('{ev_type}', {{ type: '{ev_type}', key: '{k_esc}', code: '{c_esc}', preventDefault() {{}} }});"
+        );
+        let _ = self.eval_script(&js);
+    }
 }
 
 fn install_globals(ctx: &mut Context) -> JsResult<()> {
     // Low-level native bridge hooks used by the clean JS DOM/WebAPI runtime layer below.
-    let register = |ctx: &mut Context, name: &str, f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>, len: usize| -> JsResult<()> {
+    let register = |ctx: &mut Context,
+                    name: &str,
+                    f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+                    len: usize|
+     -> JsResult<()> {
         let nf = NativeFunction::from_fn_ptr(f);
         ctx.register_global_builtin_callable(js_string!(name), len, nf)?;
         Ok(())
@@ -244,7 +275,12 @@ fn install_globals(ctx: &mut Context) -> JsResult<()> {
     register(ctx, "__cairn_history_push", host_history_push, 1)?;
     register(ctx, "__cairn_canvas_init", host_canvas_init, 3)?;
     register(ctx, "__cairn_canvas_fill_rect", host_canvas_fill_rect, 7)?;
-    register(ctx, "__cairn_canvas_stroke_rect", host_canvas_stroke_rect, 8)?;
+    register(
+        ctx,
+        "__cairn_canvas_stroke_rect",
+        host_canvas_stroke_rect,
+        8,
+    )?;
     register(ctx, "__cairn_canvas_clear", host_canvas_clear, 6)?;
     register(ctx, "__cairn_canvas_line", host_canvas_line, 8)?;
     register(ctx, "__cairn_canvas_circle", host_canvas_circle, 6)?;
@@ -256,7 +292,11 @@ fn install_globals(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_log), js_string!("log"), 1)
         .function(NativeFunction::from_fn_ptr(host_log), js_string!("info"), 1)
         .function(NativeFunction::from_fn_ptr(host_log), js_string!("warn"), 1)
-        .function(NativeFunction::from_fn_ptr(host_log), js_string!("error"), 1)
+        .function(
+            NativeFunction::from_fn_ptr(host_log),
+            js_string!("error"),
+            1,
+        )
         .build();
     ctx.register_global_property(js_string!("console"), console, Attribute::all())?;
 
@@ -273,7 +313,10 @@ fn sarg(args: &[JsValue], idx: usize, ctx: &mut Context) -> String {
 }
 
 fn narg(args: &[JsValue], idx: usize, ctx: &mut Context) -> usize {
-    args.get_or_undefined(idx).to_number(ctx).unwrap_or(0.0).max(0.0) as usize
+    args.get_or_undefined(idx)
+        .to_number(ctx)
+        .unwrap_or(0.0)
+        .max(0.0) as usize
 }
 
 fn host_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -289,20 +332,38 @@ fn host_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 fn host_get_by_id(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = sarg(args, 0, ctx);
     let found = with_host(|h| h.dom.get_element_by_id(&id).map(|n| n.0)).flatten();
-    Ok(found.map(|n| JsValue::from(n as i32)).unwrap_or(JsValue::null()))
+    Ok(found
+        .map(|n| JsValue::from(n as i32))
+        .unwrap_or(JsValue::null()))
 }
 
 fn host_get_by_tag(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let tag = sarg(args, 0, ctx);
-    let list = with_host(|h| h.dom.get_elements_by_tag_name(&tag).into_iter().map(|n| n.0 as i32).collect::<Vec<_>>()).unwrap_or_default();
-    let arr = boa_engine::object::builtins::JsArray::from_iter(list.into_iter().map(JsValue::from), ctx);
+    let list = with_host(|h| {
+        h.dom
+            .get_elements_by_tag_name(&tag)
+            .into_iter()
+            .map(|n| n.0 as i32)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let arr =
+        boa_engine::object::builtins::JsArray::from_iter(list.into_iter().map(JsValue::from), ctx);
     Ok(arr.into())
 }
 
 fn host_get_by_class(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let cls = sarg(args, 0, ctx);
-    let list = with_host(|h| h.dom.get_elements_by_class_name(&cls).into_iter().map(|n| n.0 as i32).collect::<Vec<_>>()).unwrap_or_default();
-    let arr = boa_engine::object::builtins::JsArray::from_iter(list.into_iter().map(JsValue::from), ctx);
+    let list = with_host(|h| {
+        h.dom
+            .get_elements_by_class_name(&cls)
+            .into_iter()
+            .map(|n| n.0 as i32)
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let arr =
+        boa_engine::object::builtins::JsArray::from_iter(list.into_iter().map(JsValue::from), ctx);
     Ok(arr.into())
 }
 
@@ -331,7 +392,9 @@ fn host_remove(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let child = NodeId(narg(args, 1, ctx));
     let ok = with_host(|h| {
         let r = h.dom.remove_child(parent, child);
-        if r { h.dom_dirty = true; }
+        if r {
+            h.dom_dirty = true;
+        }
         r
     })
     .unwrap_or(false);
@@ -358,7 +421,11 @@ fn host_set_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     let nid = NodeId(narg(args, 0, ctx));
     let html = sarg(args, 1, ctx);
     with_host(|h| {
-        let existing: Vec<NodeId> = h.dom.node(nid).map(|n| n.children.clone()).unwrap_or_default();
+        let existing: Vec<NodeId> = h
+            .dom
+            .node(nid)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
         for c in existing {
             h.dom.remove_child(nid, c);
         }
@@ -372,8 +439,15 @@ fn host_set_html(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
 fn host_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let nid = NodeId(narg(args, 0, ctx));
     let name = sarg(args, 1, ctx);
-    let val = with_host(|h| h.dom.element(nid).and_then(|e| e.get_attr(&name).map(str::to_string))).flatten();
-    Ok(val.map(|v| JsValue::from(js_string!(v))).unwrap_or(JsValue::null()))
+    let val = with_host(|h| {
+        h.dom
+            .element(nid)
+            .and_then(|e| e.get_attr(&name).map(str::to_string))
+    })
+    .flatten();
+    Ok(val
+        .map(|v| JsValue::from(js_string!(v)))
+        .unwrap_or(JsValue::null()))
 }
 
 fn host_set_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -423,10 +497,15 @@ fn host_storage_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let is_session = args.get_or_undefined(0).to_boolean();
     let k = sarg(args, 1, ctx);
     let v = with_host(|h| {
-        if is_session { h.session_storage.get(&k).cloned() } else { h.local_storage.get(&k).cloned() }
+        if is_session {
+            h.session_storage.get(&k).cloned()
+        } else {
+            h.local_storage.get(&k).cloned()
+        }
     })
     .flatten();
-    Ok(v.map(|s| JsValue::from(js_string!(s))).unwrap_or(JsValue::null()))
+    Ok(v.map(|s| JsValue::from(js_string!(s)))
+        .unwrap_or(JsValue::null()))
 }
 
 fn host_storage_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -434,7 +513,11 @@ fn host_storage_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let k = sarg(args, 1, ctx);
     let v = sarg(args, 2, ctx);
     with_host(|h| {
-        if is_session { h.session_storage.insert(k, v); } else { h.local_storage.insert(k, v); }
+        if is_session {
+            h.session_storage.insert(k, v);
+        } else {
+            h.local_storage.insert(k, v);
+        }
     });
     Ok(JsValue::undefined())
 }
@@ -443,7 +526,11 @@ fn host_storage_del(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let is_session = args.get_or_undefined(0).to_boolean();
     let k = sarg(args, 1, ctx);
     with_host(|h| {
-        if is_session { h.session_storage.remove(&k); } else { h.local_storage.remove(&k); }
+        if is_session {
+            h.session_storage.remove(&k);
+        } else {
+            h.local_storage.remove(&k);
+        }
     });
     Ok(JsValue::undefined())
 }
@@ -451,7 +538,11 @@ fn host_storage_del(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
 fn host_storage_clear(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     let is_session = args.get_or_undefined(0).to_boolean();
     with_host(|h| {
-        if is_session { h.session_storage.clear(); } else { h.local_storage.clear(); }
+        if is_session {
+            h.session_storage.clear();
+        } else {
+            h.local_storage.clear();
+        }
     });
     Ok(JsValue::undefined())
 }
@@ -463,7 +554,12 @@ fn host_timer_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     let id = with_host(|h| {
         let tid = h.next_timer_id;
         h.next_timer_id += 1;
-        h.timers.push_back(ScheduledTask { id: tid, delay_ms, repeat, code });
+        h.timers.push_back(ScheduledTask {
+            id: tid,
+            delay_ms,
+            repeat,
+            code,
+        });
         tid
     })
     .unwrap_or(0);
@@ -512,14 +608,36 @@ fn host_fetch_sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         Some(Ok(resp)) => {
             let body_txt = resp.text_lossy();
             let obj = JsObject::with_object_proto(ctx.intrinsics());
-            let _ = obj.set(js_string!("status"), JsValue::from(resp.status as i32), false, ctx);
-            let _ = obj.set(js_string!("ok"), JsValue::from((200..300).contains(&resp.status)), false, ctx);
-            let _ = obj.set(js_string!("url"), JsValue::from(js_string!(resp.final_url)), false, ctx);
-            let _ = obj.set(js_string!("body"), JsValue::from(js_string!(body_txt)), false, ctx);
+            let _ = obj.set(
+                js_string!("status"),
+                JsValue::from(resp.status as i32),
+                false,
+                ctx,
+            );
+            let _ = obj.set(
+                js_string!("ok"),
+                JsValue::from((200..300).contains(&resp.status)),
+                false,
+                ctx,
+            );
+            let _ = obj.set(
+                js_string!("url"),
+                JsValue::from(js_string!(resp.final_url)),
+                false,
+                ctx,
+            );
+            let _ = obj.set(
+                js_string!("body"),
+                JsValue::from(js_string!(body_txt)),
+                false,
+                ctx,
+            );
             Ok(obj.into())
         }
         Some(Err(e)) => Err(JsNativeError::error().with_message(e).into()),
-        None => Err(JsNativeError::error().with_message("network client unavailable").into()),
+        None => Err(JsNativeError::error()
+            .with_message("network client unavailable")
+            .into()),
     }
 }
 
@@ -562,7 +680,9 @@ fn host_canvas_init(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(h_px)
                 .clamp(1, 2048);
-            h.canvases.entry(req_id).or_insert_with(|| Canvas2D::new(cw, ch));
+            h.canvases
+                .entry(req_id)
+                .or_insert_with(|| Canvas2D::new(cw, ch));
             req_id
         }
     })
@@ -671,7 +791,8 @@ fn host_canvas_get_pixels(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
         } else {
             h.canvases.get(&id)
         };
-        c.map(|cv| cv.get_image_data(x, y, w, h_px)).unwrap_or_default()
+        c.map(|cv| cv.get_image_data(x, y, w, h_px))
+            .unwrap_or_default()
     })
     .unwrap_or_default();
     let arr = JsArray::from_iter(data.into_iter().map(|b| JsValue::from(b as i32)), ctx);
@@ -687,7 +808,10 @@ fn host_canvas_put_pixels(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
     let h_px = narg(args, 5, ctx) as u32;
     let mut bytes = Vec::new();
     if let Some(obj) = args.get_or_undefined(6).as_object() {
-        let len = obj.get(js_string!("length"), ctx)?.to_number(ctx).unwrap_or(0.0) as usize;
+        let len = obj
+            .get(js_string!("length"), ctx)?
+            .to_number(ctx)
+            .unwrap_or(0.0) as usize;
         bytes.reserve(len.min(4 * 512 * 512));
         for i in 0..len.min(4 * 512 * 512) {
             bytes.push(obj.get(i as u32, ctx)?.to_number(ctx).unwrap_or(0.0) as u8);
@@ -744,8 +868,25 @@ const WEB_API_BOOTSTRAP: &str = r#"
       const id = __cairn_canvas_init(false, this.__id, 300, 150);
       return makeCtx2d(id, false);
     }
-    // Honest: WebGL 1/2 and WebGPU are not yet implemented.
+    if (k === 'webgl' || k === 'experimental-webgl') {
+      return g.__cairn_make_webgl(this.__id, false);
+    }
+    if (k === 'webgl2') {
+      return g.__cairn_make_webgl(this.__id, true);
+    }
     return null;
+  };
+  g.__cairn_win_listeners = {};
+  g.addEventListener = function(type, fn) {
+    (g.__cairn_win_listeners[type] = g.__cairn_win_listeners[type] || []).push(fn);
+  };
+  g.removeEventListener = function(type, fn) {
+    const l = g.__cairn_win_listeners[type];
+    if (l) g.__cairn_win_listeners[type] = l.filter(x => x !== fn);
+  };
+  g.__cairn_dispatch_win_event = function(type, ev) {
+    const l = g.__cairn_win_listeners[type] || [];
+    for (const fn of l) fn(ev);
   };
   Element.prototype.addEventListener = function(type, fn) {
     (this.__listeners[type] = this.__listeners[type] || []).push(fn);
@@ -893,7 +1034,8 @@ mod tests {
         let parsed = parse_html(r#"<div id="app">Hello</div>"#);
         let host = HostState::new(parsed.dom, "https://example.com/?k=v", "CairnEngine/0.10.0");
         let mut rt = JsRuntime::new(host).unwrap();
-        rt.eval_script(r#"
+        rt.eval_script(
+            r#"
             const el = document.getElementById('app');
             el.textContent = 'Updated by Boa!';
             el.setAttribute('data-ok', '1');
@@ -902,25 +1044,44 @@ mod tests {
             console.log(u.hostname, u.searchParams.get('k'));
             Promise.resolve().then(() => { el.setAttribute('data-micro', 'yes'); });
             setTimeout(() => { el.setAttribute('data-timer', 'fired'); }, 0);
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let ran = rt.pump_event_loop(8);
         assert!(ran >= 1);
         let h = rt.host.borrow();
         let app = h.dom.get_element_by_id("app").unwrap();
         assert_eq!(h.dom.text_content(app), "Updated by Boa!");
         assert_eq!(h.dom.element(app).unwrap().get_attr("data-ok"), Some("1"));
-        assert_eq!(h.dom.element(app).unwrap().get_attr("data-micro"), Some("yes"));
-        assert_eq!(h.dom.element(app).unwrap().get_attr("data-timer"), Some("fired"));
-        assert_eq!(h.local_storage.get("theme").map(String::as_str), Some("dark"));
+        assert_eq!(
+            h.dom.element(app).unwrap().get_attr("data-micro"),
+            Some("yes")
+        );
+        assert_eq!(
+            h.dom.element(app).unwrap().get_attr("data-timer"),
+            Some("fired")
+        );
+        assert_eq!(
+            h.local_storage.get("theme").map(String::as_str),
+            Some("dark")
+        );
         assert_eq!(h.console_logs[0], "example.com v");
     }
 
     #[test]
     fn es_module_graph_canvas2d_and_wasmi_execute() {
-        let parsed = parse_html(r#"<canvas id="cv" width="32" height="32"></canvas><div id="out"></div>"#);
-        let host = HostState::new(parsed.dom, "https://example.com/app/index.html", "CairnEngine/0.10.0");
+        let parsed =
+            parse_html(r#"<canvas id="cv" width="32" height="32"></canvas><div id="out"></div>"#);
+        let host = HostState::new(
+            parsed.dom,
+            "https://example.com/app/index.html",
+            "CairnEngine/0.10.0",
+        );
         let mut rt = JsRuntime::new(host).unwrap();
-        rt.register_module("https://example.com/app/math.js", "export const add = (a, b) => a + b;");
+        rt.register_module(
+            "https://example.com/app/math.js",
+            "export const add = (a, b) => a + b;",
+        );
         rt.eval_module(
             "https://example.com/app/main.js",
             r#"
@@ -930,7 +1091,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            rt.host.borrow().dom.text_content(rt.host.borrow().dom.get_element_by_id("out").unwrap()),
+            rt.host
+                .borrow()
+                .dom
+                .text_content(rt.host.borrow().dom.get_element_by_id("out").unwrap()),
             "42:https://example.com/app/main.js"
         );
 
@@ -947,14 +1111,26 @@ mod tests {
             const ctx = cv.getContext('2d');
             ctx.fillStyle = '#34d399';
             ctx.fillRect(0, 0, 16, 16);
-            console.log('gl=' + cv.getContext('webgl'));
+            const gl = cv.getContext('webgl2');
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            console.log('gl=' + gl.getParameter(gl.RENDERER));
+            console.log('gpuFmt=' + navigator.gpu.getPreferredCanvasFormat());
+            window.addEventListener('keydown', e => console.log('key=' + e.key));
             "#
         ))
         .unwrap();
+        rt.dispatch_key_event("w", "KeyW", true);
         let h = rt.host.borrow();
         assert!(h.console_logs.iter().any(|l| l == "valid=true"));
         assert!(h.console_logs.iter().any(|l| l == "wasm=42"));
-        assert!(h.console_logs.iter().any(|l| l == "gl=null"));
+        assert!(
+            h.console_logs
+                .iter()
+                .any(|l| l.contains("CairnEngine WebGL-Subset"))
+        );
+        assert!(h.console_logs.iter().any(|l| l == "gpuFmt=rgba8unorm"));
+        assert!(h.console_logs.iter().any(|l| l == "key=w"));
         let cv_id = h.dom.get_element_by_id("cv").unwrap().0;
         let cv = h.canvases.get(&cv_id).expect("canvas buffer created");
         assert!(cv.rgba_bytes()[1] > 180);

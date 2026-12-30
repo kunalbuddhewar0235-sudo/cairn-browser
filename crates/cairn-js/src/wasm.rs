@@ -9,7 +9,9 @@ use std::collections::HashMap;
 
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
-use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string};
+use boa_engine::{
+    Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string,
+};
 use wasmi::{Engine, Extern, F32, F64, Instance, Linker, Memory, Module, Store, Val};
 
 struct StoredInstance {
@@ -43,10 +45,7 @@ fn read_bytes_arg(arg: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
             .with_message("WebAssembly expects a byte array or Uint8Array")
             .into());
     };
-    let len = obj
-        .get(js_string!("length"), ctx)?
-        .to_number(ctx)?
-        .max(0.0) as usize;
+    let len = obj.get(js_string!("length"), ctx)?.to_number(ctx)?.max(0.0) as usize;
     if len > 16 * 1024 * 1024 {
         return Err(JsNativeError::range()
             .with_message("WebAssembly binary exceeded 16 MiB limit")
@@ -119,14 +118,16 @@ fn host_wasm_instantiate_mod(
             reg.memories.insert(mh, (iid, m));
             mem_handles.push((name, mh));
         }
-        reg.instances.insert(iid, StoredInstance { store, instance });
+        reg.instances
+            .insert(iid, StoredInstance { store, instance });
         Ok((iid, funcs, mem_handles))
     });
     match info {
         Ok((iid, funcs, mems)) => {
             let out = JsObject::with_object_proto(ctx.intrinsics());
             let _ = out.set(js_string!("handle"), JsValue::from(iid as i32), false, ctx);
-            let f_arr = JsArray::from_iter(funcs.into_iter().map(|s| JsValue::from(js_string!(s))), ctx);
+            let f_arr =
+                JsArray::from_iter(funcs.into_iter().map(|s| JsValue::from(js_string!(s))), ctx);
             let _ = out.set(js_string!("funcs"), f_arr, false, ctx);
             let m_obj = JsObject::with_object_proto(ctx.intrinsics());
             for (name, mh) in mems {
@@ -148,7 +149,10 @@ fn host_wasm_call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     let call_args_js = args.get_or_undefined(2);
     let mut raw_nums = Vec::new();
     if let Some(arr) = call_args_js.as_object() {
-        let len = arr.get(js_string!("length"), ctx)?.to_number(ctx).unwrap_or(0.0) as usize;
+        let len = arr
+            .get(js_string!("length"), ctx)?
+            .to_number(ctx)
+            .unwrap_or(0.0) as usize;
         for i in 0..len {
             raw_nums.push(arr.get(i as u32, ctx)?.to_number(ctx).unwrap_or(0.0));
         }
@@ -209,8 +213,16 @@ fn host_wasm_mem_size(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
 
 fn host_wasm_mem_read(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let mh = args.get_or_undefined(0).to_number(ctx).unwrap_or(0.0) as u32;
-    let offset = args.get_or_undefined(1).to_number(ctx).unwrap_or(0.0).max(0.0) as usize;
-    let len = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0).max(0.0) as usize;
+    let offset = args
+        .get_or_undefined(1)
+        .to_number(ctx)
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    let len = args
+        .get_or_undefined(2)
+        .to_number(ctx)
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
     let slice = WASM_REG.with(|r| {
         let reg = r.borrow();
         let &(iid, mem) = reg.memories.get(&mh)?;
@@ -220,7 +232,10 @@ fn host_wasm_mem_read(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         Some(data.get(offset..end)?.to_vec())
     });
     let arr = JsArray::from_iter(
-        slice.unwrap_or_default().into_iter().map(|b| JsValue::from(b as i32)),
+        slice
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| JsValue::from(b as i32)),
         ctx,
     );
     Ok(arr.into())

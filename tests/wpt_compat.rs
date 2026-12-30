@@ -45,7 +45,10 @@ fn wpt_html5_error_recovery_entities_and_duplicate_attrs() {
     assert!(parsed.dom.head().is_some());
     assert!(parsed.dom.body().is_some());
     let p1 = parsed.dom.get_element_by_id("p1").unwrap();
-    assert_eq!(parsed.dom.element(p1).unwrap().get_attr("class"), Some("first"));
+    assert_eq!(
+        parsed.dom.element(p1).unwrap().get_attr("class"),
+        Some("first")
+    );
     assert_eq!(parsed.scripts.len(), 1);
     assert!(parsed.scripts[0].inline_code.contains("1 < 2 && 3 > 1"));
 }
@@ -170,7 +173,11 @@ fn wpt_layout_flexbox_and_grid_dimensions() {
 #[test]
 fn wpt_js_dom_promises_storage_url_formdata_and_messagechannel() {
     let parsed = parse_html(r#"<div id="root"></div>"#);
-    let host = HostState::new(parsed.dom, "https://wpt.local/path?a=1&b=2", user_agent(false));
+    let host = HostState::new(
+        parsed.dom,
+        "https://wpt.local/path?a=1&b=2",
+        user_agent(false),
+    );
     let mut rt = JsRuntime::new(host).unwrap();
     rt.eval_script(
         r#"
@@ -194,7 +201,10 @@ fn wpt_js_dom_promises_storage_url_formdata_and_messagechannel() {
     let h = rt.host.borrow();
     let root = h.dom.get_element_by_id("root").unwrap();
     assert_eq!(h.dom.text_content(root), "dynamic");
-    assert_eq!(h.dom.element(root).unwrap().get_attr("data-msg"), Some("val"));
+    assert_eq!(
+        h.dom.element(root).unwrap().get_attr("data-msg"),
+        Some("val")
+    );
     assert_eq!(h.dom.element(root).unwrap().get_attr("data-p"), Some("ok"));
     assert_eq!(h.dom.element(root).unwrap().get_attr("data-t"), Some("1"));
     assert_eq!(h.session_storage.get("b").map(String::as_str), Some("2"));
@@ -213,27 +223,48 @@ fn wpt_networking_cookies_cors_csp_chunked_gzip_cache_and_ws() {
     let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz_enc.write_all(b"wpt-gzip-body").unwrap();
     let gz = gz_enc.finish().unwrap();
-    assert_eq!(decompress_body(&gz, "gzip", 4096).unwrap(), b"wpt-gzip-body");
+    assert_eq!(
+        decompress_body(&gz, "gzip", 4096).unwrap(),
+        b"wpt-gzip-body"
+    );
 
     // Cookies: Secure/HttpOnly/SameSite/3rd-party.
     let mut jar = CookieJar::new(true, false);
     let u = ParsedUrl::parse("https://site.example/app").unwrap();
     assert!(jar.store_set_cookie(&u, "auth=1; Secure; HttpOnly; SameSite=Strict", false));
     assert!(!jar.store_set_cookie(&u, "trk=9; Secure; SameSite=None", true));
-    let js_view = jar.cookie_header_for_request(&u, true, false, true).unwrap_or_default();
+    let js_view = jar
+        .cookie_header_for_request(&u, true, false, true)
+        .unwrap_or_default();
     assert!(!js_view.contains("auth="));
 
     // CORS / CSP / Mixed Content / ReferrerPolicy.
     let http_sub = ParsedUrl::parse("http://insecure.example/x.js").unwrap();
     assert!(is_mixed_content(&u, &http_sub));
-    assert!(ReferrerPolicy::StrictOriginWhenCrossOrigin.header_value(&u, &http_sub).is_none());
+    assert!(
+        ReferrerPolicy::StrictOriginWhenCrossOrigin
+            .header_value(&u, &http_sub)
+            .is_none()
+    );
     let csp = CspPolicy::parse("default-src 'self'");
     assert!(!csp.allows_inline_script());
-    assert!(validate_cors_response("https://site.example", true, &[("Access-Control-Allow-Origin".into(), "*".into())]).is_err());
+    assert!(
+        validate_cors_response(
+            "https://site.example",
+            true,
+            &[("Access-Control-Allow-Origin".into(), "*".into())]
+        )
+        .is_err()
+    );
 
     // Cache & WebSocket.
     let mut cache = HttpCache::new(64 * 1024);
-    cache.store("https://site.example/", 200, &[("Cache-Control".into(), "max-age=120".into())], b"cached");
+    cache.store(
+        "https://site.example/",
+        200,
+        &[("Cache-Control".into(), "max-age=120".into())],
+        b"cached",
+    );
     assert!(cache.get_fresh("https://site.example/").is_some());
     let frame = encode_client_frame(WsOpcode::Text, b"hello-ws", [4, 3, 2, 1]);
     let (decoded, used) = decode_frame(&frame).unwrap();
@@ -262,7 +293,10 @@ fn wpt_graphics_media_and_honest_compat_guarantees() {
     media.play();
     media.advance(2.0);
     assert_eq!(media.active_subtitle(), Some("Line 1"));
-    assert_eq!(can_play_type("video/mp4; widevine"), CodecSupport::UnsupportedDrm);
+    assert_eq!(
+        can_play_type("video/mp4; widevine"),
+        CodecSupport::UnsupportedDrm
+    );
     let mut sb = SourceBuffer::new("video/webm", 8);
     sb.append(0, vec![1; 5]);
     sb.append(1000, vec![2; 5]);
@@ -273,11 +307,23 @@ fn wpt_graphics_media_and_honest_compat_guarantees() {
     assert!(ua.contains("CairnEngine"));
     assert!(!ua.to_ascii_lowercase().contains("chrome/"));
     assert!(!ua.to_ascii_lowercase().contains("applewebkit/"));
-    assert!(client_hints(true).iter().any(|(k, v)| *k == "Sec-CH-UA" && v.contains("CairnEngine")));
+    assert!(
+        client_hints(true)
+            .iter()
+            .any(|(k, v)| *k == "Sec-CH-UA" && v.contains("CairnEngine"))
+    );
 
     let mut diag = SiteDiagnosticLog::new();
-    diag.record("video.example", CompatCategory::ProprietaryRequirement, "widevine", "DRM unsupported");
-    assert!(diag.summary_for("video.example").contains("proprietary_requirement=1"));
+    diag.record(
+        "video.example",
+        CompatCategory::ProprietaryRequirement,
+        "widevine",
+        "DRM unsupported",
+    );
+    assert!(
+        diag.summary_for("video.example")
+            .contains("proprietary_requirement=1")
+    );
 
     // Unified engine pipeline sanity check.
     let mut engine = CairnPageEngine::new(false, true, false);

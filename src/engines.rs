@@ -47,15 +47,69 @@ impl SearchEngineRegistry {
     pub fn with_defaults() -> Self {
         let builtins = [
             ("cairn", "Cairn Search", "cairn", "", true),
-            ("duckduckgo", "DuckDuckGo", "ddg", "https://duckduckgo.com/?q={query}", false),
-            ("brave", "Brave Search", "br", "https://search.brave.com/search?q={query}", false),
-            ("startpage", "Startpage", "sp", "https://www.startpage.com/sp/search?query={query}", false),
-            ("wikipedia", "Wikipedia", "w", "https://en.wikipedia.org/wiki/Special:Search?search={query}", false),
-            ("github", "GitHub", "gh", "https://github.com/search?q={query}", false),
-            ("google", "Google", "g", "https://www.google.com/search?q={query}", false),
-            ("kagi", "Kagi", "k", "https://kagi.com/search?q={query}", false),
-            ("bing", "Bing", "b", "https://www.bing.com/search?q={query}", false),
-            ("mojeek", "Mojeek", "mj", "https://www.mojeek.com/search?q={query}", false),
+            (
+                "duckduckgo",
+                "DuckDuckGo",
+                "ddg",
+                "https://duckduckgo.com/?q={query}",
+                false,
+            ),
+            (
+                "brave",
+                "Brave Search",
+                "br",
+                "https://search.brave.com/search?q={query}",
+                false,
+            ),
+            (
+                "startpage",
+                "Startpage",
+                "sp",
+                "https://www.startpage.com/sp/search?query={query}",
+                false,
+            ),
+            (
+                "wikipedia",
+                "Wikipedia",
+                "w",
+                "https://en.wikipedia.org/wiki/Special:Search?search={query}",
+                false,
+            ),
+            (
+                "github",
+                "GitHub",
+                "gh",
+                "https://github.com/search?q={query}",
+                false,
+            ),
+            (
+                "google",
+                "Google",
+                "g",
+                "https://www.google.com/search?q={query}",
+                false,
+            ),
+            (
+                "kagi",
+                "Kagi",
+                "k",
+                "https://kagi.com/search?q={query}",
+                false,
+            ),
+            (
+                "bing",
+                "Bing",
+                "b",
+                "https://www.bing.com/search?q={query}",
+                false,
+            ),
+            (
+                "mojeek",
+                "Mojeek",
+                "mj",
+                "https://www.mojeek.com/search?q={query}",
+                false,
+            ),
         ];
         Self {
             default_id: "cairn".to_string(),
@@ -97,16 +151,17 @@ impl SearchEngineRegistry {
         raw_template: &str,
     ) -> Result<SearchEngineEntry, String> {
         let clean_name = name.trim();
-        let clean_bang = bang
-            .trim()
-            .trim_start_matches('!')
-            .to_ascii_lowercase();
+        let clean_bang = bang.trim().trim_start_matches('!').to_ascii_lowercase();
         let mut tpl = raw_template.trim().to_string();
 
         if clean_name.is_empty() {
             return Err("engine name must not be empty".to_string());
         }
-        if clean_bang.is_empty() || !clean_bang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if clean_bang.is_empty()
+            || !clean_bang
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err("bang keyword must be alphanumeric (e.g. 'so', 'yt', 'mdn')".to_string());
         }
         if !tpl.contains("{query}") {
@@ -118,7 +173,9 @@ impl SearchEngineRegistry {
         let sample = tpl.replace("{query}", "test");
         let safety = inspect_url_safety(&sample);
         if !safety.safe_to_open {
-            return Err(safety.warning.unwrap_or_else(|| "unsafe URL template".to_string()));
+            return Err(safety
+                .warning
+                .unwrap_or_else(|| "unsafe URL template".to_string()));
         }
 
         let id = format!("custom-{clean_bang}");
@@ -226,7 +283,9 @@ pub fn percent_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for b in input.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -242,7 +301,11 @@ mod tests {
     fn add_switch_and_resolve_bangs() {
         let mut reg = SearchEngineRegistry::with_defaults();
         let custom = reg
-            .add_custom("MDN Docs", "mdn", "https://developer.mozilla.org/en-US/search?q={query}")
+            .add_custom(
+                "MDN Docs",
+                "mdn",
+                "https://developer.mozilla.org/en-US/search?q={query}",
+            )
             .unwrap();
         assert_eq!(custom.bang, "mdn");
 
@@ -254,7 +317,10 @@ mod tests {
             Some("https://developer.mozilla.org/en-US/search?q=canvas+2d")
         );
 
-        assert!(reg.add_custom("Bad", "bad", "javascript:alert({query})").is_err());
+        assert!(
+            reg.add_custom("Bad", "bad", "javascript:alert({query})")
+                .is_err()
+        );
         assert!(reg.set_default("duckduckgo"));
         assert_eq!(reg.active().id, "duckduckgo");
         assert!(reg.remove_custom("custom-mdn"));

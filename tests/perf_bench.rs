@@ -15,7 +15,9 @@ fn bench_cairn_browser_render_and_adblock() {
         rules.push_str(&format!("||adnet{i}.example.invalid^\n"));
     }
     for i in 0..1_000 {
-        rules.push_str(&format!("||tracker{i}.invalid/collect/v{i}.js$third-party\n"));
+        rules.push_str(&format!(
+            "||tracker{i}.invalid/collect/v{i}.js$third-party\n"
+        ));
     }
     let mut ab = AdBlockEngine::new();
     let t_ab_comp = Instant::now();
@@ -52,7 +54,16 @@ fn bench_cairn_browser_render_and_adblock() {
 
     let mut page = CairnPageEngine::new(true, true, false);
     let t_load = Instant::now();
-    let res = page.load_html("https://bench.local/", &html, 720, 1280, 2.0, true, false, |_, _| true);
+    let res = page.load_html(
+        "https://bench.local/",
+        &html,
+        720,
+        1280,
+        2.0,
+        true,
+        false,
+        |_, _| true,
+    );
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(res.width, 720);
 

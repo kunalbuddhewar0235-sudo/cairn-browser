@@ -161,7 +161,9 @@ pub fn decode_wav_pcm(bytes: &[u8]) -> Result<DecodedAudio, String> {
     let (audio_fmt, channels, sample_rate, bps) =
         fmt.ok_or_else(|| "WAV missing fmt chunk".to_string())?;
     if audio_fmt != 1 {
-        return Err(format!("unsupported WAV encoding format {audio_fmt} (expected PCM=1)"));
+        return Err(format!(
+            "unsupported WAV encoding format {audio_fmt} (expected PCM=1)"
+        ));
     }
     if channels == 0 || sample_rate == 0 {
         return Err("invalid WAV channel count or sample rate".to_string());
@@ -175,7 +177,11 @@ pub fn decode_wav_pcm(bytes: &[u8]) -> Result<DecodedAudio, String> {
             .iter()
             .map(|&pair| i16::from_le_bytes(pair) as f32 / 32768.0)
             .collect(),
-        _ => return Err(format!("unsupported WAV bit depth {bps} (supported: 8, 16)")),
+        _ => {
+            return Err(format!(
+                "unsupported WAV bit depth {bps} (supported: 8, 16)"
+            ));
+        }
     };
     Ok(DecodedAudio {
         sample_rate,
@@ -293,7 +299,93 @@ pub enum CodecSupport {
     UnsupportedDrm,
 }
 
-/// Honest media MIME support query (never claims DRM or unlinked codec playback works).
+/// Pure-Rust multi-codec audio decoder powered by `symphonia` 0.6.1
+/// (MP3, AAC-LC, FLAC, ALAC, Ogg/Vorbis, ADPCM, PCM, WAV, ISOMP4/M4A, MKV/WebM).
+pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedAudio, String> {
+    use std::io::Cursor;
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::errors::Error as SymError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::default::{get_codecs, get_probe};
+
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint {
+        hint.with_extension(ext);
+    }
+    let mut format = get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| format!("media probe failed: {e}"))?;
+    let track = format
+        .default_track(symphonia::core::formats::TrackType::Audio)
+        .ok_or_else(|| "no audio track found".to_string())?;
+    let track_id = track.id;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|cp| cp.audio())
+        .ok_or_else(|| "missing audio codec parameters".to_string())?
+        .clone();
+    let sample_rate = params.sample_rate.unwrap_or(0);
+    let channels = params
+        .channels
+        .as_ref()
+        .map(|c| c.count() as u16)
+        .unwrap_or(1);
+
+    let mut decoder = get_codecs()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|e| format!("unsupported audio codec: {e}"))?;
+
+    let mut samples: Vec<f32> = Vec::new();
+    const MAX_SAMPLES: usize = 48_000 * 2 * 60; // Cap decoded buffer at ~60s stereo.
+    loop {
+        let pkt = match format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(SymError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => break,
+        };
+        if pkt.track_id != track_id {
+            continue;
+        }
+        if let Ok(decoded) = decoder.decode(&pkt) {
+            let frames = decoded.frames();
+            let ch = decoded.spec().channels().count();
+            let needed = frames * ch;
+            let start = samples.len();
+            samples.resize(start + needed, 0.0);
+            decoded.copy_to_slice_interleaved(&mut samples[start..]);
+            if samples.len() >= MAX_SAMPLES {
+                samples.truncate(MAX_SAMPLES);
+                break;
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Err("decoded audio buffer was empty".to_string());
+    }
+    Ok(DecodedAudio {
+        sample_rate,
+        channels,
+        bits_per_sample: 32,
+        samples,
+    })
+}
+
+/// Honest media MIME support query (never claims DRM or unlinked video codec playback works).
 pub fn can_play_type(mime: &str) -> CodecSupport {
     let low = mime.to_ascii_lowercase();
     if low.contains("widevine")
@@ -303,7 +395,18 @@ pub fn can_play_type(mime: &str) -> CodecSupport {
     {
         return CodecSupport::UnsupportedDrm;
     }
-    if low.contains("audio/wav") || low.contains("audio/wave") || low.contains("audio/x-wav") {
+    if low.contains("audio/wav")
+        || low.contains("audio/wave")
+        || low.contains("audio/x-wav")
+        || low.contains("audio/mpeg")
+        || low.contains("audio/mp3")
+        || low.contains("audio/flac")
+        || low.contains("audio/ogg")
+        || low.contains("audio/vorbis")
+        || low.contains("audio/mp4")
+        || low.contains("audio/aac")
+        || low.contains("audio/alac")
+    {
         return CodecSupport::SupportedSoftwarePcm;
     }
     CodecSupport::PendingNativeDecoder
@@ -371,8 +474,29 @@ mod tests {
         assert_eq!(decoded.samples.len(), 4);
         assert!((decoded.samples[1] - 0.5).abs() < 0.001);
         assert!((decoded.samples[2] + 0.5).abs() < 0.001);
-        assert_eq!(detect_container(b"\x00\x00\x00\x18ftypisom"), ContainerFormat::Mp4);
-        assert_eq!(detect_container(&[0x1a, 0x45, 0xdf, 0xa3]), ContainerFormat::WebM);
+        let decoded_sym = decode_audio_bytes(&wav, Some("wav")).unwrap();
+        assert_eq!(decoded_sym.sample_rate, 8000);
+        assert_eq!(decoded_sym.samples.len(), 4);
+        assert_eq!(
+            can_play_type("audio/mpeg"),
+            CodecSupport::SupportedSoftwarePcm
+        );
+        assert_eq!(
+            can_play_type("audio/flac"),
+            CodecSupport::SupportedSoftwarePcm
+        );
+        assert_eq!(
+            can_play_type("audio/ogg"),
+            CodecSupport::SupportedSoftwarePcm
+        );
+        assert_eq!(
+            detect_container(b"\x00\x00\x00\x18ftypisom"),
+            ContainerFormat::Mp4
+        );
+        assert_eq!(
+            detect_container(&[0x1a, 0x45, 0xdf, 0xa3]),
+            ContainerFormat::WebM
+        );
         assert_eq!(detect_container(b"OggS\x00"), ContainerFormat::Ogg);
     }
 }

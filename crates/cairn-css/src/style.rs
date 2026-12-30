@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use cairn_dom::{DomDocument, NodeData, NodeId};
 
-use crate::parser::{parse_inline_style, parse_stylesheet, Stylesheet};
-use crate::selector::{matches_selector, parse_selector_list, Specificity};
+use crate::parser::{Stylesheet, parse_inline_style, parse_stylesheet};
+use crate::selector::{Specificity, matches_selector, parse_selector_list};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -17,10 +17,30 @@ pub struct Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Self = Self { r: 0, g: 0, b: 0, a: 0 };
-    pub const BLACK: Self = Self { r: 0, g: 0, b: 0, a: 255 };
-    pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
-    pub const LINK_BLUE: Self = Self { r: 96, g: 165, b: 250, a: 255 };
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    pub const LINK_BLUE: Self = Self {
+        r: 96,
+        g: 165,
+        b: 250,
+        a: 255,
+    };
 
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
@@ -319,8 +339,16 @@ pub fn compute_styles(
     let ua = user_agent_stylesheet(dark_mode);
     let mut map: StyleMap = HashMap::new();
     let root_style = ComputedStyle {
-        color: if dark_mode { Color::WHITE } else { Color::BLACK },
-        background_color: if dark_mode { Color::BLACK } else { Color::WHITE },
+        color: if dark_mode {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        },
+        background_color: if dark_mode {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        },
         ..ComputedStyle::default()
     };
     let mut stack: Vec<(NodeId, ComputedStyle)> = Vec::new();
@@ -340,9 +368,13 @@ pub fn compute_styles(
         let mut after_decls: Vec<MatchedDecl> = Vec::new();
         let mut order = 0usize;
 
-        for (origin, sheet) in std::iter::once((0u8, &ua)).chain(author_sheets.iter().map(|s| (1u8, s))) {
+        for (origin, sheet) in
+            std::iter::once((0u8, &ua)).chain(author_sheets.iter().map(|s| (1u8, s)))
+        {
             for rule in &sheet.rules {
-                if let Some(mq) = &rule.media && !mq.matches(viewport_w, viewport_h, dark_mode) {
+                if let Some(mq) = &rule.media
+                    && !mq.matches(viewport_w, viewport_h, dark_mode)
+                {
                     continue;
                 }
                 for raw_sel in &rule.selectors {
@@ -378,7 +410,11 @@ pub fn compute_styles(
                 matched.push(MatchedDecl {
                     important: d.important,
                     origin: 2,
-                    spec: Specificity { ids: 9999, classes: 0, types: 0 },
+                    spec: Specificity {
+                        ids: 9999,
+                        classes: 0,
+                        types: 0,
+                    },
                     order,
                     name: d.name,
                     value: d.value,
@@ -411,12 +447,14 @@ pub fn compute_styles(
         }
         for m in before_decls {
             if m.name == "content" {
-                style.content_before = Some(m.value.trim_matches(|c| c == '"' || c == '\'').to_string());
+                style.content_before =
+                    Some(m.value.trim_matches(|c| c == '"' || c == '\'').to_string());
             }
         }
         for m in after_decls {
             if m.name == "content" {
-                style.content_after = Some(m.value.trim_matches(|c| c == '"' || c == '\'').to_string());
+                style.content_after =
+                    Some(m.value.trim_matches(|c| c == '"' || c == '\'').to_string());
             }
         }
 
@@ -476,7 +514,11 @@ fn resolve_vars(value: &str, props: &HashMap<String, String>, depth: u8) -> Stri
         } else if let Some(fb) = fallback {
             out.push_str(&resolve_vars(fb, props, depth + 1));
         }
-        rest = if end < after.len() { &after[end + 1..] } else { "" };
+        rest = if end < after.len() {
+            &after[end + 1..]
+        } else {
+            ""
+        };
     }
     out.push_str(rest);
     out
@@ -532,7 +574,12 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, val: &str, parent_fo
             } else {
                 for tok in low.split_whitespace() {
                     if let Some(w) = parse_px(tok, style.font_size) {
-                        style.border_width = EdgeSizes { top: w, right: w, bottom: w, left: w };
+                        style.border_width = EdgeSizes {
+                            top: w,
+                            right: w,
+                            bottom: w,
+                            left: w,
+                        };
                     } else if let Some(c) = parse_color(tok) {
                         style.border_color = c;
                     }
@@ -554,7 +601,8 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, val: &str, parent_fo
             }
         }
         "border-radius" => {
-            if let Some(r) = parse_px(low.split_whitespace().next().unwrap_or(""), style.font_size) {
+            if let Some(r) = parse_px(low.split_whitespace().next().unwrap_or(""), style.font_size)
+            {
                 style.border_radius = r.max(0.0);
             }
         }
@@ -624,7 +672,11 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, val: &str, parent_fo
             };
         }
         "flex-wrap" => {
-            style.flex_wrap = if low.starts_with("wrap") { FlexWrap::Wrap } else { FlexWrap::NoWrap };
+            style.flex_wrap = if low.starts_with("wrap") {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            };
         }
         "justify-content" => {
             style.justify_content = match low.as_str() {
@@ -654,7 +706,8 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, val: &str, parent_fo
             }
         }
         "gap" | "row-gap" | "column-gap" => {
-            if let Some(g) = parse_px(low.split_whitespace().next().unwrap_or(""), style.font_size) {
+            if let Some(g) = parse_px(low.split_whitespace().next().unwrap_or(""), style.font_size)
+            {
                 style.gap = g.max(0.0);
             }
         }
@@ -705,7 +758,9 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, val: &str, parent_fo
 }
 
 fn expand_grid_tracks(raw: &str) -> Vec<String> {
-    if let Some(rest) = raw.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')'))
+    if let Some(rest) = raw
+        .strip_prefix("repeat(")
+        .and_then(|s| s.strip_suffix(')'))
         && let Some((cnt_s, track_s)) = rest.split_once(',')
         && let Ok(cnt) = cnt_s.trim().parse::<usize>()
     {
@@ -723,20 +778,46 @@ fn parse_transform(raw: &str, font_size: f32) -> Transform2D {
         let Some(close) = after.find(')') else { break };
         let args: Vec<&str> = after[..close].split(',').map(str::trim).collect();
         match fn_name {
-            "translatex" => t.translate_x += args.first().and_then(|a| parse_px(a, font_size)).unwrap_or(0.0),
-            "translatey" => t.translate_y += args.first().and_then(|a| parse_px(a, font_size)).unwrap_or(0.0),
+            "translatex" => {
+                t.translate_x += args
+                    .first()
+                    .and_then(|a| parse_px(a, font_size))
+                    .unwrap_or(0.0)
+            }
+            "translatey" => {
+                t.translate_y += args
+                    .first()
+                    .and_then(|a| parse_px(a, font_size))
+                    .unwrap_or(0.0)
+            }
             "translate" | "translate3d" => {
-                t.translate_x += args.first().and_then(|a| parse_px(a, font_size)).unwrap_or(0.0);
-                t.translate_y += args.get(1).and_then(|a| parse_px(a, font_size)).unwrap_or(0.0);
+                t.translate_x += args
+                    .first()
+                    .and_then(|a| parse_px(a, font_size))
+                    .unwrap_or(0.0);
+                t.translate_y += args
+                    .get(1)
+                    .and_then(|a| parse_px(a, font_size))
+                    .unwrap_or(0.0);
             }
             "scale" => {
-                let sx = args.first().and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0);
-                let sy = args.get(1).and_then(|a| a.parse::<f32>().ok()).unwrap_or(sx);
+                let sx = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .unwrap_or(1.0);
+                let sy = args
+                    .get(1)
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .unwrap_or(sx);
                 t.scale_x *= sx;
                 t.scale_y *= sy;
             }
             "rotate" => {
-                if let Some(deg) = args.first().and_then(|a| a.strip_suffix("deg")).and_then(|v| v.parse::<f32>().ok()) {
+                if let Some(deg) = args
+                    .first()
+                    .and_then(|a| a.strip_suffix("deg"))
+                    .and_then(|v| v.parse::<f32>().ok())
+                {
                     t.rotate_deg += deg;
                 }
             }
@@ -766,7 +847,11 @@ pub fn parse_length(raw: &str, font_size: f32) -> Length {
         return Length::Zero;
     }
     if let Some(p) = s.strip_suffix('%') {
-        return p.trim().parse().map(Length::Percent).unwrap_or(Length::Auto);
+        return p
+            .trim()
+            .parse()
+            .map(Length::Percent)
+            .unwrap_or(Length::Auto);
     }
     if let Some(v) = s.strip_suffix("vw") {
         return v.trim().parse().map(Length::Vw).unwrap_or(Length::Auto);
@@ -774,7 +859,9 @@ pub fn parse_length(raw: &str, font_size: f32) -> Length {
     if let Some(v) = s.strip_suffix("vh") {
         return v.trim().parse().map(Length::Vh).unwrap_or(Length::Auto);
     }
-    parse_px(&s, font_size).map(Length::Px).unwrap_or(Length::Auto)
+    parse_px(&s, font_size)
+        .map(Length::Px)
+        .unwrap_or(Length::Auto)
 }
 
 fn parse_px(raw: &str, font_size: f32) -> Option<f32> {
@@ -801,10 +888,30 @@ fn parse_edges(raw: &str, font_size: f32) -> EdgeSizes {
         .filter_map(|t| parse_px(t, font_size))
         .collect();
     match vals.as_slice() {
-        [a] => EdgeSizes { top: *a, right: *a, bottom: *a, left: *a },
-        [v, h] => EdgeSizes { top: *v, right: *h, bottom: *v, left: *h },
-        [t, h, b] => EdgeSizes { top: *t, right: *h, bottom: *b, left: *h },
-        [t, r, b, l, ..] => EdgeSizes { top: *t, right: *r, bottom: *b, left: *l },
+        [a] => EdgeSizes {
+            top: *a,
+            right: *a,
+            bottom: *a,
+            left: *a,
+        },
+        [v, h] => EdgeSizes {
+            top: *v,
+            right: *h,
+            bottom: *v,
+            left: *h,
+        },
+        [t, h, b] => EdgeSizes {
+            top: *t,
+            right: *h,
+            bottom: *b,
+            left: *h,
+        },
+        [t, r, b, l, ..] => EdgeSizes {
+            top: *t,
+            right: *r,
+            bottom: *b,
+            left: *l,
+        },
         _ => EdgeSizes::default(),
     }
 }
@@ -840,7 +947,11 @@ pub fn parse_color(raw: &str) -> Option<Color> {
         .or_else(|| s.strip_prefix("rgb("))
         .and_then(|x| x.strip_suffix(')'))
     {
-        let parts: Vec<&str> = inner.split([',', '/']).map(str::trim).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = inner
+            .split([',', '/'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
         if parts.len() >= 3 {
             let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) as u8;
             let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) as u8;
@@ -898,7 +1009,9 @@ mod tests {
 
     #[test]
     fn flex_grid_transforms_and_pseudo_selectors_parse() {
-        let parsed = parse_html(r#"<div class="box"><span class="item">1</span><span class="item">2</span></div>"#);
+        let parsed = parse_html(
+            r#"<div class="box"><span class="item">1</span><span class="item">2</span></div>"#,
+        );
         let css = r#"
             .box { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; transform: translate3d(10px, 4px, 0) scale(1.2); }
             .item:last-child { color: rgb(255, 0, 128); }
@@ -914,6 +1027,9 @@ mod tests {
         assert_eq!(bs.transform.translate_x, 10.0);
         assert_eq!(bs.content_before.as_deref(), Some("★"));
         let items = parsed.dom.get_elements_by_class_name("item");
-        assert_eq!(styles.get(&items[1]).unwrap().color, Color::rgba(255, 0, 128, 255));
+        assert_eq!(
+            styles.get(&items[1]).unwrap().color,
+            Color::rgba(255, 0, 128, 255)
+        );
     }
 }

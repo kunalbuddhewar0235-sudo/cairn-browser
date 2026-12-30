@@ -26,7 +26,12 @@ pub struct DomEvent {
 }
 
 impl DomEvent {
-    pub fn new(event_type: impl Into<String>, target: NodeId, bubbles: bool, cancelable: bool) -> Self {
+    pub fn new(
+        event_type: impl Into<String>,
+        target: NodeId,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Self {
         Self {
             event_type: event_type.into(),
             target,
@@ -112,7 +117,13 @@ impl EventRegistry {
         id
     }
 
-    pub fn remove_event_listener(&mut self, target: NodeId, event_type: &str, capture: bool, callback_id: u64) -> bool {
+    pub fn remove_event_listener(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        capture: bool,
+        callback_id: u64,
+    ) -> bool {
         let before = self.listeners.len();
         self.listeners.retain(|l| {
             !(l.target == target
@@ -129,7 +140,12 @@ impl EventRegistry {
         before != self.listeners.len()
     }
 
-    pub fn listeners_for(&self, target: NodeId, event_type: &str, capture: bool) -> Vec<EventListener> {
+    pub fn listeners_for(
+        &self,
+        target: NodeId,
+        event_type: &str,
+        capture: bool,
+    ) -> Vec<EventListener> {
         self.listeners
             .iter()
             .filter(|l| l.target == target && l.event_type == event_type && l.capture == capture)

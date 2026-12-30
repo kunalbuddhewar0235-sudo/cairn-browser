@@ -67,7 +67,9 @@ impl SimpleSelector {
                 s.classes += 1;
             }
         }
-        if let Some(tag) = &self.tag && tag != "*" {
+        if let Some(tag) = &self.tag
+            && tag != "*"
+        {
             s.types += 1;
         }
         if self.pseudo_element.is_some() {
@@ -85,13 +87,15 @@ pub struct Selector {
 
 impl Selector {
     pub fn specificity(&self) -> Specificity {
-        self.parts.iter().fold(Specificity::default(), |mut acc, (s, _)| {
-            let sp = s.specificity();
-            acc.ids += sp.ids;
-            acc.classes += sp.classes;
-            acc.types += sp.types;
-            acc
-        })
+        self.parts
+            .iter()
+            .fold(Specificity::default(), |mut acc, (s, _)| {
+                let sp = s.specificity();
+                acc.ids += sp.ids;
+                acc.classes += sp.classes;
+                acc.types += sp.types;
+                acc
+            })
     }
 
     pub fn pseudo_element(&self) -> Option<&str> {
@@ -171,7 +175,11 @@ pub fn parse_selector(raw: &str) -> Option<Selector> {
             parts.push((simple, comb));
         }
     }
-    if parts.is_empty() { None } else { Some(Selector { parts }) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(Selector { parts })
+    }
 }
 
 pub fn parse_simple_selector(chunk: &str) -> SimpleSelector {
@@ -383,10 +391,15 @@ fn matches_simple(dom: &DomDocument, node_id: NodeId, sel: &SimpleSelector) -> b
     let Some(el) = dom.element(node_id) else {
         return false;
     };
-    if let Some(tag) = &sel.tag && tag != "*" && el.tag != *tag {
+    if let Some(tag) = &sel.tag
+        && tag != "*"
+        && el.tag != *tag
+    {
         return false;
     }
-    if let Some(id) = &sel.id && el.id() != Some(id.as_str()) {
+    if let Some(id) = &sel.id
+        && el.id() != Some(id.as_str())
+    {
         return false;
     }
     for cls in &sel.classes {
@@ -428,10 +441,14 @@ fn matches_pseudo_class(dom: &DomDocument, node_id: NodeId, el: &ElementData, pc
         "link" | "any-link" => el.tag == "a" && el.has_attr("href"),
         "checked" => el.checked.unwrap_or(false),
         "disabled" => el.disabled,
-        "enabled" => !el.disabled && matches!(el.tag.as_str(), "input" | "button" | "select" | "textarea"),
+        "enabled" => {
+            !el.disabled && matches!(el.tag.as_str(), "input" | "button" | "select" | "textarea")
+        }
         "empty" => dom.node(node_id).is_some_and(|n| n.children.is_empty()),
         "first-child" => element_index_in_parent(dom, node_id).is_some_and(|(idx, _)| idx == 0),
-        "last-child" => element_index_in_parent(dom, node_id).is_some_and(|(idx, len)| idx + 1 == len),
+        "last-child" => {
+            element_index_in_parent(dom, node_id).is_some_and(|(idx, len)| idx + 1 == len)
+        }
         "only-child" => element_index_in_parent(dom, node_id).is_some_and(|(_, len)| len == 1),
         // Non-interactive defaults for stateless style pass (updated during live hit-testing).
         "hover" | "focus" | "active" | "visited" | "focus-visible" => false,
@@ -450,7 +467,9 @@ fn matches_pseudo_class(dom: &DomDocument, node_id: NodeId, el: &ElementData, pc
                     .iter()
                     .any(|s| matches_selector(dom, node_id, s));
             }
-            if let Some(inner) = pc.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')'))
+            if let Some(inner) = pc
+                .strip_prefix("nth-child(")
+                .and_then(|s| s.strip_suffix(')'))
                 && let Some((idx, _)) = element_index_in_parent(dom, node_id)
             {
                 return match_nth(idx + 1, inner.trim());

@@ -9,6 +9,8 @@ pub mod chrome;
 pub mod downloads;
 pub mod engines;
 pub mod games;
+#[cfg(feature = "desktop-gui")]
+pub mod gui;
 pub mod motion;
 pub mod shield;
 pub mod state;

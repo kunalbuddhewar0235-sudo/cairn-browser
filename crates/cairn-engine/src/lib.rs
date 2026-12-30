@@ -105,9 +105,7 @@ impl CairnPageEngine {
         let host = extract_host(url);
         let safety = inspect_url_safety(url);
         if !safety.safe_to_open {
-            let reason = safety
-                .warning
-                .unwrap_or_else(|| "unsafe URL".to_string());
+            let reason = safety.warning.unwrap_or_else(|| "unsafe URL".to_string());
             self.diagnostics.record(
                 &host,
                 CompatCategory::NetworkFailure,
@@ -126,12 +124,14 @@ impl CairnPageEngine {
             Ok(r) => r,
             Err(err) => {
                 let low = err.to_ascii_lowercase();
-                let cat = if low.contains("tls") || low.contains("cert") || low.contains("handshake") {
-                    CompatCategory::TlsFailure
-                } else {
-                    CompatCategory::NetworkFailure
-                };
-                self.diagnostics.record(&host, cat, "document_fetch", err.clone());
+                let cat =
+                    if low.contains("tls") || low.contains("cert") || low.contains("handshake") {
+                        CompatCategory::TlsFailure
+                    } else {
+                        CompatCategory::NetworkFailure
+                    };
+                self.diagnostics
+                    .record(&host, cat, "document_fetch", err.clone());
                 return Err(err);
             }
         };
@@ -178,7 +178,17 @@ impl CairnPageEngine {
     ) -> RenderResult {
         self.last_status = 200;
         self.last_tls_used = url.starts_with("https://");
-        self.load_html_with_csp(url, html, vw, vh, dpr, dark_mode, allow_network, None, adblock_allow)
+        self.load_html_with_csp(
+            url,
+            html,
+            vw,
+            vh,
+            dpr,
+            dark_mode,
+            allow_network,
+            None,
+            adblock_allow,
+        )
     }
 
     const MAX_IFRAME_DEPTH: u8 = 3;
@@ -262,9 +272,11 @@ impl CairnPageEngine {
                     if !adblock_allow(&full_css_url, &host) {
                         continue;
                     }
-                    if let (Some(pol), Some(pg), Ok(res_u)) =
-                        (csp, parsed_page_url.as_ref(), ParsedUrl::parse(&full_css_url))
-                        && !pol.allows_resource("style-src", pg, &res_u)
+                    if let (Some(pol), Some(pg), Ok(res_u)) = (
+                        csp,
+                        parsed_page_url.as_ref(),
+                        ParsedUrl::parse(&full_css_url),
+                    ) && !pol.allows_resource("style-src", pg, &res_u)
                     {
                         self.diagnostics.record(
                             &host,
@@ -367,7 +379,11 @@ impl CairnPageEngine {
                                             self.diagnostics.record(
                                                 &host,
                                                 CompatCategory::UnsupportedJavaScript,
-                                                if st.is_module { "external_module_error" } else { "external_script_error" },
+                                                if st.is_module {
+                                                    "external_module_error"
+                                                } else {
+                                                    "external_script_error"
+                                                },
                                                 truncate_str(&e, 140),
                                             );
                                         } else {
@@ -407,7 +423,11 @@ impl CairnPageEngine {
                                     self.diagnostics.record(
                                         &host,
                                         CompatCategory::UnsupportedJavaScript,
-                                        if st.is_module { "inline_module_error" } else { "inline_script_error" },
+                                        if st.is_module {
+                                            "inline_module_error"
+                                        } else {
+                                            "inline_script_error"
+                                        },
                                         truncate_str(&e, 140),
                                     );
                                 }
@@ -418,13 +438,22 @@ impl CairnPageEngine {
 
                     let (mutated_dom, dirty, logs, title_override, returned_net, canvas_images) = {
                         let mut h = rt.host.borrow_mut();
-                        let imgs: Vec<(String, cairn_gfx::DecodedImage)> = h
+                        let mut imgs: Vec<(String, cairn_gfx::DecodedImage)> = h
                             .canvases
                             .iter()
-                            .map(|(nid, cv)| (format!("cairn-canvas://{nid}"), cv.to_decoded_image()))
+                            .map(|(nid, cv)| {
+                                (format!("cairn-canvas://{nid}"), cv.to_decoded_image())
+                            })
                             .collect();
+                        for (nid, gl) in &h.gl_contexts {
+                            imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
+                        }
                         (
-                            if h.dom_dirty { Some(h.dom.clone()) } else { None },
+                            if h.dom_dirty {
+                                Some(h.dom.clone())
+                            } else {
+                                None
+                            },
                             h.dom_dirty,
                             h.console_logs.clone(),
                             h.dom.title_override.clone(),
@@ -515,9 +544,10 @@ impl CairnPageEngine {
                     let el = self.dom.element(nid)?;
                     let srcdoc = el.get_attr("srcdoc").map(str::to_string);
                     let src = el.get_attr("src").map(str::to_string);
-                    let child_scripts = el
-                        .get_attr("sandbox")
-                        .is_none_or(|sb| sb.split_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts")));
+                    let child_scripts = el.get_attr("sandbox").is_none_or(|sb| {
+                        sb.split_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("allow-scripts"))
+                    });
                     let rect = self
                         .layout
                         .as_ref()
@@ -679,6 +709,29 @@ impl CairnPageEngine {
         resolve_relative(&self.url, &href).or(Some(href))
     }
 
+    /// Forward physical or Game Mode virtual key presses to active JS listeners and repaint canvases.
+    pub fn send_key(&mut self, key: &str, code: &str, is_down: bool) {
+        if let Some(js) = self.js.as_mut() {
+            js.dispatch_key_event(key, code, is_down);
+            let _ = js.pump_event_loop(4);
+            let canvas_images: Vec<(String, cairn_gfx::DecodedImage)> = {
+                let h = js.host.borrow();
+                let mut imgs: Vec<_> = h
+                    .canvases
+                    .iter()
+                    .map(|(nid, cv)| (format!("cairn-canvas://{nid}"), cv.to_decoded_image()))
+                    .collect();
+                for (nid, gl) in &h.gl_contexts {
+                    imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
+                }
+                imgs
+            };
+            for (k, img) in canvas_images {
+                self.rasterizer.insert_image(k, img);
+            }
+        }
+    }
+
     /// Zero-copy frame render returning a borrowed slice into the reused framebuffer.
     pub fn render_frame_slice(&mut self, vw: u32, vh: u32, dpr: f32, dark_mode: bool) -> &[u8] {
         let vw = vw.max(100);
@@ -748,7 +801,8 @@ impl CairnPageEngine {
     pub fn resume(&mut self) {
         if self.suspended {
             self.suspended = false;
-            let _ = self.render_frame_slice(self.viewport_w, self.viewport_h, self.dpr, self.dark_mode);
+            let _ =
+                self.render_frame_slice(self.viewport_w, self.viewport_h, self.dpr, self.dark_mode);
         }
     }
 
@@ -872,13 +926,34 @@ mod tests {
         </body></html>"#;
 
         let mut engine = CairnPageEngine::new(false, true, false);
-        let res = engine.load_html("https://example.com/", html, 320, 240, 1.0, true, false, |_, _| true);
+        let res = engine.load_html(
+            "https://example.com/",
+            html,
+            320,
+            240,
+            1.0,
+            true,
+            false,
+            |_, _| true,
+        );
         assert_eq!(res.scripts_executed, 2);
         assert!(res.console_logs.iter().any(|l| l == "wasm=42"));
         let mod_el = engine.dom.get_element_by_id("mod-out").unwrap();
         assert_eq!(engine.dom.text_content(mod_el), "module-ok");
         // Green canvas pixel (#34d399 -> g=211) AND blue sandboxed iframe pixel (#1d4ed8 -> b=216) must both appear!
-        assert!(res.rgba.as_chunks::<4>().0.iter().any(|p| p[1] > 180 && p[2] > 120));
-        assert!(res.rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 180 && p[0] < 60));
+        assert!(
+            res.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[1] > 180 && p[2] > 120)
+        );
+        assert!(
+            res.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[2] > 180 && p[0] < 60)
+        );
     }
 }

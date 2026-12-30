@@ -27,9 +27,17 @@ pub struct ParsedDocument {
 
 #[derive(Debug, Clone)]
 enum Token {
-    Doctype { name: String },
-    StartTag { name: String, attrs: Vec<(String, String)>, self_closing: bool },
-    EndTag { name: String },
+    Doctype {
+        name: String,
+    },
+    StartTag {
+        name: String,
+        attrs: Vec<(String, String)>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: String,
+    },
     Comment(String),
     Text(String),
 }
@@ -37,17 +45,35 @@ enum Token {
 fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
-            | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
 fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed")
+    matches!(
+        tag,
+        "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed"
+    )
 }
 
 fn is_head_element(tag: &str) -> bool {
-    matches!(tag, "meta" | "link" | "title" | "style" | "base" | "noscript")
+    matches!(
+        tag,
+        "meta" | "link" | "title" | "style" | "base" | "noscript"
+    )
 }
 
 /// Tokenize HTML5 input with raw-text handling, duplicate-attr dedup, and entity decoding.
@@ -73,7 +99,9 @@ fn tokenize(html: &str) -> Vec<Token> {
         if html[i..].starts_with("<!--") {
             let body_start = i + 4;
             if let Some(rel_end) = html[body_start..].find("-->") {
-                tokens.push(Token::Comment(html[body_start..body_start + rel_end].to_string()));
+                tokens.push(Token::Comment(
+                    html[body_start..body_start + rel_end].to_string(),
+                ));
                 i = body_start + rel_end + 3;
             } else {
                 tokens.push(Token::Comment(html[body_start..].to_string()));
@@ -108,7 +136,9 @@ fn tokenize(html: &str) -> Vec<Token> {
         if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             let name_start = i + 2;
             let mut j = name_start;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':') {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':')
+            {
                 j += 1;
             }
             if j == name_start {
@@ -123,7 +153,10 @@ fn tokenize(html: &str) -> Vec<Token> {
                 continue;
             }
             let name = html[name_start..j].to_ascii_lowercase();
-            let end = html[j..].find('>').map(|r| j + r + 1).unwrap_or(bytes.len());
+            let end = html[j..]
+                .find('>')
+                .map(|r| j + r + 1)
+                .unwrap_or(bytes.len());
             tokens.push(Token::EndTag { name });
             i = end;
             continue;
@@ -137,7 +170,9 @@ fn tokenize(html: &str) -> Vec<Token> {
             continue;
         }
         let mut j = name_start;
-        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':') {
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':')
+        {
             j += 1;
         }
         let tag_name = html[name_start..j].to_ascii_lowercase();
@@ -251,7 +286,10 @@ fn tokenize(html: &str) -> Vec<Token> {
                 tokens.push(Token::Text(text));
             }
             if let Some(cp) = close_pos {
-                let gt = html[cp..].find('>').map(|r| cp + r + 1).unwrap_or(bytes.len());
+                let gt = html[cp..]
+                    .find('>')
+                    .map(|r| cp + r + 1)
+                    .unwrap_or(bytes.len());
                 tokens.push(Token::EndTag { name: tag_name });
                 i = gt;
             } else {
@@ -284,7 +322,10 @@ pub fn parse_html(html: &str) -> ParsedDocument {
         }
     };
 
-    let ensure_head = |dom: &mut DomDocument, html_id: &mut Option<NodeId>, head_id: &mut Option<NodeId>| -> NodeId {
+    let ensure_head = |dom: &mut DomDocument,
+                       html_id: &mut Option<NodeId>,
+                       head_id: &mut Option<NodeId>|
+     -> NodeId {
         if let Some(id) = *head_id {
             id
         } else {
@@ -345,7 +386,11 @@ pub fn parse_html(html: &str) -> ParsedDocument {
                 };
                 dom.append_text(target, &text);
             }
-            Token::StartTag { name, attrs, self_closing } => {
+            Token::StartTag {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 if name == "html" {
                     let h = ensure_html(&mut dom, &mut html_id);
                     for (k, v) in attrs {
@@ -423,10 +468,9 @@ pub fn parse_html(html: &str) -> ParsedDocument {
                 }
                 if name == "p" && !stack.iter().any(|(t, _)| t == "p") {
                     // HTML5: unmatched </p> generates an empty <p></p> element.
-                    let parent = stack
-                        .last()
-                        .map(|(_, id)| *id)
-                        .unwrap_or_else(|| ensure_body(&mut dom, &mut html_id, &mut head_id, &mut body_id));
+                    let parent = stack.last().map(|(_, id)| *id).unwrap_or_else(|| {
+                        ensure_body(&mut dom, &mut html_id, &mut head_id, &mut body_id)
+                    });
                     let p = dom.create_element("p", Vec::new());
                     dom.append_child(parent, p);
                     continue;
@@ -453,12 +497,11 @@ pub fn parse_html(html: &str) -> ParsedDocument {
         };
         match el.tag.as_str() {
             "link" => {
-                let is_css = el
-                    .get_attr("rel")
-                    .is_some_and(|r| r.split_whitespace().any(|w| w.eq_ignore_ascii_case("stylesheet")));
-                if is_css
-                    && let Some(href) = el.get_attr("href").filter(|h| !h.trim().is_empty())
-                {
+                let is_css = el.get_attr("rel").is_some_and(|r| {
+                    r.split_whitespace()
+                        .any(|w| w.eq_ignore_ascii_case("stylesheet"))
+                });
+                if is_css && let Some(href) = el.get_attr("href").filter(|h| !h.trim().is_empty()) {
                     stylesheets.push(href.trim().to_string());
                 }
             }
@@ -477,7 +520,10 @@ pub fn parse_html(html: &str) -> ParsedDocument {
                 let is_module = script_type == "module";
                 scripts.push(ScriptTag {
                     node: id,
-                    src: el.get_attr("src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    src: el
+                        .get_attr("src")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                     is_defer: el.has_attr("defer"),
                     is_async: el.has_attr("async"),
                     inline_code: raw_children_text(&dom, id),
@@ -516,7 +562,11 @@ pub fn parse_html_fragment(dom: &mut DomDocument, html: &str) -> NodeId {
                     dom.append_child(*pid, cid);
                 }
             }
-            Token::StartTag { name, attrs, self_closing } => {
+            Token::StartTag {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 auto_close_for_start(&mut stack, &name);
                 let parent = stack.last().map(|(_, id)| *id).unwrap_or(frag);
                 let el = dom.create_element(name.clone(), attrs);
@@ -541,21 +591,58 @@ pub fn parse_html_fragment(dom: &mut DomDocument, html: &str) -> NodeId {
 fn auto_close_for_start(stack: &mut Vec<(String, NodeId)>, next: &str) {
     let closes_p = matches!(
         next,
-        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset"
-            | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5"
-            | "h6" | "header" | "hgroup" | "hr" | "main" | "nav" | "ol" | "p" | "pre"
-            | "section" | "table" | "ul"
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
     );
-    if closes_p && let Some((top, _)) = stack.last() && top == "p" {
+    if closes_p
+        && let Some((top, _)) = stack.last()
+        && top == "p"
+    {
         stack.pop();
     }
-    if next == "li" && let Some((top, _)) = stack.last() && top == "li" {
+    if next == "li"
+        && let Some((top, _)) = stack.last()
+        && top == "li"
+    {
         stack.pop();
     }
-    if matches!(next, "dt" | "dd") && let Some((top, _)) = stack.last() && matches!(top.as_str(), "dt" | "dd") {
+    if matches!(next, "dt" | "dd")
+        && let Some((top, _)) = stack.last()
+        && matches!(top.as_str(), "dt" | "dd")
+    {
         stack.pop();
     }
-    if matches!(next, "td" | "th") && let Some((top, _)) = stack.last() && matches!(top.as_str(), "td" | "th") {
+    if matches!(next, "td" | "th")
+        && let Some((top, _)) = stack.last()
+        && matches!(top.as_str(), "td" | "th")
+    {
         stack.pop();
     }
     if next == "tr" {
@@ -567,7 +654,10 @@ fn auto_close_for_start(stack: &mut Vec<(String, NodeId)>, next: &str) {
             }
         }
     }
-    if next == "option" && let Some((top, _)) = stack.last() && top == "option" {
+    if next == "option"
+        && let Some((top, _)) = stack.last()
+        && top == "option"
+    {
         stack.pop();
     }
 }
@@ -654,7 +744,11 @@ mod tests {
         let mut obs = MutationObserverRegistry::new();
         let oid = obs.observe(
             card,
-            MutationObserverOptions { attributes: true, attribute_old_value: true, ..Default::default() },
+            MutationObserverOptions {
+                attributes: true,
+                attribute_old_value: true,
+                ..Default::default()
+            },
         );
         dom.set_attribute(card, "data-state", "open");
         dom.flush_observers(&mut obs);

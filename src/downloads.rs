@@ -190,7 +190,10 @@ impl DownloadManagerState {
                 let Some(url) = item.get("url").and_then(Json::as_str) else {
                     continue;
                 };
-                let id = item.get("id").and_then(Json::as_u64).unwrap_or(state.next_id);
+                let id = item
+                    .get("id")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(state.next_id);
                 state.next_id = state.next_id.max(id.saturating_add(1));
                 let filename = item
                     .get("filename")
@@ -220,16 +223,15 @@ impl DownloadManagerState {
                         .get("android_dm_id")
                         .and_then(Json::as_i64)
                         .unwrap_or(-1),
-                    total_bytes: item
-                        .get("total_bytes")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(0),
+                    total_bytes: item.get("total_bytes").and_then(Json::as_u64).unwrap_or(0),
                     downloaded_bytes: item
                         .get("downloaded_bytes")
                         .and_then(Json::as_u64)
                         .unwrap_or(0),
                     status: DownloadStatus::parse(
-                        item.get("status").and_then(Json::as_str).unwrap_or("queued"),
+                        item.get("status")
+                            .and_then(Json::as_str)
+                            .unwrap_or("queued"),
                     ),
                     error: item
                         .get("error")
@@ -311,9 +313,11 @@ impl DownloadManagerState {
         content_uri: &str,
         error: &str,
     ) -> bool {
-        let Some(item) = self.items.iter_mut().find(|e| {
-            (id > 0 && e.id == id) || (dm_id >= 0 && e.android_dm_id == dm_id)
-        }) else {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|e| (id > 0 && e.id == id) || (dm_id >= 0 && e.android_dm_id == dm_id))
+        else {
             return false;
         };
         let mut changed = false;
@@ -443,7 +447,10 @@ mod tests {
             sanitize_filename(None, "https://example.com/dl/app-v0.6.0.apk?token=123#top"),
             "app-v0.6.0.apk"
         );
-        assert_eq!(sanitize_filename(Some("   "), "https://example.com/"), "download");
+        assert_eq!(
+            sanitize_filename(Some("   "), "https://example.com/"),
+            "download"
+        );
         let long = format!("{}.apk", "a".repeat(160));
         let truncated = sanitize_filename(Some(&long), "https://example.com/a");
         assert!(truncated.len() <= 120 && truncated.ends_with(".apk"));
@@ -454,7 +461,10 @@ mod tests {
         let mut st = DownloadManagerState::default();
         assert!(st.enqueue("javascript:alert(1)", None, "").is_err());
         assert!(st.enqueue("data:text/plain,hi", None, "").is_err());
-        assert!(st.enqueue("blob:https://example.com/123", None, "").is_err());
+        assert!(
+            st.enqueue("blob:https://example.com/123", None, "")
+                .is_err()
+        );
 
         let item = st
             .enqueue(
@@ -466,29 +476,13 @@ mod tests {
         assert_eq!(item.status, DownloadStatus::Queued);
         assert_eq!(st.active_count(), 1);
         assert!(st.attach_android_dm_id(item.id, 42));
-        assert!(st.update_progress(
-            0,
-            42,
-            DownloadStatus::Downloading,
-            512,
-            1024,
-            "",
-            "",
-            ""
-        ));
-        assert!(!st.update_progress(
-            0,
-            42,
-            DownloadStatus::Downloading,
-            512,
-            1024,
-            "",
-            "",
-            ""
-        ));
+        assert!(st.update_progress(0, 42, DownloadStatus::Downloading, 512, 1024, "", "", ""));
+        assert!(!st.update_progress(0, 42, DownloadStatus::Downloading, 512, 1024, "", "", ""));
         assert_eq!(st.cancel(item.id), Some(42));
         assert_eq!(st.active_count(), 0);
-        let retried = st.reset_for_retry(item.id).expect("retry canceled download");
+        let retried = st
+            .reset_for_retry(item.id)
+            .expect("retry canceled download");
         assert_eq!(retried.status, DownloadStatus::Queued);
         assert_eq!(retried.android_dm_id, -1);
         assert!(st.update_progress(

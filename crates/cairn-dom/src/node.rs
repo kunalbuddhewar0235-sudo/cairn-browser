@@ -33,7 +33,9 @@ impl ElementData {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("is"))
             .map(|(_, v)| v.clone());
-        let disabled = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("disabled"));
+        let disabled = attrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("disabled"));
         let checked = if tag_low == "input" {
             let t = attrs
                 .iter()
@@ -85,7 +87,11 @@ impl ElementData {
         } else if name.eq_ignore_ascii_case("checked") {
             self.checked = Some(true);
         }
-        if let Some(slot) = self.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        if let Some(slot) = self
+            .attrs
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
             slot.1 = val;
         } else {
             self.attrs.push((name.to_ascii_lowercase(), val));
@@ -286,11 +292,14 @@ impl ResizeObserverRegistry {
         self.last_sizes.insert(target, (width, height));
         for (&obs_id, targets) in &self.watched {
             if targets.contains(&target) {
-                self.pending.entry(obs_id).or_default().push(ResizeObserverEntry {
-                    target,
-                    width,
-                    height,
-                });
+                self.pending
+                    .entry(obs_id)
+                    .or_default()
+                    .push(ResizeObserverEntry {
+                        target,
+                        width,
+                        height,
+                    });
             }
         }
     }
@@ -445,7 +454,11 @@ impl DomDocument {
         self.alloc(NodeData::DocumentFragment)
     }
 
-    pub fn create_element(&mut self, tag: impl Into<String>, attrs: Vec<(String, String)>) -> NodeId {
+    pub fn create_element(
+        &mut self,
+        tag: impl Into<String>,
+        attrs: Vec<(String, String)>,
+    ) -> NodeId {
         self.alloc(NodeData::Element(ElementData::new(tag, attrs)))
     }
 
@@ -482,7 +495,10 @@ impl DomDocument {
             self.nodes[old_parent.0].children.retain(|&c| c != child);
         }
         // Expanding DocumentFragment moves its children into `parent`.
-        if matches!(self.nodes.get(child.0).map(|n| &n.data), Some(NodeData::DocumentFragment)) {
+        if matches!(
+            self.nodes.get(child.0).map(|n| &n.data),
+            Some(NodeData::DocumentFragment)
+        ) {
             let moved: Vec<NodeId> = std::mem::take(&mut self.nodes[child.0].children);
             for m in &moved {
                 self.nodes[m.0].parent = Some(parent);
@@ -523,7 +539,9 @@ impl DomDocument {
             return;
         }
         if let Some(old_parent) = self.nodes.get(new_child.0).and_then(|n| n.parent) {
-            self.nodes[old_parent.0].children.retain(|&c| c != new_child);
+            self.nodes[old_parent.0]
+                .children
+                .retain(|&c| c != new_child);
         }
         let pos = self.nodes[parent.0]
             .children
@@ -544,7 +562,10 @@ impl DomDocument {
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        let pos = self.nodes.get(parent.0).and_then(|n| n.children.iter().position(|&c| c == child));
+        let pos = self
+            .nodes
+            .get(parent.0)
+            .and_then(|n| n.children.iter().position(|&c| c == child));
         let Some(idx) = pos else {
             return false;
         };
@@ -563,11 +584,17 @@ impl DomDocument {
     }
 
     pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) -> bool {
-        let Some(pos) = self.nodes.get(parent.0).and_then(|n| n.children.iter().position(|&c| c == old_child)) else {
+        let Some(pos) = self
+            .nodes
+            .get(parent.0)
+            .and_then(|n| n.children.iter().position(|&c| c == old_child))
+        else {
             return false;
         };
         if let Some(old_parent) = self.nodes.get(new_child.0).and_then(|n| n.parent) {
-            self.nodes[old_parent.0].children.retain(|&c| c != new_child);
+            self.nodes[old_parent.0]
+                .children
+                .retain(|&c| c != new_child);
         }
         self.nodes[old_child.0].parent = None;
         self.nodes[new_child.0].parent = Some(parent);
@@ -585,7 +612,10 @@ impl DomDocument {
     }
 
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<String>) {
-        let old = self.element(id).and_then(|e| e.get_attr(name)).map(str::to_string);
+        let old = self
+            .element(id)
+            .and_then(|e| e.get_attr(name))
+            .map(str::to_string);
         if let Some(el) = self.element_mut(id) {
             el.set_attr(name, value);
             self.mutations.push(MutationRecord {
@@ -601,7 +631,10 @@ impl DomDocument {
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
-        let old = self.element(id).and_then(|e| e.get_attr(name)).map(str::to_string);
+        let old = self
+            .element(id)
+            .and_then(|e| e.get_attr(name))
+            .map(str::to_string);
         let removed = self.element_mut(id).is_some_and(|e| e.remove_attr(name));
         if removed {
             self.mutations.push(MutationRecord {
@@ -802,10 +835,16 @@ impl DomDocument {
     /// HTML5 constraint validation foundation for `<input>`, `<textarea>`, `<select>`.
     pub fn check_validity(&self, id: NodeId) -> ValidationState {
         let Some(el) = self.element(id) else {
-            return ValidationState { valid: true, message: String::new() };
+            return ValidationState {
+                valid: true,
+                message: String::new(),
+            };
         };
         if el.disabled || !matches!(el.tag.as_str(), "input" | "textarea" | "select") {
-            return ValidationState { valid: true, message: String::new() };
+            return ValidationState {
+                valid: true,
+                message: String::new(),
+            };
         }
         let val = el.value.as_deref().unwrap_or("");
         let input_type = el
@@ -830,9 +869,9 @@ impl DomDocument {
         }
         if !val.is_empty() {
             if input_type == "email" {
-                let ok = val
-                    .split_once('@')
-                    .is_some_and(|(l, r)| !l.is_empty() && r.contains('.') && !r.starts_with('.') && !r.ends_with('.'));
+                let ok = val.split_once('@').is_some_and(|(l, r)| {
+                    !l.is_empty() && r.contains('.') && !r.starts_with('.') && !r.ends_with('.')
+                });
                 if !ok {
                     return ValidationState {
                         valid: false,
@@ -843,7 +882,8 @@ impl DomDocument {
                 if !val.starts_with("http://") && !val.starts_with("https://") {
                     return ValidationState {
                         valid: false,
-                        message: "Please enter a URL starting with http:// or https://.".to_string(),
+                        message: "Please enter a URL starting with http:// or https://."
+                            .to_string(),
                     };
                 }
             } else if input_type == "number" {
@@ -870,7 +910,9 @@ impl DomDocument {
                     };
                 }
             }
-            if let Some(minlen) = el.get_attr("minlength").and_then(|s| s.parse::<usize>().ok())
+            if let Some(minlen) = el
+                .get_attr("minlength")
+                .and_then(|s| s.parse::<usize>().ok())
                 && val.chars().count() < minlen
             {
                 return ValidationState {
@@ -878,7 +920,9 @@ impl DomDocument {
                     message: format!("Please lengthen this text to {minlen} characters or more."),
                 };
             }
-            if let Some(maxlen) = el.get_attr("maxlength").and_then(|s| s.parse::<usize>().ok())
+            if let Some(maxlen) = el
+                .get_attr("maxlength")
+                .and_then(|s| s.parse::<usize>().ok())
                 && val.chars().count() > maxlen
             {
                 return ValidationState {
@@ -887,7 +931,10 @@ impl DomDocument {
                 };
             }
         }
-        ValidationState { valid: true, message: String::new() }
+        ValidationState {
+            valid: true,
+            message: String::new(),
+        }
     }
 
     /// Collect `(name, value)` pairs from named enabled controls inside a `<form>`.
@@ -903,13 +950,22 @@ impl DomDocument {
             let Some(name) = el.get_attr("name").filter(|n| !n.is_empty()) else {
                 continue;
             };
-            let t = el.get_attr("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let t = el
+                .get_attr("type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             if matches!(t.as_str(), "checkbox" | "radio") {
                 if el.checked.unwrap_or(false) {
-                    out.push((name.to_string(), el.value.clone().unwrap_or_else(|| "on".to_string())));
+                    out.push((
+                        name.to_string(),
+                        el.value.clone().unwrap_or_else(|| "on".to_string()),
+                    ));
                 }
             } else {
-                out.push((name.to_string(), el.value.clone().unwrap_or_else(|| self.text_content(id))));
+                out.push((
+                    name.to_string(),
+                    el.value.clone().unwrap_or_else(|| self.text_content(id)),
+                ));
             }
         }
         out

@@ -114,7 +114,10 @@ impl BookmarkStore {
             })
             .collect();
         Json::Object(BTreeMap::from([
-            ("next_id".to_string(), Json::Number(self.next_id.max(1) as f64)),
+            (
+                "next_id".to_string(),
+                Json::Number(self.next_id.max(1) as f64),
+            ),
             ("items".to_string(), Json::Array(arr)),
         ]))
     }
@@ -180,7 +183,9 @@ mod tests {
     fn bookmarks_add_dedup_search_and_reject_unsafe() {
         let mut store = BookmarkStore::new();
         let b1 = store.add("https://rust-lang.org/", "Rust", "Dev").unwrap();
-        let b2 = store.add("https://rust-lang.org/", "Rust dup", "Dev").unwrap();
+        let b2 = store
+            .add("https://rust-lang.org/", "Rust dup", "Dev")
+            .unwrap();
         assert_eq!(b1.id, b2.id);
         assert!(store.add("javascript:alert(1)", "bad", "Dev").is_err());
         assert_eq!(store.search("rust").len(), 1);

@@ -28,12 +28,17 @@ impl ReferrerPolicy {
     pub fn header_value(self, from: &ParsedUrl, to: &ParsedUrl) -> Option<String> {
         let same_origin = is_same_origin(from, to);
         let origin_only = format!("{}://{}", from.scheme, from.host);
-        let downgrade = from.scheme.eq_ignore_ascii_case("https") && to.scheme.eq_ignore_ascii_case("http");
+        let downgrade =
+            from.scheme.eq_ignore_ascii_case("https") && to.scheme.eq_ignore_ascii_case("http");
         match self {
             Self::NoReferrer => None,
             Self::Origin => Some(origin_only),
             Self::SameOrigin => {
-                if same_origin { Some(from.canonical()) } else { None }
+                if same_origin {
+                    Some(from.canonical())
+                } else {
+                    None
+                }
             }
             Self::StrictOriginWhenCrossOrigin => {
                 if same_origin {
@@ -90,7 +95,9 @@ pub fn validate_cors_response(
         }
         return Ok(());
     }
-    Err(format!("origin '{request_origin}' not permitted by ACAO '{allow}'"))
+    Err(format!(
+        "origin '{request_origin}' not permitted by ACAO '{allow}'"
+    ))
 }
 
 /// Parsed Content-Security-Policy directive map.
@@ -111,7 +118,12 @@ impl CspPolicy {
         Self { directives }
     }
 
-    pub fn allows_resource(&self, directive: &str, page_url: &ParsedUrl, res_url: &ParsedUrl) -> bool {
+    pub fn allows_resource(
+        &self,
+        directive: &str,
+        page_url: &ParsedUrl,
+        res_url: &ParsedUrl,
+    ) -> bool {
         let Some(sources) = self
             .directives
             .get(&directive.to_ascii_lowercase())

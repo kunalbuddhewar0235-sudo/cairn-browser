@@ -65,19 +65,29 @@ impl MediaQuery {
         if self.only_print {
             return false;
         }
-        if let Some(min_w) = self.min_width && viewport_w < min_w {
+        if let Some(min_w) = self.min_width
+            && viewport_w < min_w
+        {
             return false;
         }
-        if let Some(max_w) = self.max_width && viewport_w > max_w {
+        if let Some(max_w) = self.max_width
+            && viewport_w > max_w
+        {
             return false;
         }
-        if let Some(min_h) = self.min_height && viewport_h < min_h {
+        if let Some(min_h) = self.min_height
+            && viewport_h < min_h
+        {
             return false;
         }
-        if let Some(max_h) = self.max_height && viewport_h > max_h {
+        if let Some(max_h) = self.max_height
+            && viewport_h > max_h
+        {
             return false;
         }
-        if let Some(pd) = self.prefers_dark && pd != dark_mode {
+        if let Some(pd) = self.prefers_dark
+            && pd != dark_mode
+        {
             return false;
         }
         true
@@ -319,7 +329,11 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
             }
         }
         if !val.is_empty() {
-            out.push(Declaration { name, value: val, important });
+            out.push(Declaration {
+                name,
+                value: val,
+                important,
+            });
         }
     }
     out

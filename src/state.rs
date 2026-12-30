@@ -432,7 +432,10 @@ impl BrowserState {
     pub fn prefs_json_string(&self) -> String {
         let mut o = Json::object();
         o.insert("theme", Json::String(self.theme.as_str().to_string()));
-        o.insert("hand_mode", Json::String(self.hand_mode.as_str().to_string()));
+        o.insert(
+            "hand_mode",
+            Json::String(self.hand_mode.as_str().to_string()),
+        );
         o.insert("one_hand_bottom_bar", Json::Bool(self.one_hand_bottom_bar));
         o.insert("smooth_120fps", Json::Bool(self.smooth_120fps));
         o.insert("https_only", Json::Bool(self.https_only));
@@ -456,8 +459,7 @@ impl BrowserState {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(path, self.prefs_json_string())
-            .map_err(|e| format!("failed to save prefs: {e}"))
+        fs::write(path, self.prefs_json_string()).map_err(|e| format!("failed to save prefs: {e}"))
     }
 
     pub fn load_prefs(&mut self, path: &Path) {
@@ -558,7 +560,9 @@ pub fn classify_omnibox(input: &str) -> OmniboxAction {
         let safety = inspect_url_safety(trimmed);
         if !safety.safe_to_open {
             return OmniboxAction::Blocked(
-                safety.warning.unwrap_or_else(|| "Blocked unsafe URL".to_string()),
+                safety
+                    .warning
+                    .unwrap_or_else(|| "Blocked unsafe URL".to_string()),
             );
         }
         return OmniboxAction::Navigate(trimmed.to_string());
@@ -566,7 +570,9 @@ pub fn classify_omnibox(input: &str) -> OmniboxAction {
     if !trimmed.contains(' ') && trimmed.contains('.') && !trimmed.starts_with('!') {
         let candidate = format!("https://{trimmed}");
         if let Ok(u) = ParsedUrl::parse(&candidate)
-            && u.host.split('.').next_back().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            && u.host.split('.').next_back().is_some_and(|tld| {
+                tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
         {
             return OmniboxAction::Navigate(candidate);
         }
@@ -626,7 +632,9 @@ pub fn apply_navigation_safety(
     let trimmed = raw.trim();
     let safety = inspect_url_safety(trimmed);
     if !safety.safe_to_open {
-        return Err(safety.warning.unwrap_or_else(|| "Blocked unsafe URL".to_string()));
+        return Err(safety
+            .warning
+            .unwrap_or_else(|| "Blocked unsafe URL".to_string()));
     }
     let parsed = ParsedUrl::parse(trimmed)?;
     let is_loopback = matches!(parsed.host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
@@ -699,12 +707,9 @@ mod tests {
         assert_eq!(u, "https://example.com/page?id=42#section-2");
         assert!(warn.is_none());
 
-        let (kept, _) = apply_navigation_safety(
-            "http://example.com/page?utm_source=ads&id=42",
-            true,
-            false,
-        )
-        .unwrap();
+        let (kept, _) =
+            apply_navigation_safety("http://example.com/page?utm_source=ads&id=42", true, false)
+                .unwrap();
         assert_eq!(kept, "https://example.com/page?utm_source=ads&id=42");
 
         let (ordered, _) = apply_navigation_safety(
@@ -713,7 +718,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(ordered, "https://example.com/redirect/https://other.test?z=1&a=2#top");
+        assert_eq!(
+            ordered,
+            "https://example.com/redirect/https://other.test?z=1&a=2#top"
+        );
 
         let (local, _) = apply_navigation_safety("http://127.0.0.1:8080/api", true, true).unwrap();
         assert_eq!(local, "http://127.0.0.1:8080/api");
@@ -737,13 +745,21 @@ mod tests {
 
         let t2 = st.open_tab("https://example.com", "Example");
         assert_eq!(st.tabs.len(), 2);
-        st.active_mut()
-            .navigate("https://lichess.org".to_string(), Some("Lichess".to_string()));
-        assert_eq!(st.active_mut().go_back().as_deref(), Some("https://example.com"));
+        st.active_mut().navigate(
+            "https://lichess.org".to_string(),
+            Some("Lichess".to_string()),
+        );
+        assert_eq!(
+            st.active_mut().go_back().as_deref(),
+            Some("https://example.com")
+        );
         // Trailing slash callback must NOT wipe forward history!
         st.active_mut().sync_url("https://example.com/".to_string());
         assert!(st.active().can_go_forward());
-        assert_eq!(st.active_mut().go_forward().as_deref(), Some("https://lichess.org"));
+        assert_eq!(
+            st.active_mut().go_forward().as_deref(),
+            Some("https://lichess.org")
+        );
         // YouTube m./www. swaps and consent bounce pages must not duplicate history.
         st.active_mut()
             .navigate("https://www.youtube.com/watch?v=abc".to_string(), None);
@@ -761,21 +777,32 @@ mod tests {
     fn navigation_home_back_multitab_and_stale_callback_isolation() {
         let mut st = BrowserState::new(PathBuf::from("/tmp"));
         // Tab 1: search -> open result -> visit another page
-        st.active_mut()
-            .navigate("cairn://search?q=rust+engine".to_string(), Some("Search: rust engine".to_string()));
-        st.active_mut()
-            .navigate("https://rust-lang.org/".to_string(), Some("Rust".to_string()));
+        st.active_mut().navigate(
+            "cairn://search?q=rust+engine".to_string(),
+            Some("Search: rust engine".to_string()),
+        );
+        st.active_mut().navigate(
+            "https://rust-lang.org/".to_string(),
+            Some("Rust".to_string()),
+        );
         let seq_before = st.active().nav_seq;
-        st.active_mut()
-            .navigate("https://doc.rust-lang.org/book/".to_string(), Some("Book".to_string()));
+        st.active_mut().navigate(
+            "https://doc.rust-lang.org/book/".to_string(),
+            Some("Book".to_string()),
+        );
         // Stale async callback from previous navigation must be ignored.
-        assert!(!st.active_mut().sync_url_if_current("https://stale.example/".to_string(), seq_before));
+        assert!(
+            !st.active_mut()
+                .sync_url_if_current("https://stale.example/".to_string(), seq_before)
+        );
         assert_eq!(st.active().url, "https://doc.rust-lang.org/book/");
 
         // Tab 2: independent browsing session
         let tab2 = st.open_tab("https://example.org/", "Example Org");
-        st.active_mut()
-            .navigate("https://example.net/page".to_string(), Some("Net".to_string()));
+        st.active_mut().navigate(
+            "https://example.net/page".to_string(),
+            Some("Net".to_string()),
+        );
         assert_eq!(st.tabs.len(), 2);
 
         // Explicit Home on Tab 2 resets ONLY Tab 2 history; Tab 1 untouched.

@@ -20,9 +20,7 @@ pub fn is_youtube_host(host: &str) -> bool {
 /// "Reject all" before any banner hiding runs.
 pub fn is_consent_wall_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "consent.youtube.com"
-        || h == "consent.google.com"
-        || h.starts_with("consent.google.")
+    h == "consent.youtube.com" || h == "consent.google.com" || h.starts_with("consent.google.")
 }
 
 /// Built-in cosmetic selectors applied across all websites when adblock is enabled.
@@ -97,8 +95,16 @@ pub fn build_shield_js(
     let yt_css_json = Json::String(YOUTUBE_AD_CSS.to_string()).to_json_string();
     let yt_has_css_json = Json::String(YOUTUBE_AD_HAS_CSS.to_string()).to_json_string();
     let cookie_css_json = Json::String(COOKIE_HIDE_CSS.to_string()).to_json_string();
-    let blocked_arg = if blocked_domains_json.is_empty() { "[]" } else { blocked_domains_json };
-    let allowed_arg = if allow_domains_json.is_empty() { "[]" } else { allow_domains_json };
+    let blocked_arg = if blocked_domains_json.is_empty() {
+        "[]"
+    } else {
+        blocked_domains_json
+    };
+    let allowed_arg = if allow_domains_json.is_empty() {
+        "[]"
+    } else {
+        allow_domains_json
+    };
 
     format!(
         r#"(function(){{

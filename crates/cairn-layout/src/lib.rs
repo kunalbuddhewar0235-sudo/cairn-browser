@@ -189,47 +189,48 @@ pub fn compute_layout(
         height: AvailableSpace::MaxContent,
     };
 
-    let _ = taffy.compute_layout_with_measure(
-        rt,
-        avail,
-        |input, _nid, ctx, _style| {
-            let known_dims = input.known_dimensions;
-            let avail_space = input.available_space;
-            let Some(c) = ctx else {
-                return LayoutOutput::DEFAULT;
+    let _ = taffy.compute_layout_with_measure(rt, avail, |input, _nid, ctx, _style| {
+        let known_dims = input.known_dimensions;
+        let avail_space = input.available_space;
+        let Some(c) = ctx else {
+            return LayoutOutput::DEFAULT;
+        };
+        if c.is_image {
+            let w = known_dims.width.unwrap_or(c.img_w);
+            let h = known_dims.height.unwrap_or(c.img_h);
+            return LayoutOutput {
+                size: Size {
+                    width: w,
+                    height: h,
+                },
+                ..LayoutOutput::DEFAULT
             };
-            if c.is_image {
-                let w = known_dims.width.unwrap_or(c.img_w);
-                let h = known_dims.height.unwrap_or(c.img_h);
-                return LayoutOutput {
-                    size: Size { width: w, height: h },
-                    ..LayoutOutput::DEFAULT
-                };
-            }
-            if let Some(ref txt) = c.text {
-                let max_w = match (known_dims.width, avail_space.width) {
-                    (Some(w), _) => w.max(24.0),
-                    (None, AvailableSpace::Definite(w)) => w.max(24.0),
-                    (None, AvailableSpace::MaxContent) => viewport_w.max(80.0),
-                    (None, AvailableSpace::MinContent) => 24.0,
-                };
-                let lines = wrap_text(txt, max_w, c.font_size, font);
-                let measured_w = lines
-                    .iter()
-                    .map(|l| measure_text_width(l, c.font_size, font))
-                    .fold(0.0_f32, f32::max);
-                let line_px = (c.font_size * c.line_height).max(c.font_size + 3.0);
-                return LayoutOutput {
-                    size: Size {
-                        width: known_dims.width.unwrap_or(measured_w.min(max_w)),
-                        height: known_dims.height.unwrap_or((lines.len().max(1) as f32) * line_px),
-                    },
-                    ..LayoutOutput::DEFAULT
-                };
-            }
-            LayoutOutput::DEFAULT
-        },
-    );
+        }
+        if let Some(ref txt) = c.text {
+            let max_w = match (known_dims.width, avail_space.width) {
+                (Some(w), _) => w.max(24.0),
+                (None, AvailableSpace::Definite(w)) => w.max(24.0),
+                (None, AvailableSpace::MaxContent) => viewport_w.max(80.0),
+                (None, AvailableSpace::MinContent) => 24.0,
+            };
+            let lines = wrap_text(txt, max_w, c.font_size, font);
+            let measured_w = lines
+                .iter()
+                .map(|l| measure_text_width(l, c.font_size, font))
+                .fold(0.0_f32, f32::max);
+            let line_px = (c.font_size * c.line_height).max(c.font_size + 3.0);
+            return LayoutOutput {
+                size: Size {
+                    width: known_dims.width.unwrap_or(measured_w.min(max_w)),
+                    height: known_dims
+                        .height
+                        .unwrap_or((lines.len().max(1) as f32) * line_px),
+                },
+                ..LayoutOutput::DEFAULT
+            };
+        }
+        LayoutOutput::DEFAULT
+    });
 
     let mut boxes_by_node = HashMap::new();
     let root_box = materialize_box(
@@ -243,7 +244,10 @@ pub fn compute_layout(
         font,
         &mut boxes_by_node,
     );
-    let content_height = root_box.as_ref().map(|b| b.rect.height.max(viewport_h)).unwrap_or(0.0);
+    let content_height = root_box
+        .as_ref()
+        .map(|b| b.rect.height.max(viewport_h))
+        .unwrap_or(0.0);
 
     LayoutTree {
         root: root_box,
@@ -306,7 +310,9 @@ fn build_taffy_node(
         }
     };
 
-    if let Some(before) = &st.content_before && !before.is_empty() {
+    if let Some(before) = &st.content_before
+        && !before.is_empty()
+    {
         inline_buf.push_str(before);
         inline_buf.push(' ');
     }
@@ -363,7 +369,10 @@ fn build_taffy_node(
                     inline_buf.push('\n');
                     continue;
                 }
-                let child_display = styles.get(&cid).map(|s| s.display).unwrap_or(Display::Block);
+                let child_display = styles
+                    .get(&cid)
+                    .map(|s| s.display)
+                    .unwrap_or(Display::Block);
                 if child_display == Display::None {
                     continue;
                 }
@@ -376,13 +385,33 @@ fn build_taffy_node(
                     // Also keep interactive anchor box if element has href and standalone children are empty.
                     if ce.tag == "a" && ce.has_attr("href") {
                         flush_text(&mut inline_buf, taffy, &mut child_tids);
-                        if let Some(tid) = build_taffy_node(dom, styles, cid, vw, vh, taffy, node_map, taffy_to_dom, dom_to_taffy) {
+                        if let Some(tid) = build_taffy_node(
+                            dom,
+                            styles,
+                            cid,
+                            vw,
+                            vh,
+                            taffy,
+                            node_map,
+                            taffy_to_dom,
+                            dom_to_taffy,
+                        ) {
                             child_tids.push(tid);
                         }
                     }
                 } else {
                     flush_text(&mut inline_buf, taffy, &mut child_tids);
-                    if let Some(tid) = build_taffy_node(dom, styles, cid, vw, vh, taffy, node_map, taffy_to_dom, dom_to_taffy) {
+                    if let Some(tid) = build_taffy_node(
+                        dom,
+                        styles,
+                        cid,
+                        vw,
+                        vh,
+                        taffy,
+                        node_map,
+                        taffy_to_dom,
+                        dom_to_taffy,
+                    ) {
                         child_tids.push(tid);
                     }
                 }
@@ -400,7 +429,9 @@ fn build_taffy_node(
             inline_buf.push_str(&label);
         }
     }
-    if let Some(after) = &st.content_after && !after.is_empty() {
+    if let Some(after) = &st.content_after
+        && !after.is_empty()
+    {
         inline_buf.push(' ');
         inline_buf.push_str(after);
     }
@@ -449,8 +480,18 @@ fn materialize_box(
     let content_rect = Rect {
         x: x + st.border_width.left + st.padding.left,
         y: y + st.border_width.top + st.padding.top,
-        width: (rect.width - st.border_width.left - st.border_width.right - st.padding.left - st.padding.right).max(0.0),
-        height: (rect.height - st.border_width.top - st.border_width.bottom - st.padding.top - st.padding.bottom).max(0.0),
+        width: (rect.width
+            - st.border_width.left
+            - st.border_width.right
+            - st.padding.left
+            - st.padding.right)
+            .max(0.0),
+        height: (rect.height
+            - st.border_width.top
+            - st.border_width.bottom
+            - st.padding.top
+            - st.padding.bottom)
+            .max(0.0),
     };
     boxes_by_node.insert(dom_id, rect);
 
@@ -459,7 +500,17 @@ fn materialize_box(
     if let Ok(t_children) = taffy.children(tid) {
         for ctid in t_children {
             if taffy_to_dom.contains_key(&ctid) {
-                if let Some(cb) = materialize_box(dom, styles, taffy, ctid, taffy_to_dom, x, y, font, boxes_by_node) {
+                if let Some(cb) = materialize_box(
+                    dom,
+                    styles,
+                    taffy,
+                    ctid,
+                    taffy_to_dom,
+                    x,
+                    y,
+                    font,
+                    boxes_by_node,
+                ) {
                     children.push(cb);
                 }
             } else if let (Ok(cl), Some(ctx)) = (taffy.layout(ctid), taffy.get_node_context(ctid))
@@ -505,7 +556,11 @@ fn materialize_box(
         overflow_x: st.overflow_x,
         overflow_y: st.overflow_y,
         is_fixed: st.position == CssPos::Fixed,
-        link_href: if el.tag == "a" { el.get_attr("href").map(str::to_string) } else { None },
+        link_href: if el.tag == "a" {
+            el.get_attr("href").map(str::to_string)
+        } else {
+            None
+        },
         img_src: match el.tag.as_str() {
             "img" => el.get_attr("src").map(str::to_string),
             "canvas" => Some(format!("cairn-canvas://{}", dom_id.0)),
@@ -677,7 +732,12 @@ pub fn measure_text_width(text: &str, font_size: f32, font: Option<&fontdue::Fon
     text.chars().count() as f32 * font_size * 0.56
 }
 
-pub fn wrap_text(text: &str, max_width: f32, font_size: f32, font: Option<&fontdue::Font>) -> Vec<String> {
+pub fn wrap_text(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    font: Option<&fontdue::Font>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for para in text.split('\n') {
         let words: Vec<&str> = para.split_whitespace().collect();

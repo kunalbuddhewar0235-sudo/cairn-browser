@@ -48,7 +48,12 @@ impl CookieJar {
         self.cookies.is_empty()
     }
 
-    pub fn store_set_cookie(&mut self, request_url: &ParsedUrl, header_val: &str, is_third_party: bool) -> bool {
+    pub fn store_set_cookie(
+        &mut self,
+        request_url: &ParsedUrl,
+        header_val: &str,
+        is_third_party: bool,
+    ) -> bool {
         if self.reject_third_party && is_third_party {
             return false;
         }
@@ -79,7 +84,10 @@ impl CookieJar {
             if a.is_empty() {
                 continue;
             }
-            let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a, ""));
+            let (k, v) = a
+                .split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .unwrap_or((a, ""));
             match k.to_ascii_lowercase().as_str() {
                 "domain" => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
@@ -154,7 +162,8 @@ impl CookieJar {
         for_js: bool,
     ) -> Option<String> {
         let now = unix_now();
-        self.cookies.retain(|c| c.expires_at.is_none_or(|e| e > now));
+        self.cookies
+            .retain(|c| c.expires_at.is_none_or(|e| e > now));
         let host = url.host.to_ascii_lowercase();
         let is_https = url.scheme.eq_ignore_ascii_case("https");
 

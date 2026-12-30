@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -44,6 +44,9 @@ webpki-roots = "1.0.12"
 rustls-pki-types = "1.16.0"
 wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "wgsl"] }
 wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "stable"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["all-meta", "aac", "adpcm", "alac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+winit = "0.30.13"
+softbuffer = "0.4.8"
 android-activity = { version = "0.6.2", features = ["native-activity"] }
 ndk = { version = "0.9.0", features = ["api-level-26", "nativewindow"] }
 
@@ -51,7 +54,7 @@ ndk = { version = "0.9.0", features = ["api-level-26", "nativewindow"] }
 name = "cairn-browser"
 version.workspace = true
 edition.workspace = true
-description = "Cairn Browser — independent pure-Rust web rendering engine, Cairn Search v0.6.0, tabs, bookmarks, downloads, 23-source adblocker, pure dark/light OLED UI, and Game Mode (zero WebView/Wry/GTK/Java/JNI)"
+description = "Cairn Browser — independent pure-Rust web rendering engine, Cairn Search v0.7.0, tabs, bookmarks, downloads, 25-source adblocker, pure dark/light OLED UI, and Game Mode (zero WebView/Wry/GTK/Java/JNI)"
 license.workspace = true
 
 [lib]
@@ -65,6 +68,7 @@ path = "src/main.rs"
 [features]
 default = []
 gpu-vulkan = ["cairn-engine/gpu-vulkan", "cairn-gfx/gpu-vulkan"]
+desktop-gui = ["dep:winit", "dep:softbuffer"]
 
 [dependencies]
 cairn-search.workspace = true
@@ -77,6 +81,8 @@ cairn-gfx.workspace = true
 cairn-media.workspace = true
 cairn-compat.workspace = true
 cairn-engine.workspace = true
+winit = { workspace = true, optional = true }
+softbuffer = { workspace = true, optional = true }
 
 [dev-dependencies]
 flate2.workspace = true

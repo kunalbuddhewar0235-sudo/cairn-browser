@@ -75,10 +75,7 @@ impl CairnModuleLoader {
         }
 
         // Virtual path resolution fallback for unit tests / inline pages.
-        let base_dir = base_str
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("");
+        let base_dir = base_str.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let combined = if trimmed.starts_with('/') {
             trimmed.to_string()
         } else if base_dir.is_empty() {
@@ -94,7 +91,9 @@ impl CairnModuleLoader {
             return Ok(src);
         }
         if !self.allow_network {
-            return Err(format!("module not registered and network disabled: {resolved}"));
+            return Err(format!(
+                "module not registered and network disabled: {resolved}"
+            ));
         }
         if !inspect_url_safety(resolved).safe_to_open {
             return Err(format!("blocked unsafe module URL: {resolved}"));
@@ -159,7 +158,11 @@ impl ModuleLoader for CairnModuleLoader {
                 .map_err(|e| JsNativeError::typ().with_message(e))?;
             let path = Path::new(&resolved);
             let mut ctx = context.borrow_mut();
-            let module = Module::parse(Source::from_bytes(code.as_bytes()).with_path(path), None, &mut ctx)?;
+            let module = Module::parse(
+                Source::from_bytes(code.as_bytes()).with_path(path),
+                None,
+                &mut ctx,
+            )?;
             self.modules.borrow_mut().insert(resolved, module.clone());
             Ok(module)
         })();

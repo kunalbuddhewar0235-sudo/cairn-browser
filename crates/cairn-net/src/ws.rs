@@ -67,20 +67,31 @@ pub fn decode_frame(buf: &[u8]) -> Option<(WsFrame, usize)> {
     let mut offset = 2usize;
     let len = match buf[1] & 0x7F {
         126 => {
-            if buf.len() < 4 { return None; }
+            if buf.len() < 4 {
+                return None;
+            }
             offset = 4;
             u16::from_be_bytes([buf[2], buf[3]]) as usize
         }
         127 => {
-            if buf.len() < 10 { return None; }
+            if buf.len() < 10 {
+                return None;
+            }
             offset = 10;
             u64::from_be_bytes(buf[2..10].try_into().ok()?) as usize
         }
         n => n as usize,
     };
     let mask = if masked {
-        if buf.len() < offset + 4 { return None; }
-        let m = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
+        if buf.len() < offset + 4 {
+            return None;
+        }
+        let m = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
         offset += 4;
         Some(m)
     } else {

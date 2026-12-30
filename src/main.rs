@@ -19,12 +19,17 @@ use cairn_browser::engines::SearchEngineRegistry;
 use cairn_browser::games::GameLibrary;
 use cairn_browser::motion::benchmark_120fps;
 use cairn_browser::shield::build_shield_js;
-use cairn_browser::state::{BrowserState, OmniboxAction, apply_navigation_safety, classify_omnibox};
+use cairn_browser::state::{
+    BrowserState, OmniboxAction, apply_navigation_safety, classify_omnibox,
+};
 use cairn_compat::{BROWSER_VERSION, ENGINE_NAME, capability_matrix, client_hints, user_agent};
 use cairn_engine::CairnPageEngine;
 use cairn_gfx::{Canvas2D, encode_ppm, vulkan_backend_status};
 use cairn_media::{CodecSupport, MediaElementState, can_play_type, parse_webvtt};
-use cairn_net::{CookieJar, CspPolicy, HttpCache, ReferrerPolicy, WsOpcode, decode_frame, encode_client_frame, is_mixed_content, validate_cors_response};
+use cairn_net::{
+    CookieJar, CspPolicy, HttpCache, ReferrerPolicy, WsOpcode, decode_frame, encode_client_frame,
+    is_mixed_content, validate_cors_response,
+};
 use cairn_search::engine::tls_backend_name;
 use cairn_search::instant::compute_instant_answer;
 use cairn_search::url::ParsedUrl;
@@ -54,17 +59,24 @@ fn print_usage() {
     println!("Cairn Browser v{BROWSER_VERSION} ({ENGINE_NAME}) — Independent Pure-Rust Engine");
     println!("Usage:");
     println!("  cairn-browser --headless-self-test");
-    println!("  cairn-browser --render-html <in.html> --out <out.ppm> [--width W] [--height H] [--light]");
-    println!("  cairn-browser --render-url <https://...> --out <out.ppm> [--width W] [--height H] [--light]");
+    println!(
+        "  cairn-browser --render-html <in.html> --out <out.ppm> [--width W] [--height H] [--light]"
+    );
+    println!(
+        "  cairn-browser --render-url <https://...> --out <out.ppm> [--width W] [--height H] [--light]"
+    );
     println!("  cairn-browser --search <query>");
     println!("  cairn-browser --answer <expr>");
     println!("  cairn-browser --compat-report <url>");
     println!("  cairn-browser --adblock-stats");
     println!("  cairn-browser --list-bookmarks | --add-bookmark <url> [title]");
     println!("  cairn-browser --list-downloads | --list-games | --list-engines");
-    println!("  cairn-browser --add-game <url> [title] | --remove-game <id> | --restore-default-games");
+    println!(
+        "  cairn-browser --add-game <url> [title] | --remove-game <id> | --restore-default-games"
+    );
     println!("  cairn-browser --benchmark-120fps");
     println!("  cairn-browser --capabilities");
+    println!("  cairn-browser --gui [url]  (requires --features desktop-gui)");
 }
 
 fn run_headless_self_test() -> Result<(), String> {
@@ -83,11 +95,15 @@ fn run_headless_self_test() -> Result<(), String> {
     if ans.result != "22" {
         return Err(format!("unexpected instant answer: {}", ans.result));
     }
-    let (upgraded, _) = apply_navigation_safety("http://example.com/?utm_source=x&ok=1", true, true)?;
+    let (upgraded, _) =
+        apply_navigation_safety("http://example.com/?utm_source=x&ok=1", true, true)?;
     if upgraded != "https://example.com/?ok=1" {
         return Err(format!("unexpected URL upgrade: {upgraded}"));
     }
-    if !matches!(classify_omnibox("rust browser engine"), OmniboxAction::Search(_)) {
+    if !matches!(
+        classify_omnibox("rust browser engine"),
+        OmniboxAction::Search(_)
+    ) {
         return Err("omnibox search classification failed".to_string());
     }
 
@@ -113,13 +129,23 @@ fn run_headless_self_test() -> Result<(), String> {
     </body></html>"#;
 
     let mut page = CairnPageEngine::new(false, true, false);
-    let rendered = page.load_html("https://cairn.local/", html, 640, 360, 1.0, true, false, |u, host| {
-        !adblock.check_url(u, Some(host)).blocked
-    });
+    let rendered = page.load_html(
+        "https://cairn.local/",
+        html,
+        640,
+        360,
+        1.0,
+        true,
+        false,
+        |u, host| !adblock.check_url(u, Some(host)).blocked,
+    );
     if rendered.title != "Cairn Self-Test" || rendered.scripts_executed != 1 {
         return Err("rendering pipeline check failed".to_string());
     }
-    let tid = page.dom.get_element_by_id("t").ok_or("missing #t element")?;
+    let tid = page
+        .dom
+        .get_element_by_id("t")
+        .ok_or("missing #t element")?;
     if page.dom.text_content(tid) != "Rendered by Cairn" {
         return Err("Boa DOM mutation did not persist".to_string());
     }
@@ -145,7 +171,13 @@ fn run_headless_self_test() -> Result<(), String> {
     let _ = CspPolicy::parse("default-src 'self'");
     let _ = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     let _ = HttpCache::new(64 * 1024);
-    if validate_cors_response("https://a.example", true, &[("Access-Control-Allow-Origin".into(), "*".into())]).is_ok() {
+    if validate_cors_response(
+        "https://a.example",
+        true,
+        &[("Access-Control-Allow-Origin".into(), "*".into())],
+    )
+    .is_ok()
+    {
         return Err("CORS wildcard credential check failed".to_string());
     }
     let ws = encode_client_frame(WsOpcode::Text, b"ok", [9, 8, 7, 6]);
@@ -158,7 +190,9 @@ fn run_headless_self_test() -> Result<(), String> {
     media.cues = parse_webvtt("WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nSub ok\n");
     media.play();
     media.advance(1.0);
-    if media.active_subtitle() != Some("Sub ok") || can_play_type("video/mp4; widevine") != CodecSupport::UnsupportedDrm {
+    if media.active_subtitle() != Some("Sub ok")
+        || can_play_type("video/mp4; widevine") != CodecSupport::UnsupportedDrm
+    {
         return Err("media/WebVTT/DRM honesty check failed".to_string());
     }
 
@@ -186,7 +220,9 @@ fn run_headless_self_test() -> Result<(), String> {
         rendered.console_logs,
         rendered.rgba.len(),
         FILTER_SOURCES.len(),
-        adblock.check_url("https://doubleclick.net/ad.js", Some("example.com")).blocked
+        adblock
+            .check_url("https://doubleclick.net/ad.js", Some("example.com"))
+            .blocked
     );
     println!(
         "  modules: engines={} games={} bookmarks={} downloads={} | 120Hz capacity={:.0} FPS",
@@ -240,7 +276,10 @@ fn run() -> Result<(), String> {
             if let Some(url) = eng.build_url(clean_q) {
                 println!("Engine: {} -> {url}", eng.name);
             } else {
-                println!("Engine: {} (local Cairn Search v0.7.0) query='{clean_q}'", eng.name);
+                println!(
+                    "Engine: {} (local Cairn Search v0.7.0) query='{clean_q}'",
+                    eng.name
+                );
             }
             Ok(())
         }
@@ -261,12 +300,27 @@ fn run() -> Result<(), String> {
             let dark = !args.iter().any(|a| a == "--light");
             let html = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
             let mut engine = CairnPageEngine::new(false, true, false);
-            let res = engine.load_html("file://local/page.html", &html, w, h, 1.0, dark, false, |_, _| true);
+            let res = engine.load_html(
+                "file://local/page.html",
+                &html,
+                w,
+                h,
+                1.0,
+                dark,
+                false,
+                |_, _| true,
+            );
             let ppm = encode_ppm(&res.rgba, res.width, res.height);
             fs::write(out_path, ppm).map_err(|e| format!("write {out_path}: {e}"))?;
             println!(
                 "Rendered '{}' ({}x{}, cmds={}, scripts={}, console={:?}) -> {}",
-                res.title, res.width, res.height, res.display_commands, res.scripts_executed, res.console_logs, out_path
+                res.title,
+                res.width,
+                res.height,
+                res.display_commands,
+                res.scripts_executed,
+                res.console_logs,
+                out_path
             );
             println!("Diagnostics: {}", res.diagnostics);
             Ok(())
@@ -285,14 +339,24 @@ fn run() -> Result<(), String> {
             let mut engine = CairnPageEngine::new(false, true, false);
             let res = engine.load_url(url, w, h, 1.0, dark, |u, host| {
                 let rtype = ResourceType::infer(u, "", "", "", u == url);
-                !adblock.check_request(u, Some(host), rtype, 0, false).blocked
+                !adblock
+                    .check_request(u, Some(host), rtype, 0, false)
+                    .blocked
             })?;
             let ppm = encode_ppm(&res.rgba, res.width, res.height);
             fs::write(out_path, ppm).map_err(|e| format!("write {out_path}: {e}"))?;
             println!(
                 "Rendered '{}' HTTP {} tls={} ({}x{}, css={}, imgs={}, scripts={}, cmds={}) -> {}",
-                res.title, res.status, res.tls_used, res.width, res.height,
-                res.external_css_loaded, res.images_loaded, res.scripts_executed, res.display_commands, out_path
+                res.title,
+                res.status,
+                res.tls_used,
+                res.width,
+                res.height,
+                res.external_css_loaded,
+                res.images_loaded,
+                res.scripts_executed,
+                res.display_commands,
+                out_path
             );
             println!("Diagnostics: {}", res.diagnostics);
             Ok(())
@@ -302,7 +366,10 @@ fn run() -> Result<(), String> {
             let mut engine = CairnPageEngine::new(false, true, false);
             match engine.load_url(url, 1024, 768, 1.0, true, |_, _| true) {
                 Ok(res) => {
-                    println!("HTTP {} | tls={} | title='{}'", res.status, res.tls_used, res.title);
+                    println!(
+                        "HTTP {} | tls={} | title='{}'",
+                        res.status, res.tls_used, res.title
+                    );
                     println!("{}", res.diagnostics);
                 }
                 Err(err) => {
@@ -344,7 +411,10 @@ fn run() -> Result<(), String> {
                 } else {
                     format!("mobile={}", g.mobile_compat)
                 };
-                println!("[{}] {} ({}, {compat}) — {}", g.id, g.title, g.category, g.url);
+                println!(
+                    "[{}] {} ({}, {compat}) — {}",
+                    g.id, g.title, g.category, g.url
+                );
             }
             Ok(())
         }
@@ -355,7 +425,10 @@ fn run() -> Result<(), String> {
             let mut lib = GameLibrary::load(&path);
             let entry = lib.add_game_from_url(url, title, "Custom")?;
             lib.save(&path)?;
-            println!("Saved game [{}]: {} -> {}", entry.id, entry.title, entry.url);
+            println!(
+                "Saved game [{}]: {} -> {}",
+                entry.id, entry.title, entry.url
+            );
             Ok(())
         }
         "--remove-game" => {
@@ -399,7 +472,23 @@ fn run() -> Result<(), String> {
             println!("{r:?}");
             Ok(())
         }
-        other => Err(format!("unknown option '{other}' (run with no args for usage)")),
+        "--gui" => {
+            #[cfg(feature = "desktop-gui")]
+            {
+                let target = args.get(1).map(String::as_str).unwrap_or("cairn://home");
+                cairn_browser::gui::launch_desktop_gui(target)
+            }
+            #[cfg(not(feature = "desktop-gui"))]
+            {
+                Err(
+                    "rebuild with --features desktop-gui to launch the pure-Rust desktop window"
+                        .to_string(),
+                )
+            }
+        }
+        other => Err(format!(
+            "unknown option '{other}' (run with no args for usage)"
+        )),
     }
 }
 

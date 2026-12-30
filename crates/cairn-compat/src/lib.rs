@@ -14,9 +14,13 @@ pub const BROWSER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Honest User-Agent string identifying Cairn's independent Rust engine.
 pub fn user_agent(is_mobile: bool) -> String {
     if is_mobile {
-        format!("Mozilla/5.0 (Android; Mobile) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}")
+        format!(
+            "Mozilla/5.0 (Android; Mobile) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}"
+        )
     } else {
-        format!("Mozilla/5.0 (Linux; x86_64) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}")
+        format!(
+            "Mozilla/5.0 (Linux; x86_64) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}"
+        )
     }
 }
 
@@ -25,10 +29,23 @@ pub fn client_hints(is_mobile: bool) -> Vec<(&'static str, String)> {
     vec![
         (
             "Sec-CH-UA",
-            format!("\"Cairn Browser\";v=\"{BROWSER_VERSION}\", \"{ENGINE_NAME}\";v=\"{BROWSER_VERSION}\""),
+            format!(
+                "\"Cairn Browser\";v=\"{BROWSER_VERSION}\", \"{ENGINE_NAME}\";v=\"{BROWSER_VERSION}\""
+            ),
         ),
-        ("Sec-CH-UA-Mobile", if is_mobile { "?1" } else { "?0" }.to_string()),
-        ("Sec-CH-UA-Platform", if is_mobile { "\"Android\"" } else { "\"Linux\"" }.to_string()),
+        (
+            "Sec-CH-UA-Mobile",
+            if is_mobile { "?1" } else { "?0" }.to_string(),
+        ),
+        (
+            "Sec-CH-UA-Platform",
+            if is_mobile {
+                "\"Android\""
+            } else {
+                "\"Linux\""
+            }
+            .to_string(),
+        ),
     ]
 }
 
@@ -94,7 +111,10 @@ impl SiteDiagnosticLog {
         }
         let f = feature.into();
         let d = detail.into();
-        if !list.iter().any(|i| i.category == category && i.feature == f && i.detail == d) {
+        if !list
+            .iter()
+            .any(|i| i.category == category && i.feature == f && i.detail == d)
+        {
             list.push(CompatIssue {
                 category,
                 feature: f,
@@ -134,7 +154,10 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
         ("html5_parser", "implemented_subset"),
         ("dom_events_3phase", "implemented"),
         ("shadow_dom_and_custom_elements", "foundation"),
-        ("iframes_nested", "implemented_bounded_depth_3_srcdoc_and_src_sandbox"),
+        (
+            "iframes_nested",
+            "implemented_bounded_depth_3_srcdoc_and_src_sandbox",
+        ),
         ("css_cascade_vars_media", "implemented_subset"),
         ("css_flexbox_grid_block", "implemented_via_taffy"),
         ("js_ecmascript", "implemented_via_boa"),
@@ -143,12 +166,31 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
         ("fetch_cookies_cors_csp", "implemented"),
         ("tls_1_2_1_3", "implemented_via_rustls"),
         ("websocket_rfc6455", "implemented_foundation"),
-        ("canvas_2d", "implemented_dom_and_rasterizer_offscreen_imagebitmap"),
-        ("webgl_1_2", "unsupported_not_yet_implemented"),
-        ("webgpu_compositor", "optional_wgpu_vulkan_pass_with_honest_adapter_probe"),
-        ("drm_widevine_eme", "unsupported_proprietary"),
-        ("audio_wav_pcm", "implemented_pure_rust_8_16bit"),
-        ("audio_video_hw_codecs", "pending_native_android_decoder_container_sniff_ready"),
+        (
+            "canvas_2d",
+            "implemented_dom_and_rasterizer_offscreen_imagebitmap",
+        ),
+        (
+            "webgl_1_2",
+            "implemented_software_subset_triangles_lines_points_depth",
+        ),
+        (
+            "webgpu_api",
+            "navigator_gpu_honest_adapter_probe_optional_wgpu_vulkan",
+        ),
+        (
+            "desktop_gui",
+            "optional_winit_softbuffer_feature_desktop_gui",
+        ),
+        ("drm_widevine_eme", "unsupported_proprietary_no_cdm"),
+        (
+            "audio_codecs",
+            "implemented_pure_rust_symphonia_mp3_aac_flac_alac_vorbis_wav_mp4_mkv",
+        ),
+        (
+            "video_hw_codecs",
+            "pending_native_android_decoder_no_c_cpp_codecs",
+        ),
     ]
 }
 
@@ -174,9 +216,24 @@ mod tests {
     #[test]
     fn diagnostic_log_deduplicates_and_summarizes() {
         let mut log = SiteDiagnosticLog::new();
-        log.record("example.com", CompatCategory::GraphicsApiLimitation, "webgl2", "not implemented");
-        log.record("example.com", CompatCategory::GraphicsApiLimitation, "webgl2", "not implemented");
-        log.record("example.com", CompatCategory::UnsupportedCss, "backdrop-filter", "skipped");
+        log.record(
+            "example.com",
+            CompatCategory::GraphicsApiLimitation,
+            "webgl2",
+            "not implemented",
+        );
+        log.record(
+            "example.com",
+            CompatCategory::GraphicsApiLimitation,
+            "webgl2",
+            "not implemented",
+        );
+        log.record(
+            "example.com",
+            CompatCategory::UnsupportedCss,
+            "backdrop-filter",
+            "skipped",
+        );
         assert_eq!(log.issues_for("example.com").len(), 2);
         let s = log.summary_for("example.com");
         assert!(s.contains("graphics_api_limitation=1"));

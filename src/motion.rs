@@ -79,11 +79,11 @@ impl Spring {
 /// Animated state coordinator for Cairn Browser's major transitions.
 #[derive(Debug, Clone)]
 pub struct MotionState {
-    pub theme_blend: Spring,      // 0.0 = pure dark (#000000), 1.0 = pure light (#FFFFFF)
-    pub game_mode_blend: Spring,  // 0.0 = browser, 1.0 = Steam-like Game Mode
-    pub tab_drawer: Spring,       // 0.0 = closed, 1.0 = open
-    pub add_game_sheet: Spring,   // 0.0 = closed, 1.0 = open
-    pub adblock_sheet: Spring,    // 0.0 = closed, 1.0 = open
+    pub theme_blend: Spring, // 0.0 = pure dark (#000000), 1.0 = pure light (#FFFFFF)
+    pub game_mode_blend: Spring, // 0.0 = browser, 1.0 = Steam-like Game Mode
+    pub tab_drawer: Spring,  // 0.0 = closed, 1.0 = open
+    pub add_game_sheet: Spring, // 0.0 = closed, 1.0 = open
+    pub adblock_sheet: Spring, // 0.0 = closed, 1.0 = open
     pub fullscreen_blend: Spring, // 0.0 = windowed, 1.0 = fullscreen
 }
 
@@ -141,11 +141,21 @@ pub fn benchmark_120fps(frames: usize) -> FrameBenchReport {
 
     for i in 0..n {
         if i % 120 == 0 {
-            motion.theme_blend.set_target(if (i / 120) % 2 == 0 { 1.0 } else { 0.0 });
-            motion.game_mode_blend.set_target(if (i / 120) % 2 == 0 { 1.0 } else { 0.0 });
-            motion.tab_drawer.set_target(if (i / 120) % 3 == 0 { 1.0 } else { 0.0 });
-            motion.add_game_sheet.set_target(if (i / 120) % 4 == 0 { 1.0 } else { 0.0 });
-            motion.fullscreen_blend.set_target(if (i / 120) % 5 == 0 { 1.0 } else { 0.0 });
+            motion
+                .theme_blend
+                .set_target(if (i / 120) % 2 == 0 { 1.0 } else { 0.0 });
+            motion
+                .game_mode_blend
+                .set_target(if (i / 120) % 2 == 0 { 1.0 } else { 0.0 });
+            motion
+                .tab_drawer
+                .set_target(if (i / 120) % 3 == 0 { 1.0 } else { 0.0 });
+            motion
+                .add_game_sheet
+                .set_target(if (i / 120) % 4 == 0 { 1.0 } else { 0.0 });
+            motion
+                .fullscreen_blend
+                .set_target(if (i / 120) % 5 == 0 { 1.0 } else { 0.0 });
         }
         let t0 = Instant::now();
         // Simulate updating 6 chrome springs + 24 Steam-like game tile hover springs per frame.
