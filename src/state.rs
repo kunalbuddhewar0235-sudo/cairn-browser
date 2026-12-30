@@ -116,6 +116,39 @@ impl Tab {
         }
     }
 
+    /// Sync the tab URL reported by WebView callbacks (`onPageStarted`, `onPageFinished`,
+    /// `doUpdateVisitedHistory`) without wiping forward history on trailing-slash/duplicate updates.
+    pub fn sync_url(&mut self, url: String) {
+        let cur_norm = self.url.trim_end_matches('/');
+        let new_norm = url.trim_end_matches('/');
+        if cur_norm == new_norm {
+            self.url = url;
+            if let Some(slot) = self.history.get_mut(self.history_index) {
+                *slot = self.url.clone();
+            }
+            return;
+        }
+        // If WebView reported the previous or next history entry (e.g. swipe gesture / OS back),
+        // move history_index instead of truncating forward stack.
+        if self.history_index > 0
+            && self.history[self.history_index - 1].trim_end_matches('/') == new_norm
+        {
+            self.history_index -= 1;
+            self.url = url;
+            self.history[self.history_index] = self.url.clone();
+            return;
+        }
+        if self.history_index + 1 < self.history.len()
+            && self.history[self.history_index + 1].trim_end_matches('/') == new_norm
+        {
+            self.history_index += 1;
+            self.url = url;
+            self.history[self.history_index] = self.url.clone();
+            return;
+        }
+        self.navigate(url, None);
+    }
+
     pub fn go_back(&mut self) -> Option<String> {
         if self.can_go_back() {
             self.history_index -= 1;
@@ -400,8 +433,49 @@ pub fn classify_omnibox(input: &str) -> OmniboxAction {
     OmniboxAction::Search(trimmed.to_string())
 }
 
+/// Strip common analytics/tracking query parameters while preserving `#fragments`,
+/// original parameter order, and path slashes (so SPAs and redirect URLs keep working).
+fn strip_tracking_params_preserving_url(url: &str) -> String {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (url, None),
+    };
+    let (base, query_opt) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let mut out = base.to_string();
+    if let Some(q) = query_opt {
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter(|pair| {
+                let key = pair
+                    .split_once('=')
+                    .map(|(k, _)| k)
+                    .unwrap_or(*pair)
+                    .to_ascii_lowercase();
+                !(key.starts_with("utm_")
+                    || matches!(
+                        key.as_str(),
+                        "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid" | "ref_src"
+                    ))
+            })
+            .collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 /// Validate a URL with `inspect_url_safety`, optionally upgrade `http://` -> `https://` (except loopback),
-/// and optionally strip tracking query parameters via `ParsedUrl::canonical`.
+/// and optionally strip tracking query parameters while keeping `#fragments` and query order intact.
 /// Returns `Ok((safe_url, optional_warning))` or `Err(block_reason)`.
 pub fn apply_navigation_safety(
     raw: &str,
@@ -413,22 +487,20 @@ pub fn apply_navigation_safety(
     if !safety.safe_to_open {
         return Err(safety.warning.unwrap_or_else(|| "Blocked unsafe URL".to_string()));
     }
-    let mut parsed = ParsedUrl::parse(trimmed)?;
+    let parsed = ParsedUrl::parse(trimmed)?;
     let is_loopback = matches!(parsed.host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
     let mut candidate = trimmed.to_string();
 
-    if https_only && parsed.scheme == "http" && !is_loopback {
-        if let Some(rest) = trimmed.get(7..) {
-            candidate = format!("https://{rest}");
-        }
-        parsed.scheme = "https".to_string();
-        if parsed.port == 80 {
-            parsed.port = 443;
-        }
+    if https_only
+        && parsed.scheme == "http"
+        && !is_loopback
+        && let Some(rest) = trimmed.get(7..)
+    {
+        candidate = format!("https://{rest}");
     }
 
     let final_url = if strip_tracking {
-        parsed.canonical()
+        strip_tracking_params_preserving_url(&candidate)
     } else {
         candidate
     };
@@ -478,12 +550,12 @@ mod tests {
     #[test]
     fn navigation_safety_upgrades_https_strips_tracking_and_warns_punycode() {
         let (u, warn) = apply_navigation_safety(
-            "http://example.com/page?utm_source=ads&id=42",
+            "http://example.com/page?utm_source=ads&id=42#section-2",
             true,
             true,
         )
         .unwrap();
-        assert_eq!(u, "https://example.com/page?id=42");
+        assert_eq!(u, "https://example.com/page?id=42#section-2");
         assert!(warn.is_none());
 
         let (kept, _) = apply_navigation_safety(
@@ -493,6 +565,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept, "https://example.com/page?utm_source=ads&id=42");
+
+        let (ordered, _) = apply_navigation_safety(
+            "https://example.com/redirect/https://other.test?z=1&utm_campaign=x&a=2#top",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ordered, "https://example.com/redirect/https://other.test?z=1&a=2#top");
 
         let (local, _) = apply_navigation_safety("http://127.0.0.1:8080/api", true, true).unwrap();
         assert_eq!(local, "http://127.0.0.1:8080/api");
@@ -519,6 +599,9 @@ mod tests {
         st.active_mut()
             .navigate("https://lichess.org".to_string(), Some("Lichess".to_string()));
         assert_eq!(st.active_mut().go_back().as_deref(), Some("https://example.com"));
+        // Trailing slash callback must NOT wipe forward history!
+        st.active_mut().sync_url("https://example.com/".to_string());
+        assert!(st.active().can_go_forward());
         assert_eq!(st.active_mut().go_forward().as_deref(), Some("https://lichess.org"));
         assert!(st.close_tab(t2));
         assert_eq!(st.tabs.len(), 1);

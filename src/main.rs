@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,7 +54,7 @@ enum UserEvent {
     AdblockBlocked,
     GameAdded(String),
     CrawlFinished(String),
-    LiveSearchDone(String),
+    LiveSearchDone(u64, String),
     SafetyWarning(String),
 }
 
@@ -101,7 +102,7 @@ fn run_cli(args: &[String]) -> Result<bool, String> {
     match args[0].as_str() {
         "-h" | "--help" | "help" => {
             println!(
-                "cairn-browser {} — 100% safe Rust beta browser (Cairn Search v0.2 + PQ rustls TLS + 120 FPS + Unified Adblocker + Game Mode)\n\n\
+                "cairn-browser {} — 100% safe Rust beta browser (Cairn Search v0.5 + PQ rustls TLS + 120 FPS + Unified Adblocker + Game Mode)\n\n\
 USAGE:\n  \
   cairn-browser                                   Launch native desktop browser\n  \
   cairn-browser --sync-adblock                    Download & merge all 23 open-source adblocker lists\n  \
@@ -411,6 +412,7 @@ fn run_browser() -> Result<(), String> {
     let mut sheet_open = false;
     let mut last_frame = Instant::now();
     let mut last_dock_h = DOCK_BASE_HEIGHT;
+    let live_search_seq = Arc::new(AtomicU64::new(0));
 
     let push_state = |wv: &WebView,
                       bs: &BrowserState,
@@ -583,16 +585,10 @@ fn run_browser() -> Result<(), String> {
                     if let Some(w) = safety.warning {
                         let _ = nav_px.send_event(UserEvent::SafetyWarning(w));
                     }
-                    let current_host = nav_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let host_opt = if current_host.is_empty() {
-                        None
-                    } else {
-                        Some(current_host.as_str())
-                    };
                     let decision = nav_ab
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .check_url(&target_url, host_opt);
+                        .check_main_frame_url(&target_url);
                     if decision.blocked {
                         let _ = nav_px.send_event(UserEvent::AdblockBlocked);
                         return false;
@@ -641,7 +637,7 @@ fn run_browser() -> Result<(), String> {
                 }
                 UserEvent::Navigated(tab_id, url) => {
                     if let Some(t) = browser_state.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        t.navigate(url, None);
+                        t.sync_url(url);
                         push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
                     }
                 }
@@ -655,10 +651,12 @@ fn run_browser() -> Result<(), String> {
                     );
                     let _ = shell_webview.evaluate_script(&js);
                 }
-                UserEvent::LiveSearchDone(res_json) => {
-                    let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({res_json});");
-                    let _ = shell_webview.evaluate_script(&js);
-                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                UserEvent::LiveSearchDone(seq, res_json) => {
+                    if seq == 0 || live_search_seq.load(Ordering::Relaxed) == seq {
+                        let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({res_json});");
+                        let _ = shell_webview.evaluate_script(&js);
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                    }
                 }
                 UserEvent::AdblockSynced(msg) | UserEvent::CrawlFinished(msg) | UserEvent::GameAdded(msg) => {
                     let js = format!(
@@ -741,6 +739,8 @@ fn run_browser() -> Result<(), String> {
                         }
                         "omnibox" => {
                             let val = msg.get("value").and_then(Json::as_str).unwrap_or("");
+                            let seq = msg.get("seq").and_then(Json::as_u64).unwrap_or_else(|| live_search_seq.fetch_add(1, Ordering::Relaxed) + 1);
+                            live_search_seq.store(seq, Ordering::Relaxed);
                             suggest_open = false;
                             match classify_omnibox(val) {
                                 OmniboxAction::Blocked(reason) => {
@@ -789,6 +789,8 @@ fn run_browser() -> Result<(), String> {
                                                 && !stripped_q.is_empty()
                                                 && resp.instant_answer.is_none();
                                             payload.insert("searching_live", Json::Bool(nl));
+                                            payload.insert("seq", Json::Number(seq as f64));
+                                            payload.insert("from_bg", Json::Bool(false));
                                             (payload.to_json_string(), nl)
                                         };
                                         let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({resp_json});");
@@ -797,7 +799,11 @@ fn run_browser() -> Result<(), String> {
                                             let se = Arc::clone(&search_engine);
                                             let px = proxy.clone();
                                             let q_bg = stripped_q.clone();
+                                            let seq_guard = Arc::clone(&live_search_seq);
                                             thread::spawn(move || {
+                                                if seq_guard.load(Ordering::Relaxed) != seq {
+                                                    return;
+                                                }
                                                 let live_hits = cairn_search::live_keyword_search(&q_bg, 10);
                                                 let updated = {
                                                     // Durably appended as UpsertDoc WAL records (auto-compacts at 4 MB).
@@ -806,9 +812,13 @@ fn run_browser() -> Result<(), String> {
                                                     let resp = eng.search(&q_bg, 12, true);
                                                     let mut payload = CairnEngine::search_response_json(&resp, true);
                                                     payload.insert("searching_live", Json::Bool(false));
+                                                    payload.insert("seq", Json::Number(seq as f64));
+                                                    payload.insert("from_bg", Json::Bool(true));
                                                     payload.to_json_string()
                                                 };
-                                                let _ = px.send_event(UserEvent::LiveSearchDone(updated));
+                                                if seq_guard.load(Ordering::Relaxed) == seq {
+                                                    let _ = px.send_event(UserEvent::LiveSearchDone(seq, updated));
+                                                }
                                             });
                                         }
                                     } else if let Some(raw_dest) = target_url {
@@ -840,6 +850,7 @@ fn run_browser() -> Result<(), String> {
                             ) {
                                 match apply_navigation_safety(url, browser_state.https_only, browser_state.strip_tracking) {
                                     Ok((safe_url, warn)) => {
+                                        live_search_seq.fetch_add(1, Ordering::Relaxed);
                                         if let Some(w) = warn {
                                             let _ = proxy.send_event(UserEvent::SafetyWarning(w));
                                         }
@@ -909,12 +920,14 @@ fn run_browser() -> Result<(), String> {
                             push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
                         }
                         "new_tab" => {
+                            live_search_seq.fetch_add(1, Ordering::Relaxed);
                             browser_state.game_mode_open = false;
                             browser_state.open_tab(HOME_URL, "Cairn Home");
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                             push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
                         }
                         "new_private_tab" => {
+                            live_search_seq.fetch_add(1, Ordering::Relaxed);
                             browser_state.game_mode_open = false;
                             browser_state.open_private_tab();
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
@@ -922,10 +935,27 @@ fn run_browser() -> Result<(), String> {
                         }
                         "switch_tab" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                live_search_seq.fetch_add(1, Ordering::Relaxed);
                                 browser_state.game_mode_open = false;
                                 browser_state.switch_tab(id);
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                                 push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            }
+                        }
+                        "switch_tab_rel" => {
+                            let delta = msg.get("delta").and_then(Json::as_i64).unwrap_or(0);
+                            let len = browser_state.tabs.len();
+                            if delta != 0 && len > 1 {
+                                let cur_id = browser_state.active().id;
+                                if let Some(idx) = browser_state.tabs.iter().position(|t| t.id == cur_id) {
+                                    let next_idx = (idx as i64 + delta).rem_euclid(len as i64) as usize;
+                                    let next_id = browser_state.tabs[next_idx].id;
+                                    live_search_seq.fetch_add(1, Ordering::Relaxed);
+                                    browser_state.game_mode_open = false;
+                                    browser_state.switch_tab(next_id);
+                                    apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
+                                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                }
                             }
                         }
                         "close_tab" => {
@@ -940,6 +970,7 @@ fn run_browser() -> Result<(), String> {
                             }
                         }
                         "go_back" => {
+                            live_search_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(url) = browser_state.active_mut().go_back() {
                                 let id = browser_state.active().id;
                                 let is_priv = browser_state.active().is_private;
@@ -951,6 +982,7 @@ fn run_browser() -> Result<(), String> {
                             }
                         }
                         "go_forward" => {
+                            live_search_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(url) = browser_state.active_mut().go_forward() {
                                 let id = browser_state.active().id;
                                 let is_priv = browser_state.active().is_private;
@@ -1032,6 +1064,7 @@ fn run_browser() -> Result<(), String> {
                         "toggle_game_mode" => {
                             browser_state.game_mode_open = msg.get("open").and_then(Json::as_bool).unwrap_or(!browser_state.game_mode_open);
                             if browser_state.game_mode_open {
+                                live_search_seq.fetch_add(1, Ordering::Relaxed);
                                 sheet_open = false;
                                 tab_drawer_open = false;
                                 suggest_open = false;
@@ -1119,6 +1152,7 @@ fn run_browser() -> Result<(), String> {
                                 if let Some(game) = launched {
                                     match apply_navigation_safety(&game.url, browser_state.https_only, browser_state.strip_tracking) {
                                         Ok((safe_url, warn)) => {
+                                            live_search_seq.fetch_add(1, Ordering::Relaxed);
                                             if let Some(w) = warn {
                                                 let _ = proxy.send_event(UserEvent::SafetyWarning(w));
                                             }

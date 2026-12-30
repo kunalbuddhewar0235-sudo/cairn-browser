@@ -1,10 +1,11 @@
-//! Android JNI core for Cairn Browser v0.3.1.
+//! Android JNI core for Cairn Browser v0.5.0.
 //!
 //! Directly reuses the exact pure-Rust desktop modules (`adblock`, `chrome`,
-//! `engines`, `games`, `state`) alongside `cairn-search` v0.3.1
-//! (post-quantum `rustls`, incremental live ingest, concurrent live search,
-//! Dory-2.0-style Elastic Latent Recurrent Ranker, WAL compaction, XML sitemaps,
-//! 304 conditional GET, BK-tree autocomplete, instant answers, and URL safety guards).
+//! `engines`, `games`, `state`) alongside `cairn-search` v0.5.0
+//! (post-quantum `rustls`, fast concurrent live keyword search with grace window,
+//! UpsertDoc WAL + compaction, Dory-2.0-style Elastic Latent Recurrent Ranker with
+//! full BPTT, XML sitemaps, 304 conditional GET, BK-tree autocomplete, instant
+//! answers, and URL safety guards).
 
 #[allow(dead_code)]
 #[path = "../../src/adblock.rs"]
@@ -163,6 +164,8 @@ impl AppCore {
         o.insert("fullscreen", Json::Bool(self.browser_state.fullscreen));
         o.insert("tab_drawer_open", Json::Bool(self.tab_drawer_open));
         o.insert("suggest_open", Json::Bool(self.suggest_open));
+        o.insert("sheet_open", Json::Bool(self.sheet_open));
+        o.insert("game_mode", Json::Bool(self.browser_state.game_mode_open));
         o.insert("theme", Json::String(self.browser_state.theme.as_str().to_string()));
         o.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
         o.insert("is_private", Json::Bool(active.is_private));
@@ -240,6 +243,7 @@ impl AppCore {
             }
             "omnibox" => {
                 let val = msg.get("value").and_then(Json::as_str).unwrap_or("");
+                let seq = msg.get("seq").and_then(Json::as_u64).unwrap_or(0);
                 self.suggest_open = false;
                 match classify_omnibox(val) {
                     OmniboxAction::Blocked(reason) => ops.push(Self::warn_action(reason)),
@@ -296,6 +300,8 @@ impl AppCore {
                                 && !stripped_q.is_empty()
                                 && resp.instant_answer.is_none();
                             payload.insert("searching_live", Json::Bool(needs_live));
+                            payload.insert("seq", Json::Number(seq as f64));
+                            payload.insert("from_bg", Json::Bool(false));
                             let mut op = Json::object();
                             op.insert("op", Json::String("search_results".to_string()));
                             op.insert("data", payload);
@@ -304,6 +310,7 @@ impl AppCore {
                                 let mut bg = Json::object();
                                 bg.insert("op", Json::String("bg_live_search".to_string()));
                                 bg.insert("query", Json::String(stripped_q));
+                                bg.insert("seq", Json::Number(seq as f64));
                                 ops.push(bg);
                             }
                         } else if let Some(raw_dest) = dest_url {
@@ -432,6 +439,21 @@ impl AppCore {
                     self.browser_state.switch_tab(id);
                     ops.push(self.layout_action());
                     ops.push(self.push_state_action());
+                }
+            }
+            "switch_tab_rel" => {
+                let delta = msg.get("delta").and_then(Json::as_i64).unwrap_or(0);
+                let len = self.browser_state.tabs.len();
+                if delta != 0 && len > 1 {
+                    let cur_id = self.browser_state.active().id;
+                    if let Some(idx) = self.browser_state.tabs.iter().position(|t| t.id == cur_id) {
+                        let next_idx = (idx as i64 + delta).rem_euclid(len as i64) as usize;
+                        let next_id = self.browser_state.tabs[next_idx].id;
+                        self.browser_state.game_mode_open = false;
+                        self.browser_state.switch_tab(next_id);
+                        ops.push(self.layout_action());
+                        ops.push(self.push_state_action());
+                    }
                 }
             }
             "close_tab" => {
@@ -814,6 +836,25 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeCosmeticCssForHost(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeShouldBlockMainFrame(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+) -> jboolean {
+    let u = jstr(&mut env, url);
+    let blocked = with_core(|c| c.adblock.check_main_frame_url(&u).blocked).unwrap_or(false);
+    if blocked { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeBlockedCount(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jlong {
+    with_core(|c| c.adblock.blocked_count as jlong).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeOnNavigated(
     mut env: JNIEnv,
     _cls: JClass,
@@ -828,7 +869,7 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeOnNavigated(
             .iter_mut()
             .find(|t| t.id == tab_id.max(0) as u64)
         {
-            t.navigate(u, None);
+            t.sync_url(u);
         }
     });
 }
@@ -1015,19 +1056,23 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
     mut env: JNIEnv,
     _cls: JClass,
     query: JString,
+    seq: jlong,
 ) -> jstring {
     let q = jstr(&mut env, query);
     // Perform network I/O outside CORE mutex so the 120 Hz UI thread never blocks!
     let live_hits = cairn_search::live_keyword_search(&q, 10);
+    let seq_num = seq.max(0) as f64;
     let json = with_core(|c| {
         // UpsertDoc records append durably to the companion WAL (auto-compacts at 4 MB).
         let _ = c.search_engine.ingest_live_results(&live_hits);
         let resp = c.search_engine.search(&q, 12, true);
         let mut payload = CairnEngine::search_response_json(&resp, true);
         payload.insert("searching_live", Json::Bool(false));
+        payload.insert("seq", Json::Number(seq_num));
+        payload.insert("from_bg", Json::Bool(true));
         payload.to_json_string()
     })
-    .unwrap_or_else(|| "{\"hits\":[],\"searching_live\":false}".to_string());
+    .unwrap_or_else(|| format!("{{\"hits\":[],\"searching_live\":false,\"seq\":{},\"from_bg\":true}}", seq.max(0)));
     to_jstring(&env, &json)
 }
 

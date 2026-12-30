@@ -1,8 +1,8 @@
 [package]
 name = "cairn-browser"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Minimal one-handed pure dark/light Rust beta browser powered by Cairn Search v0.4.0 (UpsertDoc WAL, exact full BPTT Elastic Recurrent Ranker, PQ rustls TLS), 120 FPS motion, private-tab isolation, 23-source adblocking, and fullscreen Game Mode"
+description = "Minimal one-handed pure dark/light Rust beta browser powered by Cairn Search v0.5.0 (fast live search grace window, UpsertDoc WAL, exact full BPTT Elastic Recurrent Ranker, PQ rustls TLS), 120 FPS motion, Android predictive back & swipe gestures, private-tab isolation, 23-source adblocking, and fullscreen Game Mode"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Self-improving pure-Rust search engine built in this project (with built-in post-quantum rustls TLS)
-cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "6425472", features = ["rustls-tls"] }
+cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "f3a0e66", features = ["rustls-tls"] }
 
 # Native OS window + WebView stack (WebKit2GTK on Linux, WebView2 on Windows, WKWebView on macOS)
 tao = "0.38.0"

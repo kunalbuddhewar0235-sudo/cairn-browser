@@ -2,16 +2,21 @@ package dev.cairn.browser;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Message;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -20,18 +25,25 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayInputStream;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -44,6 +56,8 @@ public class MainActivity extends Activity {
     private static native String nativeHandleIpc(String msgJson);
     private static native String nativeStateJson();
     private static native boolean nativeShouldBlockUrl(String url, String pageHost);
+    private static native boolean nativeShouldBlockMainFrame(String url);
+    private static native long nativeBlockedCount();
     private static native String nativeCheckUrlSafety(String url);
     private static native String nativeCosmeticCssForHost(String host);
     private static native void nativeOnNavigated(long tabId, String url);
@@ -52,24 +66,34 @@ public class MainActivity extends Activity {
     private static native String nativeAddGame(String url, String title, String category);
     private static native String nativeCrawl(String url);
     private static native String nativeSeedDemo();
-    private static native String nativeLiveSearch(String query);
+    private static native String nativeLiveSearch(String query, long seq);
     private static native void nativeSaveAll();
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final ConcurrentHashMap<Long, String> tabHosts = new ConcurrentHashMap<>();
+    private final AtomicLong lastBadgePushMs = new AtomicLong(0);
+    private final AtomicLong latestSearchSeq = new AtomicLong(0);
+
     private FrameLayout root;
     private FrameLayout contentContainer;
     private FrameLayout fullscreenContainer;
+    private View progressBar;
     private WebView shellView;
     private final Map<Long, WebView> tabViews = new HashMap<>();
     private final Map<Long, Boolean> tabPrivate = new HashMap<>();
 
     private View customFullscreenView = null;
     private WebChromeClient.CustomViewCallback customViewCallback = null;
+    private OnBackInvokedCallback backInvokedCallback = null;
 
     private boolean showWeb = false;
     private boolean isFullscreen = false;
+    private boolean wasFullscreenActive = false;
     private boolean tabDrawerOpen = false;
     private boolean suggestOpen = false;
+    private boolean sheetOpen = false;
+    private boolean gameModeOpen = false;
+    private volatile boolean hasSearchResults = false;
     private boolean antiFingerprint = true;
     private long activeTabId = 1;
     private String currentTheme = "dark";
@@ -77,13 +101,18 @@ public class MainActivity extends Activity {
     private int imeBottomPx = 0;
     private int navBottomPx = 0;
     private int statusTopPx = 0;
-    private long lastBadgePushMs = 0;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         requestHighRefreshRate();
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         density = dm.density;
@@ -98,6 +127,18 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
+        progressBar = new View(this);
+        progressBar.setBackgroundColor(Color.parseColor("#34d399"));
+        progressBar.setPivotX(0f);
+        progressBar.setScaleX(0f);
+        progressBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pbLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(2, dp(2))
+        );
+        pbLp.gravity = Gravity.TOP;
+        root.addView(progressBar, pbLp);
+
         shellView = new WebView(this);
         shellView.setBackgroundColor(Color.BLACK);
         configureShellWebView(shellView);
@@ -109,6 +150,7 @@ public class MainActivity extends Activity {
         fullscreenContainer = new FrameLayout(this);
         fullscreenContainer.setBackgroundColor(Color.BLACK);
         fullscreenContainer.setVisibility(View.GONE);
+        attachFullscreenSwipeExit(fullscreenContainer);
         root.addView(fullscreenContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -117,18 +159,35 @@ public class MainActivity extends Activity {
         setContentView(root);
         applyThemeBars("dark");
         installImeInsetsListener();
+        registerPredictiveBack();
 
         String shellHtml = nativeInit(getFilesDir().getAbsolutePath());
-        String bridgeShim = "<script>window.ipc={postMessage:function(s){if(window.CairnBridge){window.CairnBridge.postMessage(String(s));}}};</script>";
+        String bridgeShim = "<script>"
+                + "document.documentElement.classList.add('android-host');"
+                + "window.addEventListener('DOMContentLoaded',function(){document.body&&document.body.classList.add('android-host');});"
+                + "window.ipc={postMessage:function(s){if(window.CairnBridge){window.CairnBridge.postMessage(String(s));}}};"
+                + "</script>";
         String patched = shellHtml.replace("<script>", bridgeShim + "<script>");
         shellView.loadDataWithBaseURL("https://cairn.local/", patched, "text/html", "utf-8", null);
+    }
+
+    private void registerPredictiveBack() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            backInvokedCallback = this::handleBackAction;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    backInvokedCallback
+            );
+        }
     }
 
     private void installImeInsetsListener() {
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                );
                 imeBottomPx = ime.bottom;
                 navBottomPx = bars.bottom;
                 statusTopPx = bars.top;
@@ -200,7 +259,9 @@ public class MainActivity extends Activity {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                evalShell("window.ipc={postMessage:function(s){window.CairnBridge&&window.CairnBridge.postMessage(String(s));}};");
+                evalShell("document.documentElement.classList.add('android-host');"
+                        + "document.body&&document.body.classList.add('android-host');"
+                        + "window.ipc={postMessage:function(s){window.CairnBridge&&window.CairnBridge.postMessage(String(s));}};");
             }
         });
     }
@@ -209,6 +270,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void postMessage(final String rawJson) {
             runOnUiThread(() -> handleRustOps(nativeHandleIpc(rawJson)));
+        }
+
+        @JavascriptInterface
+        public void setHasResults(final boolean value) {
+            hasSearchResults = value;
         }
     }
 
@@ -235,6 +301,7 @@ public class MainActivity extends Activity {
                         evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(" + JSONObject.quote(op.optString("message", "")) + ");");
                         break;
                     case "open_url":
+                        latestSearchSeq.incrementAndGet();
                         openInTab(op.getLong("tab_id"), op.getString("url"), op.optBoolean("is_private", false));
                         break;
                     case "reload": {
@@ -266,7 +333,12 @@ public class MainActivity extends Activity {
                         isFullscreen = op.optBoolean("fullscreen", false);
                         tabDrawerOpen = op.optBoolean("tab_drawer_open", false);
                         suggestOpen = op.optBoolean("suggest_open", false);
+                        sheetOpen = op.optBoolean("sheet_open", false);
+                        gameModeOpen = op.optBoolean("game_mode", false);
                         antiFingerprint = op.optBoolean("anti_fingerprint", true);
+                        if (showWeb || gameModeOpen) {
+                            latestSearchSeq.incrementAndGet();
+                        }
                         String theme = op.optString("theme", "dark");
                         if (!theme.equals(currentTheme)) {
                             currentTheme = theme;
@@ -275,10 +347,10 @@ public class MainActivity extends Activity {
                         applyLayout();
                         break;
                     case "bg_sync_adblock":
-                        runBg(() -> nativeSyncAdblock());
+                        runBg(MainActivity::nativeSyncAdblock);
                         break;
                     case "bg_seed_demo":
-                        runBg(() -> nativeSeedDemo());
+                        runBg(MainActivity::nativeSeedDemo);
                         break;
                     case "bg_crawl": {
                         final String url = op.optString("url", "");
@@ -287,9 +359,17 @@ public class MainActivity extends Activity {
                     }
                     case "bg_live_search": {
                         final String q = op.optString("query", "");
+                        final long seq = op.optLong("seq", 0);
+                        latestSearchSeq.set(seq);
                         new Thread(() -> {
-                            final String resJson = nativeLiveSearch(q);
+                            if (seq > 0 && latestSearchSeq.get() != seq) {
+                                return;
+                            }
+                            final String resJson = nativeLiveSearch(q, seq);
                             runOnUiThread(() -> {
+                                if (seq > 0 && latestSearchSeq.get() != seq) {
+                                    return;
+                                }
                                 evalShell("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__(" + resJson + ");");
                                 evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
                             });
@@ -336,33 +416,37 @@ public class MainActivity extends Activity {
         boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
         if (fsActive) {
             enterImmersiveBars();
+            if (!wasFullscreenActive) {
+                Toast.makeText(this, "Swipe back to exit fullscreen", Toast.LENGTH_SHORT).show();
+            }
         } else {
             exitImmersiveBars();
         }
+        wasFullscreenActive = fsActive;
         updateRootPadding();
 
         if (customFullscreenView != null) {
             contentContainer.setVisibility(View.GONE);
+            progressBar.setVisibility(View.GONE);
             shellView.setVisibility(View.GONE);
             fullscreenContainer.setVisibility(View.VISIBLE);
             return;
         }
         fullscreenContainer.setVisibility(View.GONE);
-        shellView.setVisibility(View.VISIBLE);
 
         if (fsActive) {
+            // Completely hide shell WebView in fullscreen so zero black rectangle ever covers games/video.
+            shellView.setVisibility(View.GONE);
+            progressBar.setVisibility(View.GONE);
             contentContainer.setVisibility(View.VISIBLE);
             setContentLayout(ViewGroup.LayoutParams.MATCH_PARENT, 0);
-            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(dp(180), dp(50));
-            pillLp.gravity = Gravity.BOTTOM | Gravity.END;
-            shellView.setLayoutParams(pillLp);
-            shellView.setBackgroundColor(Color.TRANSPARENT);
             showOnlyActiveTab();
         } else if (showWeb) {
-            float dockDp = 108f + (tabDrawerOpen ? 46f : 0f) + (suggestOpen ? 182f : 0f);
+            shellView.setVisibility(View.VISIBLE);
+            float dockDp = 112f + (tabDrawerOpen ? 48f : 0f) + (suggestOpen ? 190f : 0f);
             int maxDockPx = Math.round(root.getHeight() * 0.65f);
             int dockPx = dp(dockDp);
-            if (maxDockPx > dp(112) && dockPx > maxDockPx) {
+            if (maxDockPx > dp(116) && dockPx > maxDockPx) {
                 dockPx = maxDockPx;
             }
             contentContainer.setVisibility(View.VISIBLE);
@@ -375,6 +459,8 @@ public class MainActivity extends Activity {
             shellView.setBackgroundColor(currentTheme.equals("light") ? Color.WHITE : Color.BLACK);
             showOnlyActiveTab();
         } else {
+            shellView.setVisibility(View.VISIBLE);
+            progressBar.setVisibility(View.GONE);
             contentContainer.setVisibility(View.GONE);
             FrameLayout.LayoutParams shellLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -395,6 +481,200 @@ public class MainActivity extends Activity {
     private void showOnlyActiveTab() {
         for (Map.Entry<Long, WebView> e : tabViews.entrySet()) {
             e.getValue().setVisibility(e.getKey() == activeTabId ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void attachFullscreenSwipeExit(View target) {
+        target.setOnTouchListener(new View.OnTouchListener() {
+            float startX = 0f, startY = 0f;
+            boolean active = false;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getPointerCount() > 1) {
+                    active = false;
+                    return false;
+                }
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = ev.getX();
+                        startY = ev.getY();
+                        active = startX <= dp(28);
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        if (active) {
+                            float dx = ev.getX() - startX;
+                            float dy = ev.getY() - startY;
+                            if (dx > dp(64) && Math.abs(dx) > Math.abs(dy) * 2.0f) {
+                                active = false;
+                                handleBackAction();
+                                return true;
+                            }
+                        }
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        active = false;
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void attachWebViewSwipeGestures(final WebView wv) {
+        wv.setOnTouchListener(new View.OnTouchListener() {
+            float startX = 0f, startY = 0f;
+            boolean triggered = false;
+            boolean tracking = false;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getPointerCount() > 1) {
+                    tracking = false;
+                    return false;
+                }
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = ev.getX();
+                        startY = ev.getY();
+                        triggered = false;
+                        tracking = true;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!tracking || triggered) {
+                            return triggered;
+                        }
+                        float dx = ev.getX() - startX;
+                        float dy = ev.getY() - startY;
+                        boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
+                        int width = v.getWidth();
+
+                        // Left-edge swipe-right: exit fullscreen or navigate back.
+                        if (startX <= dp(28) && dx > dp(64) && Math.abs(dx) > Math.abs(dy) * 2.0f) {
+                            triggered = true;
+                            if (fsActive) {
+                                handleBackAction();
+                            } else if (wv.canGoBack()) {
+                                wv.goBack();
+                            } else {
+                                handleRustOps(nativeHandleIpc("{\"type\":\"go_back\"}"));
+                            }
+                            return true;
+                        }
+                        // Right-edge swipe-left: navigate forward (non-fullscreen).
+                        if (!fsActive && width > 0 && startX >= width - dp(28)
+                                && dx < -dp(64) && Math.abs(dx) > Math.abs(dy) * 2.0f) {
+                            triggered = true;
+                            if (wv.canGoForward()) {
+                                wv.goForward();
+                            } else {
+                                handleRustOps(nativeHandleIpc("{\"type\":\"go_forward\"}"));
+                            }
+                            return true;
+                        }
+                        // Pull-to-refresh at top of page (non-fullscreen).
+                        if (!fsActive && wv.getScrollY() == 0 && startY <= dp(140)
+                                && dy > dp(110) && Math.abs(dy) > Math.abs(dx) * 2.2f) {
+                            triggered = true;
+                            wv.reload();
+                            Toast.makeText(MainActivity.this, "Reloading…", Toast.LENGTH_SHORT).show();
+                            return true;
+                        }
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        boolean wasTriggered = triggered;
+                        tracking = false;
+                        triggered = false;
+                        if (wasTriggered) {
+                            return true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            }
+        });
+    }
+
+    private static String extractHost(String url) {
+        if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return "";
+        }
+        try {
+            Uri u = Uri.parse(url);
+            return u.getHost() != null ? u.getHost() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
+    private void showMainFrameErrorPage(WebView view, String failingUrl, String description) {
+        boolean light = "light".equals(currentTheme);
+        String bg = light ? "#ffffff" : "#000000";
+        String fg = light ? "#0a0a0b" : "#f5f5f7";
+        String muted = light ? "#6c6c75" : "#8b8b93";
+        String card = light ? "#f5f5f7" : "#0d0d0f";
+        String border = light ? "rgba(0,0,0,0.12)" : "rgba(255,255,255,0.12)";
+        String btnBg = light ? "#0a0a0b" : "#ffffff";
+        String btnFg = light ? "#ffffff" : "#000000";
+        String safeUrl = escapeHtml(failingUrl);
+        String safeDesc = escapeHtml(description);
+        String html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<style>body{margin:0;padding:24px;background:" + bg + ";color:" + fg
+                + ";font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:85vh;align-items:center;justify-content:center;}"
+                + ".card{max-width:420px;width:100%;background:" + card + ";border:1px solid " + border
+                + ";border-radius:20px;padding:22px;}"
+                + "h2{margin:0 0 8px;font-size:20px;letter-spacing:-0.02em;}"
+                + "p{margin:0 0 10px;font-size:13px;color:" + muted + ";word-break:break-word;line-height:1.45;}"
+                + "a{display:inline-block;margin-top:8px;padding:10px 18px;border-radius:999px;background:" + btnBg
+                + ";color:" + btnFg + ";text-decoration:none;font-size:13px;font-weight:700;}</style></head>"
+                + "<body><div class='card'><h2>Can't load page</h2><p>" + safeDesc + "</p><p>" + safeUrl
+                + "</p><a href='" + safeUrl + "'>Retry</a></div></body></html>";
+        view.loadDataWithBaseURL(failingUrl, html, "text/html", "utf-8", failingUrl);
+    }
+
+    private void tryLaunchExternalScheme(String target) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(target));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void updateProgressBar(long tabId, int progress) {
+        boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
+        if (tabId != activeTabId || !showWeb || fsActive) {
+            progressBar.setVisibility(View.GONE);
+            return;
+        }
+        if (progress >= 100) {
+            progressBar.setScaleX(1f);
+            progressBar.postDelayed(() -> {
+                if (progressBar.getScaleX() >= 0.99f) {
+                    progressBar.setVisibility(View.GONE);
+                    progressBar.setScaleX(0f);
+                }
+            }, 180);
+        } else {
+            progressBar.setVisibility(View.VISIBLE);
+            progressBar.setScaleX(Math.max(0.08f, progress / 100f));
         }
     }
 
@@ -421,6 +701,8 @@ public class MainActivity extends Activity {
             s.setLoadWithOverviewMode(true);
             s.setBuiltInZoomControls(true);
             s.setDisplayZoomControls(false);
+            s.setSupportMultipleWindows(true);
+            s.setJavaScriptCanOpenWindowsAutomatically(false);
             if (isPrivate) {
                 s.setCacheMode(WebSettings.LOAD_NO_CACHE);
                 s.setSaveFormData(false);
@@ -431,10 +713,22 @@ public class MainActivity extends Activity {
                 }
             }
 
+            attachWebViewSwipeGestures(wv);
+            wv.setDownloadListener((dlUrl, ua, cd, mime, len) -> {
+                if (dlUrl != null && (dlUrl.startsWith("http://") || dlUrl.startsWith("https://"))) {
+                    Toast.makeText(MainActivity.this, "Opening download…", Toast.LENGTH_SHORT).show();
+                    tryLaunchExternalScheme(dlUrl);
+                }
+            });
+
             final WebView ref = wv;
             wv.setWebViewClient(new WebViewClient() {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    // Never return 204 for main-frame navigations (prevents stuck previous page).
+                    if (request.isForMainFrame()) {
+                        return null;
+                    }
                     Uri uri = request.getUrl();
                     if (uri == null) {
                         return null;
@@ -443,21 +737,30 @@ public class MainActivity extends Activity {
                     if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) {
                         return null;
                     }
-                    Uri pageUri = null;
+                    String pageHost = "";
                     try {
                         Map<String, String> headers = request.getRequestHeaders();
                         if (headers != null && headers.containsKey("Referer")) {
-                            pageUri = Uri.parse(headers.get("Referer"));
+                            Uri refUri = Uri.parse(headers.get("Referer"));
+                            if (refUri.getHost() != null) {
+                                pageHost = refUri.getHost();
+                            }
                         }
                     } catch (Throwable ignored) {
                     }
-                    String pageHost = (pageUri != null && pageUri.getHost() != null) ? pageUri.getHost() : "";
+                    if (pageHost.isEmpty()) {
+                        String known = tabHosts.get(tabId);
+                        if (known != null) {
+                            pageHost = known;
+                        }
+                    }
                     if (nativeShouldBlockUrl(reqUrl, pageHost)) {
                         long now = SystemClock.uptimeMillis();
-                        if (now - lastBadgePushMs > 200) {
-                            lastBadgePushMs = now;
+                        long prev = lastBadgePushMs.get();
+                        if (now - prev > 200 && lastBadgePushMs.compareAndSet(prev, now)) {
+                            final long count = nativeBlockedCount();
                             runOnUiThread(() -> evalShell(
-                                    "window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");"
+                                    "window.__CAIRN_BADGE__ && window.__CAIRN_BADGE__(" + count + ");"
                             ));
                         }
                         return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
@@ -471,56 +774,151 @@ public class MainActivity extends Activity {
                     String target = request.getUrl() != null ? request.getUrl().toString() : "";
                     String low = target.toLowerCase();
                     if (low.startsWith("javascript:") || low.startsWith("vbscript:")
-                            || low.startsWith("file:") || low.startsWith("data:")) {
+                            || low.startsWith("file:") || low.startsWith("data:")
+                            || low.startsWith("blob:")) {
                         evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(\"Blocked unsafe navigation.\");");
                         return true;
                     }
                     if (low.startsWith("http://") || low.startsWith("https://")) {
-                        try {
-                            JSONObject rep = new JSONObject(nativeCheckUrlSafety(target));
-                            if (!rep.optBoolean("safe", true)) {
-                                evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__("
-                                        + JSONObject.quote(rep.optString("warning", "Blocked unsafe URL")) + ");");
+                        if (request.isForMainFrame()) {
+                            try {
+                                JSONObject rep = new JSONObject(nativeCheckUrlSafety(target));
+                                if (!rep.optBoolean("safe", true)) {
+                                    evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__("
+                                            + JSONObject.quote(rep.optString("warning", "Blocked unsafe URL")) + ");");
+                                    return true;
+                                }
+                                if (rep.has("warning")) {
+                                    evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__("
+                                            + JSONObject.quote(rep.optString("warning")) + ");");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            if (nativeShouldBlockMainFrame(target)) {
+                                evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(\"Blocked ad or tracker domain.\");");
                                 return true;
                             }
-                            if (rep.has("warning")) {
-                                evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__("
-                                        + JSONObject.quote(rep.optString("warning")) + ");");
-                            }
-                        } catch (Throwable ignored) {
                         }
-                        if (nativeShouldBlockUrl(target, "")) {
-                            return true;
-                        }
-                        nativeOnNavigated(tabId, target);
                         return false;
+                    }
+                    if (low.startsWith("mailto:") || low.startsWith("tel:") || low.startsWith("sms:")) {
+                        tryLaunchExternalScheme(target);
+                        return true;
                     }
                     return true;
                 }
 
                 @Override
+                public void onPageStarted(WebView view, String startedUrl, Bitmap favicon) {
+                    if (startedUrl == null || startedUrl.startsWith("data:") || startedUrl.startsWith("about:")) {
+                        return;
+                    }
+                    String host = extractHost(startedUrl);
+                    if (!host.isEmpty()) {
+                        tabHosts.put(tabId, host);
+                    }
+                    nativeOnNavigated(tabId, startedUrl);
+                    updateProgressBar(tabId, 12);
+                    evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                }
+
+                @Override
+                public void doUpdateVisitedHistory(WebView view, String histUrl, boolean isReload) {
+                    if (histUrl == null || histUrl.startsWith("data:") || histUrl.startsWith("about:")) {
+                        return;
+                    }
+                    String host = extractHost(histUrl);
+                    if (!host.isEmpty()) {
+                        tabHosts.put(tabId, host);
+                    }
+                    nativeOnNavigated(tabId, histUrl);
+                    evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                }
+
+                @Override
                 public void onPageFinished(WebView view, String loadedUrl) {
+                    if (loadedUrl == null || loadedUrl.startsWith("data:") || loadedUrl.startsWith("about:")) {
+                        updateProgressBar(tabId, 100);
+                        return;
+                    }
+                    String host = extractHost(loadedUrl);
+                    if (!host.isEmpty()) {
+                        tabHosts.put(tabId, host);
+                    }
                     nativeOnNavigated(tabId, loadedUrl);
                     String title = view.getTitle();
                     if (title != null && !title.isEmpty()) {
                         nativeOnTitle(tabId, title);
                     }
-                    String host = "";
-                    try {
-                        Uri u = Uri.parse(loadedUrl);
-                        if (u.getHost() != null) {
-                            host = u.getHost();
-                        }
-                    } catch (Throwable ignored) {
-                    }
                     String css = nativeCosmeticCssForHost(host);
                     String js = buildPageInjectionJs(css, antiFingerprint);
                     ref.evaluateJavascript(js, null);
+                    updateProgressBar(tabId, 100);
                     evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (!request.isForMainFrame()) {
+                        return;
+                    }
+                    String failing = request.getUrl() != null ? request.getUrl().toString() : "";
+                    if (failing.startsWith("data:") || failing.startsWith("about:")) {
+                        return;
+                    }
+                    CharSequence desc = error != null && error.getDescription() != null
+                            ? error.getDescription() : "Network error";
+                    updateProgressBar(tabId, 100);
+                    showMainFrameErrorPage(view, failing, desc.toString());
+                }
+
+                @Override
+                public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                    handler.cancel();
+                    evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(\"TLS certificate error — connection blocked.\");");
+                    updateProgressBar(tabId, 100);
                 }
             });
 
             wv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onProgressChanged(WebView view, int newProgress) {
+                    updateProgressBar(tabId, newProgress);
+                }
+
+                @Override
+                public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                    WebView.HitTestResult hit = view.getHitTestResult();
+                    if (hit != null && hit.getExtra() != null) {
+                        String extra = hit.getExtra();
+                        if (extra.startsWith("http://") || extra.startsWith("https://")) {
+                            if (!nativeShouldBlockMainFrame(extra)) {
+                                openInTab(tabId, extra, isPrivate);
+                            } else {
+                                evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(\"Blocked popup domain.\");");
+                            }
+                            return false;
+                        }
+                    }
+                    WebView transport = new WebView(MainActivity.this);
+                    transport.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public boolean shouldOverrideUrlLoading(WebView tv, WebResourceRequest req) {
+                            String next = req.getUrl() != null ? req.getUrl().toString() : "";
+                            if ((next.startsWith("http://") || next.startsWith("https://"))
+                                    && !nativeShouldBlockMainFrame(next)) {
+                                openInTab(tabId, next, isPrivate);
+                            }
+                            tv.post(tv::destroy);
+                            return true;
+                        }
+                    });
+                    WebView.WebViewTransport wt = (WebView.WebViewTransport) resultMsg.obj;
+                    wt.setWebView(transport);
+                    resultMsg.sendToTarget();
+                    return true;
+                }
+
                 @Override
                 public void onReceivedTitle(WebView view, String title) {
                     if (title != null && !title.isEmpty()) {
@@ -566,15 +964,17 @@ public class MainActivity extends Activity {
             tabPrivate.put(tabId, isPrivate);
         }
 
-        if (!url.equals(wv.getUrl())) {
-            if (antiFingerprint) {
-                Map<String, String> headers = new HashMap<>();
-                headers.put("DNT", "1");
-                headers.put("Sec-GPC", "1");
-                wv.loadUrl(url, headers);
-            } else {
-                wv.loadUrl(url);
-            }
+        String host = extractHost(url);
+        if (!host.isEmpty()) {
+            tabHosts.put(tabId, host);
+        }
+        if (antiFingerprint) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("DNT", "1");
+            headers.put("Sec-GPC", "1");
+            wv.loadUrl(url, headers);
+        } else {
+            wv.loadUrl(url);
         }
     }
 
@@ -595,6 +995,7 @@ public class MainActivity extends Activity {
     }
 
     private void destroyTabView(long tabId) {
+        tabHosts.remove(tabId);
         WebView wv = tabViews.remove(tabId);
         Boolean wasPriv = tabPrivate.remove(tabId);
         if (wv != null) {
@@ -644,7 +1045,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController ic = getWindow().getInsetsController();
             if (ic != null) {
-                ic.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                ic.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
                 ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         } else {
@@ -663,7 +1064,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController ic = getWindow().getInsetsController();
             if (ic != null) {
-                ic.show(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                ic.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
             }
         } else {
             applyThemeBars(currentTheme);
@@ -676,8 +1077,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
-    public void onBackPressed() {
+    private void handleBackAction() {
         if (customFullscreenView != null) {
             fullscreenContainer.removeView(customFullscreenView);
             customFullscreenView = null;
@@ -692,6 +1092,10 @@ public class MainActivity extends Activity {
             handleRustOps(nativeHandleIpc("{\"type\":\"set_fullscreen\",\"value\":false}"));
             return;
         }
+        if (sheetOpen || suggestOpen || tabDrawerOpen || gameModeOpen) {
+            evalShell("window.__CAIRN_CLOSE_TOP__ && window.__CAIRN_CLOSE_TOP__();");
+            return;
+        }
         if (showWeb) {
             WebView active = tabViews.get(activeTabId);
             if (active != null && active.canGoBack()) {
@@ -701,7 +1105,16 @@ public class MainActivity extends Activity {
             handleRustOps(nativeHandleIpc("{\"type\":\"go_back\"}"));
             return;
         }
-        super.onBackPressed();
+        if (hasSearchResults) {
+            evalShell("window.__CAIRN_CLOSE_TOP__ && window.__CAIRN_CLOSE_TOP__();");
+            return;
+        }
+        finish();
+    }
+
+    @Override
+    public void onBackPressed() {
+        handleBackAction();
     }
 
     private void scheduleSaveAll() {
@@ -711,13 +1124,31 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        WebView active = tabViews.get(activeTabId);
+        if (active != null) {
+            active.onResume();
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
+        for (WebView wv : tabViews.values()) {
+            wv.onPause();
+        }
         scheduleSaveAll();
     }
 
     @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backInvokedCallback != null) {
+            try {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            } catch (Throwable ignored) {
+            }
+        }
         if (!ioExecutor.isShutdown()) {
             ioExecutor.execute(MainActivity::nativeSaveAll);
             ioExecutor.shutdown();
@@ -726,6 +1157,7 @@ public class MainActivity extends Activity {
             wv.destroy();
         }
         tabViews.clear();
+        tabHosts.clear();
         if (shellView != null) {
             shellView.destroy();
         }

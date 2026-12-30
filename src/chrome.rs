@@ -82,7 +82,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
     user-select: none;
   }
-  body.compact-dock { background: transparent; }
+  body.compact-dock,
+  html.fs-mode,
+  body.fs-mode { background: transparent !important; }
   button, input, select { font-family: inherit; }
   svg.ico {
     width: 18px; height: 18px; flex-shrink: 0;
@@ -510,6 +512,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     display: none; gap: 10px; align-items: center; pointer-events: auto;
   }
   body.fs-mode .fs-pill { display: inline-flex; }
+  body.android-host.fs-mode .fs-pill { display: none !important; }
 
   .toast {
     position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%;
@@ -654,7 +657,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   <div class="sheet">
     <div class="sheet-handle"></div>
     <h3>Menu</h3>
-    <p class="sub" id="menuMeta">Cairn v0.4.0 • Pure OLED</p>
+    <p class="sub" id="menuMeta">Cairn v0.5.0 • Pure OLED</p>
     <div class="quick-actions">
       <button class="btn qa-btn" id="btnNewTab">
         <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
@@ -791,8 +794,11 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
 
   let suggestTimer = null;
   let toastTimer = null;
+  let blurTimer = null;
   let omniSuggestOpen = false;
   let isTyping = false;
+  let searchSeq = 0;
+  let activeSearchSeq = 0;
   let lastStageKey = "";
   let lastStageKind = "";
   let lastTabStripKey = "";
@@ -803,6 +809,68 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const list = (app.engines && app.engines.engines) || [];
     const defId = (app.engines && app.engines.default_id) || "cairn";
     return list.find(e => e.id === defId) || { id: "cairn", name: "Cairn", bang: "cairn", is_cairn: true };
+  }
+
+  function looksLikeUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.includes(" ")) return false;
+    const low = s.toLowerCase();
+    if (/^(https?|cairn|javascript|vbscript|file|data|blob|about|mailto|tel|sms):/.test(low)) return true;
+    if (low === "localhost" || low.startsWith("localhost:")) return true;
+    if (s.includes(".") && !s.startsWith("!") && !s.endsWith(".")) {
+      const host = s.split("/")[0].split(":")[0];
+      const tld = host.split(".").pop() || "";
+      return tld.length >= 2 && /^[a-z0-9-]+$/i.test(tld);
+    }
+    return false;
+  }
+
+  function notifyHasResults() {
+    if (window.CairnBridge && typeof window.CairnBridge.setHasResults === "function") {
+      window.CairnBridge.setHasResults(!!app.last_results);
+    }
+  }
+
+  function invalidateSearch() {
+    searchSeq += 1;
+    activeSearchSeq = searchSeq;
+  }
+
+  function submitOmnibox(rawVal) {
+    const v = String(rawVal || "").trim();
+    if (!v) return;
+    clearTimeout(blurTimer);
+    setSuggestOpen("hero", false);
+    setSuggestOpen("omni", false);
+    setTyping(false);
+    const heroIn = document.getElementById("heroInput");
+    if (heroIn) heroIn.blur();
+    const omniIn = document.getElementById("omniInput");
+    if (omniIn) omniIn.blur();
+
+    searchSeq += 1;
+    const seq = searchSeq;
+    activeSearchSeq = seq;
+
+    const eng = activeEngine();
+    const isBang = v.startsWith("!") && v.includes(" ");
+    const likelyCairn = eng.is_cairn && !isBang && !looksLikeUrl(v);
+    if (likelyCairn) {
+      app.game_mode = false;
+      app.compact_dock = false;
+      app.last_results = { query: v, query_id: 0, hits: [], searching_live: true, instant_answer: null, seq };
+      app.searching_live = true;
+      app.last_search_ts = performance.now();
+      notifyHasResults();
+      applyChrome();
+      lastStageKey = "";
+      render();
+    } else if (v.startsWith("!") && !v.includes(" ")) {
+      app.last_results = null;
+      app.searching_live = false;
+      notifyHasResults();
+    }
+    send({ type: "omnibox", value: v, seq });
   }
 
   function formatBytes(n) {
@@ -878,20 +946,23 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     if (!rows.length) { setSuggestOpen(target, false); return; }
     box.innerHTML = rows.join("");
     box.querySelectorAll("[data-pick]").forEach(el => {
-      el.onmousedown = (e) => {
+      const pick = (e) => {
         e.preventDefault();
-        setSuggestOpen(target, false);
-        setTyping(false);
-        send({ type: "omnibox", value: el.dataset.pick });
+        submitOmnibox(el.dataset.pick);
       };
+      el.onpointerdown = pick;
+      el.onmousedown = pick;
     });
     box.querySelectorAll("[data-fill]").forEach(el => {
-      el.onmousedown = (e) => {
+      const fill = (e) => {
         e.preventDefault();
+        clearTimeout(blurTimer);
         const input = document.getElementById(target === "hero" ? "heroInput" : "omniInput");
         if (input) { input.value = el.dataset.fill; input.focus(); }
         setSuggestOpen(target, false);
       };
+      el.onpointerdown = fill;
+      el.onmousedown = fill;
     });
     setSuggestOpen(target, true);
   }
@@ -913,7 +984,8 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     if (kind === "res") {
       const r = app.last_results;
       const hSig = (r.hits || []).map(h => `${h.doc_id}:${h.learned?1:0}`).join(",");
-      return `res|${r.query_id}|${r.query}|${hSig}|${app.searching_live?1:0}|${app.show_explain?1:0}|${r.recurrent_loops||2}`;
+      const ansSig = r.instant_answer ? r.instant_answer.result : "";
+      return `res|${r.seq||0}|${r.query_id}|${r.query}|${ansSig}|${hSig}|${app.searching_live?1:0}|${app.show_explain?1:0}|${r.recurrent_loops||2}`;
     }
     const active = app.tabs.find(t => t.active);
     const eng = activeEngine();
@@ -934,11 +1006,59 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     }
   };
 
+  window.__CAIRN_BADGE__ = (count) => {
+    const n = Number(count || 0);
+    app.adblock.blocked_count = n;
+    const b1 = document.getElementById("blockedBadge");
+    if (b1) b1.textContent = n;
+    const b2 = document.getElementById("abBlockedChip");
+    if (b2) b2.textContent = `${n} blocked`;
+  };
+
+  window.__CAIRN_CLOSE_TOP__ = () => {
+    const anySheet = [...document.querySelectorAll(".sheet-backdrop")].some(s => s.classList.contains("open"));
+    if (anySheet) { closeAllSheets(); return true; }
+    const hs = document.getElementById("heroSuggest");
+    if (omniSuggestOpen || (hs && hs.classList.contains("open"))) {
+      setSuggestOpen("omni", false);
+      setSuggestOpen("hero", false);
+      return true;
+    }
+    if (app.tab_drawer_open) {
+      app.tab_drawer_open = false;
+      applyChrome();
+      send({ type: "tab_drawer", open: false });
+      return true;
+    }
+    if (app.game_mode) {
+      invalidateSearch();
+      send({ type: "toggle_game_mode", open: false });
+      return true;
+    }
+    if (app.last_results && !app.compact_dock) {
+      invalidateSearch();
+      app.last_results = null;
+      app.searching_live = false;
+      notifyHasResults();
+      applyChrome();
+      render();
+      return true;
+    }
+    return false;
+  };
+
   window.__CAIRN_SEARCH_RESULTS__ = (res) => {
+    if (!res) return;
+    const rSeq = Number(res.seq || 0);
+    if (rSeq > 0 && activeSearchSeq > 0 && rSeq < activeSearchSeq) return;
+    if (res.from_bg && (app.compact_dock || app.game_mode || !app.last_results)) return;
+    if (rSeq > 0 && !res.from_bg) activeSearchSeq = Math.max(activeSearchSeq, rSeq);
+
     app.last_results = res;
     app.searching_live = !!res.searching_live;
     app.last_search_ts = performance.now();
     app.game_mode = false;
+    notifyHasResults();
     setSuggestOpen("omni", false);
     setSuggestOpen("hero", false);
     setTyping(false);
@@ -967,6 +1087,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const isHome = !app.compact_dock && !app.game_mode && !app.last_results;
     document.body.classList.toggle("is-home", isHome);
     document.body.classList.toggle("compact-dock", !!app.compact_dock && !app.game_mode);
+    document.documentElement.classList.toggle("fs-mode", !!app.fullscreen);
     document.body.classList.toggle("fs-mode", !!app.fullscreen);
 
     const active = app.tabs.find(t => t.active);
@@ -999,6 +1120,10 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       strip.querySelectorAll("[data-switch]").forEach(el => {
         el.onclick = (e) => {
           if (e.target.closest("[data-close-tab]")) return;
+          invalidateSearch();
+          app.last_results = null;
+          app.searching_live = false;
+          notifyHasResults();
           send({ type: "switch_tab", id: Number(el.dataset.switch) });
         };
       });
@@ -1006,7 +1131,13 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         el.onclick = (e) => { e.stopPropagation(); send({ type: "close_tab", id: Number(el.dataset.closeTab) }); };
       });
       const snt = document.getElementById("stripNewTab");
-      if (snt) snt.onclick = () => send({ type: "new_tab" });
+      if (snt) snt.onclick = () => {
+        invalidateSearch();
+        app.last_results = null;
+        app.searching_live = false;
+        notifyHasResults();
+        send({ type: "new_tab" });
+      };
       strip.scrollLeft = stripScroll;
     }
 
@@ -1069,7 +1200,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
     document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} BPTT learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.4.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.5.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
   }
 
   function render() {
@@ -1130,23 +1261,22 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     `;
     const heroIn = document.getElementById("heroInput");
     heroIn.onfocus = () => {
+      clearTimeout(blurTimer);
       setTyping(true);
       setTimeout(() => heroIn.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
     };
     heroIn.oninput = (e) => requestSuggest("hero", e.target.value);
-    heroIn.onblur = () => setTimeout(() => { setSuggestOpen("hero", false); setTyping(false); }, 150);
+    heroIn.onblur = () => {
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => { setSuggestOpen("hero", false); setTyping(false); }, 160);
+    };
     document.getElementById("heroEngPill").onclick = () => openSheet("enginesSheet");
     document.getElementById("homeLoopPill").onclick = () => openSheet("settingsSheet");
     document.getElementById("heroForm").onsubmit = (e) => {
       e.preventDefault();
-      const v = heroIn.value.trim();
-      if (!v) return;
-      heroIn.blur();
-      setSuggestOpen("hero", false);
-      setTyping(false);
-      send({ type: "omnibox", value: v });
+      submitOmnibox(heroIn.value);
     };
-    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => send({ type: "omnibox", value: el.dataset.q }));
+    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => submitOmnibox(el.dataset.q));
   }
 
   function renderSearchResults(stage, res) {
@@ -1158,7 +1288,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         <button class="status-pill" id="toggleLoops">${res.recurrent_loops || 2}× BPTT</button>
       </div>
       <div class="results-wrap">
-        ${app.searching_live ? `<div class="live-progress"></div><div class="live-bar"><span class="pulse"></span>Searching live web &amp; saving to WAL…</div>` : ""}
+        ${app.searching_live ? `<div class="live-progress"></div><div class="live-bar"><span class="pulse"></span>Searching live web for "${esc(res.query)}"…</div>` : ""}
         ${ans ? `
           <div class="instant-card">
             <div><div class="instant-expr">${esc(ans.expression)}</div><div class="instant-val">${esc(ans.result)}</div></div>
@@ -1204,12 +1334,20 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       showToast(`Copied ${ans.result}`);
       setTimeout(() => { cp.textContent = "Copy"; }, 1400);
     };
-    document.getElementById("backHome").onclick = () => { app.last_results = null; app.searching_live = false; applyChrome(); render(); };
+    document.getElementById("backHome").onclick = () => {
+      invalidateSearch();
+      app.last_results = null;
+      app.searching_live = false;
+      notifyHasResults();
+      applyChrome();
+      render();
+    };
     document.getElementById("toggleLoops").onclick = () => openSheet("settingsSheet");
-    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => send({ type: "omnibox", value: el.dataset.q }));
+    stage.querySelectorAll("[data-q]").forEach(el => el.onclick = () => submitOmnibox(el.dataset.q));
     stage.querySelectorAll("[data-open-url]").forEach(card => {
       card.onclick = (e) => {
         if (e.target.closest("[data-rate]")) return;
+        invalidateSearch();
         const dwell = Math.max(5, Math.min(180, (performance.now() - app.last_search_ts) / 1000));
         send({ type: "search_click", query_id: Number(card.dataset.qid), doc_id: Number(card.dataset.docId), url: card.dataset.openUrl, dwell_secs: dwell });
       };
@@ -1278,6 +1416,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     stage.querySelectorAll("[data-tile-play]").forEach(el => {
       el.onclick = (e) => {
         if (e.target.closest("[data-fav]") || e.target.closest("[data-rm-game]")) return;
+        invalidateSearch();
         send({ type: "launch_game", id: Number(el.dataset.tilePlay), fullscreen: true });
       };
     });
@@ -1308,25 +1447,31 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   document.querySelectorAll(".sheet-backdrop").forEach(bd => bd.onclick = (e) => { if (e.target === bd) closeSheet(bd.id); });
 
   const omniIn = document.getElementById("omniInput");
-  omniIn.onfocus = () => setTyping(true);
+  omniIn.onfocus = () => { clearTimeout(blurTimer); setTyping(true); };
   omniIn.oninput = (e) => requestSuggest("omni", e.target.value);
-  omniIn.onblur = () => setTimeout(() => { setSuggestOpen("omni", false); setTyping(false); }, 150);
+  omniIn.onblur = () => {
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => { setSuggestOpen("omni", false); setTyping(false); }, 160);
+  };
   document.getElementById("omniForm").onsubmit = (e) => {
     e.preventDefault();
-    const v = omniIn.value.trim();
-    if (!v) return;
-    omniIn.blur();
-    setSuggestOpen("omni", false);
-    setTyping(false);
-    send({ type: "omnibox", value: v });
+    submitOmnibox(omniIn.value);
   };
   document.getElementById("enginePill").onclick = () => openSheet("enginesSheet");
   document.getElementById("openEnginesFromSettings").onclick = () => openSheet("enginesSheet");
 
   document.getElementById("btnBack").onclick = () => {
-    if (app.game_mode) { send({ type: "toggle_game_mode", open: false }); return; }
-    if (app.compact_dock) { send({ type: "go_back" }); return; }
-    if (app.last_results) { app.last_results = null; app.searching_live = false; applyChrome(); render(); return; }
+    if (app.game_mode) { invalidateSearch(); send({ type: "toggle_game_mode", open: false }); return; }
+    if (app.compact_dock) { invalidateSearch(); send({ type: "go_back" }); return; }
+    if (app.last_results) {
+      invalidateSearch();
+      app.last_results = null;
+      app.searching_live = false;
+      notifyHasResults();
+      applyChrome();
+      render();
+      return;
+    }
     send({ type: "go_back" });
   };
   document.getElementById("btnTabs").onclick = () => {
@@ -1335,6 +1480,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     send({ type: "tab_drawer", open: app.tab_drawer_open });
   };
   document.getElementById("btnGames").onclick = () => {
+    invalidateSearch();
     closeAllSheets();
     setSuggestOpen("omni", false);
     setSuggestOpen("hero", false);
@@ -1346,8 +1492,22 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   };
   document.getElementById("btnAdblock").onclick = () => openSheet("adblockSheet");
   document.getElementById("btnSettings").onclick = () => openSheet("settingsSheet");
-  document.getElementById("btnNewTab").onclick = () => { closeAllSheets(); send({ type: "new_tab" }); };
-  document.getElementById("btnPrivTab").onclick = () => { closeAllSheets(); send({ type: "new_private_tab" }); };
+  document.getElementById("btnNewTab").onclick = () => {
+    invalidateSearch();
+    app.last_results = null;
+    app.searching_live = false;
+    notifyHasResults();
+    closeAllSheets();
+    send({ type: "new_tab" });
+  };
+  document.getElementById("btnPrivTab").onclick = () => {
+    invalidateSearch();
+    app.last_results = null;
+    app.searching_live = false;
+    notifyHasResults();
+    closeAllSheets();
+    send({ type: "new_private_tab" });
+  };
   document.getElementById("btnTheme").onclick = () => send({ type: "toggle_theme" });
   document.getElementById("btnReload").onclick = () => { closeAllSheets(); send({ type: "reload" }); };
   document.getElementById("btnFwd").onclick = () => { closeAllSheets(); send({ type: "go_forward" }); };
@@ -1401,6 +1561,130 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("crawlStatus").textContent = "Crawling…";
     send({ type: "crawl", url });
   };
+
+  // Touch swipe gestures across dock, tab strip, omnibox, sheets, and stage
+  (function initSwipeGestures() {
+    const dock = document.getElementById("dockWrap");
+    const strip = document.getElementById("tabStrip");
+    const omniForm = document.getElementById("omniForm");
+    const stageEl = document.getElementById("stage");
+
+    let dockY = 0, dockX = 0, dockActive = false;
+    dock.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      dockX = e.touches[0].clientX;
+      dockY = e.touches[0].clientY;
+      dockActive = true;
+    }, { passive: true });
+    dock.addEventListener("touchend", (e) => {
+      if (!dockActive || e.changedTouches.length !== 1) return;
+      dockActive = false;
+      const dx = e.changedTouches[0].clientX - dockX;
+      const dy = e.changedTouches[0].clientY - dockY;
+      if (dy < -42 && Math.abs(dy) > Math.abs(dx) * 1.4 && !app.tab_drawer_open) {
+        app.tab_drawer_open = true;
+        applyChrome();
+        send({ type: "tab_drawer", open: true });
+      } else if (dy > 38 && Math.abs(dy) > Math.abs(dx) * 1.4 && app.tab_drawer_open) {
+        app.tab_drawer_open = false;
+        applyChrome();
+        send({ type: "tab_drawer", open: false });
+      }
+    }, { passive: true });
+
+    let ox = 0, oy = 0, oActive = false;
+    omniForm.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return;
+      ox = e.touches[0].clientX;
+      oy = e.touches[0].clientY;
+      oActive = true;
+    }, { passive: true });
+    omniForm.addEventListener("touchend", (e) => {
+      if (!oActive || e.changedTouches.length !== 1) return;
+      oActive = false;
+      const dx = e.changedTouches[0].clientX - ox;
+      const dy = e.changedTouches[0].clientY - oy;
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.8 && app.tabs.length > 1) {
+        invalidateSearch();
+        app.last_results = null;
+        app.searching_live = false;
+        notifyHasResults();
+        send({ type: "switch_tab_rel", delta: dx < 0 ? 1 : -1 });
+      }
+    }, { passive: true });
+
+    if (strip) {
+      let sy = 0, sx = 0, sActive = false;
+      strip.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        sActive = true;
+      }, { passive: true });
+      strip.addEventListener("touchend", (e) => {
+        if (!sActive || e.changedTouches.length !== 1) return;
+        sActive = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (dy > 38 && Math.abs(dy) > Math.abs(dx) * 1.4 && app.tab_drawer_open) {
+          app.tab_drawer_open = false;
+          applyChrome();
+          send({ type: "tab_drawer", open: false });
+        }
+      }, { passive: true });
+    }
+
+    document.querySelectorAll(".sheet-backdrop").forEach(bd => {
+      const sheet = bd.querySelector(".sheet");
+      if (!sheet) return;
+      let startY = 0, startX = 0, canDrag = false;
+      sheet.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1) return;
+        startY = e.touches[0].clientY;
+        startX = e.touches[0].clientX;
+        canDrag = sheet.scrollTop <= 0;
+      }, { passive: true });
+      sheet.addEventListener("touchend", (e) => {
+        if (!canDrag || e.changedTouches.length !== 1) return;
+        canDrag = false;
+        const dy = e.changedTouches[0].clientY - startY;
+        const dx = e.changedTouches[0].clientX - startX;
+        if (dy > 75 && Math.abs(dy) > Math.abs(dx) * 1.5 && sheet.scrollTop <= 0) {
+          closeSheet(bd.id);
+        }
+      }, { passive: true });
+    });
+
+    if (stageEl) {
+      let sx = 0, sy = 0, edge = false;
+      stageEl.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        edge = sx <= 32;
+      }, { passive: true });
+      stageEl.addEventListener("touchend", (e) => {
+        if (!edge || e.changedTouches.length !== 1) return;
+        edge = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (dx > 64 && Math.abs(dx) > Math.abs(dy) * 2.0) {
+          if (app.game_mode) {
+            invalidateSearch();
+            send({ type: "toggle_game_mode", open: false });
+          } else if (app.last_results) {
+            invalidateSearch();
+            app.last_results = null;
+            app.searching_live = false;
+            notifyHasResults();
+            applyChrome();
+            render();
+          }
+        }
+      }, { passive: true });
+    }
+  })();
+
   window.addEventListener("keydown", (e) => {
     if (e.key === "F11") { e.preventDefault(); send({ type: "toggle_fullscreen" }); }
     else if (e.key === "Escape") {

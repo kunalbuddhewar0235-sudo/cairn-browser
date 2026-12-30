@@ -549,8 +549,9 @@ impl AdBlockEngine {
         if is_exception && (has_domain_scope || has_type_or_modifier_scope) {
             return false;
         }
-        // Also skip domain-scoped block rules since pattern_rules doesn't carry per-page initiator sets yet.
-        if has_domain_scope {
+        // Also skip domain-scoped or resource-type-scoped block rules since pattern_rules doesn't
+        // evaluate initiator sets or resource types (prevents blocking pages like `?q=google+ads`).
+        if has_domain_scope || has_type_or_modifier_scope {
             return false;
         }
 
@@ -563,14 +564,24 @@ impl AdBlockEngine {
             return self.blocked_domains.insert(pattern_part.to_ascii_lowercase());
         }
 
-        // Pattern rule fallback (substring needle for fast scanning)
+        // Pattern rule fallback (strict boundary check so short tokens never break normal websites)
         let clean_needle = pattern_part
             .trim_start_matches("||")
             .trim_start_matches('|')
             .trim_end_matches('^')
             .trim_end_matches('|')
             .replace('*', "");
-        if clean_needle.len() < 4 || clean_needle.len() > 160 {
+        let has_host_path = clean_needle.find('.').is_some_and(|d| {
+            clean_needle[d + 1..].find('/').is_some()
+        });
+        let is_long_path = clean_needle.starts_with('/') && clean_needle.len() >= 10;
+        let is_party_domain = (third_party_only || first_party_only)
+            && pattern_part.starts_with("||")
+            && is_valid_domain(&clean_needle);
+        if clean_needle.len() < 6
+            || clean_needle.len() > 160
+            || (!has_host_path && !is_long_path && !is_party_domain)
+        {
             return false;
         }
         // Cap unbounded pattern rule vec so pathological filter sets stay instant at 120 FPS
@@ -590,6 +601,43 @@ impl AdBlockEngine {
         true
     }
 
+    /// Evaluate a **main-frame** navigation URL using only exact/subdomain domain rules
+    /// so untyped path/query substring patterns never trap the user on a previous page.
+    pub fn check_main_frame_url(&mut self, url: &str) -> BlockDecision {
+        if !self.enabled {
+            return BlockDecision {
+                blocked: false,
+                matched_rule: None,
+                is_exception: false,
+            };
+        }
+        let host_lower = ParsedUrl::parse(url)
+            .ok()
+            .map(|u| u.host.trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        if let Some(rule) = match_domain_suffix(&host_lower, &self.allow_domains) {
+            return BlockDecision {
+                blocked: false,
+                matched_rule: Some(format!("@@||{rule}^")),
+                is_exception: true,
+            };
+        }
+        let matched_dom = match_domain_suffix(&host_lower, &self.blocked_domains).map(str::to_string);
+        if let Some(dom) = matched_dom {
+            self.record_block(&host_lower);
+            return BlockDecision {
+                blocked: true,
+                matched_rule: Some(format!("||{dom}^")),
+                is_exception: false,
+            };
+        }
+        BlockDecision {
+            blocked: false,
+            matched_rule: None,
+            is_exception: false,
+        }
+    }
+
     /// Evaluate whether `url` (requested from optional `page_host`) should be blocked.
     pub fn check_url(&mut self, url: &str, page_host: Option<&str>) -> BlockDecision {
         if !self.enabled {
@@ -605,6 +653,13 @@ impl AdBlockEngine {
             .map(|u| u.host.trim_end_matches('.').to_ascii_lowercase())
             .unwrap_or_default();
         let url_lower = url.to_ascii_lowercase();
+        let path_only_lower = url_lower
+            .split('#')
+            .next()
+            .unwrap_or(&url_lower)
+            .split('?')
+            .next()
+            .unwrap_or(&url_lower);
         let is_third_party = page_host
             .map(|ph| {
                 let p = ph.trim_end_matches('.').to_ascii_lowercase();
@@ -623,7 +678,12 @@ impl AdBlockEngine {
 
         // 2. Check pattern exceptions.
         for p in &self.pattern_rules {
-            if p.is_exception && pattern_matches(p, &url_lower, is_third_party) {
+            let hay = if p.needle.contains('?') {
+                url_lower.as_str()
+            } else {
+                path_only_lower
+            };
+            if p.is_exception && pattern_matches(p, hay, is_third_party) {
                 return BlockDecision {
                     blocked: false,
                     matched_rule: Some(p.raw.clone()),
@@ -643,11 +703,18 @@ impl AdBlockEngine {
             };
         }
 
-        // 4. Check pattern block rules.
+        // 4. Check pattern block rules (queryless rules match origin+path only).
         let matched_pat = self
             .pattern_rules
             .iter()
-            .find(|p| !p.is_exception && pattern_matches(p, &url_lower, is_third_party))
+            .find(|p| {
+                let hay = if p.needle.contains('?') {
+                    url_lower.as_str()
+                } else {
+                    path_only_lower
+                };
+                !p.is_exception && pattern_matches(p, hay, is_third_party)
+            })
             .map(|p| p.raw.clone());
         if let Some(raw_rule) = matched_pat {
             self.record_block(&host_lower);
@@ -1200,5 +1267,37 @@ mod tests {
         // Custom rule also marks dirty.
         assert!(ab.add_custom_rule("||custom-ad.invalid^"));
         assert!(ab.dirty);
+    }
+
+    #[test]
+    fn search_urls_and_type_scoped_rules_do_not_overblock() {
+        let mut ab = AdBlockEngine::new();
+        ab.ingest_list_text(
+            "test",
+            "/ads/$image\n-ad-$script\n||example.com/ad*$image\n||tracker.example.org/collect/beacon",
+        );
+        assert!(
+            !ab.check_main_frame_url("https://www.google.com/search?q=google+ads+promo+banner")
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://duckduckgo.com/?q=ad+tracker+pixel", Some("duckduckgo.com"))
+                .blocked
+        );
+        assert!(
+            !ab.check_url("https://example.com/guides/ads-guide", Some("example.com"))
+                .blocked
+        );
+        assert!(
+            ab.check_url(
+                "https://tracker.example.org/collect/beacon",
+                Some("news.com")
+            )
+            .blocked
+        );
+        assert!(
+            ab.check_main_frame_url("https://ads.doubleclick.net/landing")
+                .blocked
+        );
     }
 }
