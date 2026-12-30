@@ -13,6 +13,9 @@ mod adblock;
 #[path = "../../src/chrome.rs"]
 mod chrome;
 #[allow(dead_code)]
+#[path = "../../src/downloads.rs"]
+mod downloads;
+#[allow(dead_code)]
 #[path = "../../src/engines.rs"]
 mod engines;
 #[allow(dead_code)]
@@ -37,6 +40,7 @@ use jni::JNIEnv;
 
 use crate::adblock::{fetch_page_title_and_desc, AdBlockEngine};
 use crate::chrome::render_shell_document;
+use crate::downloads::{DownloadManagerState, DownloadStatus};
 use crate::engines::SearchEngineRegistry;
 use crate::games::{normalize_safe_game_url, GameLibrary};
 use crate::state::{
@@ -47,10 +51,12 @@ struct AppCore {
     prefs_path: PathBuf,
     games_path: PathBuf,
     engines_path: PathBuf,
+    downloads_path: PathBuf,
     adblock_path: PathBuf,
     browser_state: BrowserState,
     games: GameLibrary,
     engines: SearchEngineRegistry,
+    downloads: DownloadManagerState,
     adblock: AdBlockEngine,
     search_engine: CairnEngine,
     tab_drawer_open: bool,
@@ -59,6 +65,7 @@ struct AppCore {
     prefs_dirty: bool,
     games_dirty: bool,
     engines_dirty: bool,
+    downloads_dirty: bool,
     search_dirty: bool,
 }
 
@@ -80,6 +87,7 @@ impl AppCore {
         let prefs_path = data_dir.join("prefs.json");
         let games_path = data_dir.join("games.json");
         let engines_path = data_dir.join("engines.json");
+        let downloads_path = data_dir.join("downloads.json");
         let adblock_path = data_dir.join("adblock_cache.txt");
         let search_path = data_dir.join("cairn.state");
 
@@ -87,6 +95,7 @@ impl AppCore {
         browser_state.load_prefs(&prefs_path);
         let games = GameLibrary::load(&games_path);
         let engines = SearchEngineRegistry::load(&engines_path);
+        let downloads = DownloadManagerState::load(&downloads_path);
         let mut adblock = AdBlockEngine::new();
         let _ = adblock.load_cache(&adblock_path);
         let search_engine = CairnEngine::open(&search_path)
@@ -96,10 +105,12 @@ impl AppCore {
             prefs_path,
             games_path,
             engines_path,
+            downloads_path,
             adblock_path,
             browser_state,
             games,
             engines,
+            downloads,
             adblock,
             search_engine,
             tab_drawer_open: false,
@@ -108,6 +119,7 @@ impl AppCore {
             prefs_dirty: false,
             games_dirty: false,
             engines_dirty: false,
+            downloads_dirty: false,
             search_dirty: false,
         }
     }
@@ -122,6 +134,7 @@ impl AppCore {
         root.insert("anti_fingerprint", Json::Bool(self.browser_state.anti_fingerprint));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("engines", self.engines.to_json());
+        root.insert("downloads", self.downloads.to_json());
         root.insert("fullscreen", Json::Bool(self.browser_state.fullscreen));
         root.insert("game_mode", Json::Bool(self.browser_state.game_mode_open));
         root.insert(
@@ -727,6 +740,96 @@ impl AppCore {
                 ops.push(Self::status_action("Search learning reset.".to_string()));
                 ops.push(self.push_state_action());
             }
+            "add_download" => {
+                let url = msg.get("url").and_then(Json::as_str).unwrap_or("");
+                let name = msg.get("filename").and_then(Json::as_str);
+                let mime = msg.get("mime_type").and_then(Json::as_str).unwrap_or("");
+                match self.downloads.enqueue(url, name, mime) {
+                    Ok(entry) => {
+                        self.downloads_dirty = true;
+                        let mut dl = Json::object();
+                        dl.insert("op", Json::String("android_download".to_string()));
+                        dl.insert("id", Json::Number(entry.id as f64));
+                        dl.insert("url", Json::String(entry.url));
+                        dl.insert("filename", Json::String(entry.filename.clone()));
+                        dl.insert("mime_type", Json::String(entry.mime_type));
+                        ops.push(dl);
+                        ops.push(Self::bg_save_action());
+                        ops.push(Self::status_action(format!("Downloading {}…", entry.filename)));
+                        ops.push(self.push_state_action());
+                    }
+                    Err(e) => ops.push(Self::warn_action(e)),
+                }
+            }
+            "open_download" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64)
+                    && let Some(entry) = self.downloads.find(id)
+                {
+                    let mut dl = Json::object();
+                    dl.insert("op", Json::String("android_open_download".to_string()));
+                    dl.insert("id", Json::Number(entry.id as f64));
+                    dl.insert("dm_id", Json::Number(entry.android_dm_id as f64));
+                    dl.insert("mime_type", Json::String(entry.mime_type.clone()));
+                    dl.insert("content_uri", Json::String(entry.content_uri.clone()));
+                    dl.insert("filename", Json::String(entry.filename.clone()));
+                    ops.push(dl);
+                }
+            }
+            "open_downloads_folder" => {
+                let mut dl = Json::object();
+                dl.insert("op", Json::String("android_open_downloads_folder".to_string()));
+                ops.push(dl);
+            }
+            "cancel_download" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    if let Some(dm_id) = self.downloads.cancel(id) {
+                        let mut dl = Json::object();
+                        dl.insert("op", Json::String("android_cancel_download".to_string()));
+                        dl.insert("dm_id", Json::Number(dm_id as f64));
+                        ops.push(dl);
+                    }
+                    self.downloads_dirty = true;
+                    ops.push(Self::bg_save_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "retry_download" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64)
+                    && let Some(entry) = self.downloads.reset_for_retry(id)
+                {
+                    self.downloads_dirty = true;
+                    let mut dl = Json::object();
+                    dl.insert("op", Json::String("android_download".to_string()));
+                    dl.insert("id", Json::Number(entry.id as f64));
+                    dl.insert("url", Json::String(entry.url));
+                    dl.insert("filename", Json::String(entry.filename.clone()));
+                    dl.insert("mime_type", Json::String(entry.mime_type));
+                    ops.push(dl);
+                    ops.push(Self::bg_save_action());
+                    ops.push(Self::status_action(format!("Retrying {}…", entry.filename)));
+                    ops.push(self.push_state_action());
+                }
+            }
+            "remove_download" => {
+                if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    if let Some(dm_id) = self.downloads.remove(id) {
+                        let mut dl = Json::object();
+                        dl.insert("op", Json::String("android_remove_download".to_string()));
+                        dl.insert("dm_id", Json::Number(dm_id as f64));
+                        ops.push(dl);
+                    }
+                    self.downloads_dirty = true;
+                    ops.push(Self::bg_save_action());
+                    ops.push(self.push_state_action());
+                }
+            }
+            "clear_completed_downloads" => {
+                if self.downloads.clear_finished() > 0 {
+                    self.downloads_dirty = true;
+                    ops.push(Self::bg_save_action());
+                }
+                ops.push(self.push_state_action());
+            }
             _ => {}
         }
 
@@ -1077,11 +1180,107 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeDownloadsJson(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let json = with_core(|c| c.downloads.to_json().to_json_string())
+        .unwrap_or_else(|| "{\"next_id\":1,\"active_count\":0,\"items\":[]}".to_string());
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeEnqueueDownload(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+    filename: JString,
+    mime_type: JString,
+) -> jstring {
+    let u = jstr(&mut env, url);
+    let f = jstr(&mut env, filename);
+    let m = jstr(&mut env, mime_type);
+    let f_opt = if f.trim().is_empty() { None } else { Some(f.as_str()) };
+    let res = with_core(|c| match c.downloads.enqueue(&u, f_opt, &m) {
+        Ok(entry) => {
+            c.downloads_dirty = true;
+            let mut o = Json::object();
+            o.insert("ok", Json::Bool(true));
+            o.insert("id", Json::Number(entry.id as f64));
+            o.insert("url", Json::String(entry.url));
+            o.insert("filename", Json::String(entry.filename));
+            o.insert("mime_type", Json::String(entry.mime_type));
+            o.to_json_string()
+        }
+        Err(e) => {
+            let mut o = Json::object();
+            o.insert("ok", Json::Bool(false));
+            o.insert("error", Json::String(e));
+            o.to_json_string()
+        }
+    })
+    .unwrap_or_else(|| "{\"ok\":false,\"error\":\"Core not initialized\"}".to_string());
+    to_jstring(&env, &res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeAttachDownloadDmId(
+    _env: JNIEnv,
+    _cls: JClass,
+    id: jlong,
+    dm_id: jlong,
+) {
+    let _ = with_core(|c| {
+        if c.downloads.attach_android_dm_id(id.max(0) as u64, dm_id) {
+            c.downloads_dirty = true;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeUpdateDownload(
+    mut env: JNIEnv,
+    _cls: JClass,
+    id: jlong,
+    dm_id: jlong,
+    status: JString,
+    downloaded_bytes: jlong,
+    total_bytes: jlong,
+    local_path: JString,
+    content_uri: JString,
+    error: JString,
+) -> jboolean {
+    let st = DownloadStatus::parse(&jstr(&mut env, status));
+    let lp = jstr(&mut env, local_path);
+    let cu = jstr(&mut env, content_uri);
+    let err = jstr(&mut env, error);
+    let changed = with_core(|c| {
+        let ch = c.downloads.update_progress(
+            id.max(0) as u64,
+            dm_id,
+            st,
+            downloaded_bytes.max(0) as u64,
+            total_bytes.max(0) as u64,
+            &lp,
+            &cu,
+            &err,
+        );
+        if ch {
+            c.downloads_dirty = true;
+        }
+        ch
+    })
+    .unwrap_or(false);
+    if changed { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
     _env: JNIEnv,
     _cls: JClass,
 ) {
-    let Some((prefs_opt, games_opt, engines_opt, adblock_opt, do_search_save)) = with_core(|c| {
+    let Some((prefs_opt, games_opt, engines_opt, downloads_opt, adblock_opt, do_search_save)) = with_core(|c| {
         let prefs = if c.prefs_dirty {
             c.prefs_dirty = false;
             Some((c.prefs_path.clone(), c.browser_state.prefs_json_string()))
@@ -1100,6 +1299,12 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
         } else {
             None
         };
+        let downloads = if c.downloads_dirty {
+            c.downloads_dirty = false;
+            Some((c.downloads_path.clone(), c.downloads.to_json().to_pretty_string()))
+        } else {
+            None
+        };
         let ab = c
             .adblock
             .take_dirty_cache_payload()
@@ -1108,7 +1313,7 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
         if search {
             c.search_dirty = false;
         }
-        (prefs, games, engines, ab, search)
+        (prefs, games, engines, downloads, ab, search)
     }) else {
         return;
     };
@@ -1132,6 +1337,13 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeSaveAll(
     {
         let _ = with_core(|c| {
             c.engines_dirty = true;
+        });
+    }
+    if let Some((path, body)) = downloads_opt
+        && atomic_write_file(&path, &body, "dl.tmp").is_err()
+    {
+        let _ = with_core(|c| {
+            c.downloads_dirty = true;
         });
     }
     if let Some((path, body)) = adblock_opt

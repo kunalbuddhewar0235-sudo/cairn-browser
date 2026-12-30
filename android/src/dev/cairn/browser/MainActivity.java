@@ -2,7 +2,12 @@ package dev.cairn.browser;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -11,6 +16,9 @@ import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
@@ -26,6 +34,7 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
+import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -67,12 +76,36 @@ public class MainActivity extends Activity {
     private static native String nativeCrawl(String url);
     private static native String nativeSeedDemo();
     private static native String nativeLiveSearch(String query, long seq);
+    private static native String nativeDownloadsJson();
+    private static native String nativeEnqueueDownload(String url, String filename, String mimeType);
+    private static native void nativeAttachDownloadDmId(long id, long dmId);
+    private static native boolean nativeUpdateDownload(
+            long id,
+            long dmId,
+            String status,
+            long downloadedBytes,
+            long totalBytes,
+            String localPath,
+            String contentUri,
+            String error
+    );
     private static native void nativeSaveAll();
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<Long, String> tabHosts = new ConcurrentHashMap<>();
     private final AtomicLong lastBadgePushMs = new AtomicLong(0);
     private final AtomicLong latestSearchSeq = new AtomicLong(0);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private DownloadManager downloadManager;
+    private BroadcastReceiver downloadReceiver;
+    private boolean downloadPollScheduled = false;
+    private final Runnable downloadPollTask = new Runnable() {
+        @Override
+        public void run() {
+            downloadPollScheduled = false;
+            pollActiveDownloads();
+        }
+    };
 
     private FrameLayout root;
     private FrameLayout contentContainer;
@@ -160,6 +193,7 @@ public class MainActivity extends Activity {
         applyThemeBars("dark");
         installImeInsetsListener();
         registerPredictiveBack();
+        initDownloadManager();
 
         String shellHtml = nativeInit(getFilesDir().getAbsolutePath());
         String bridgeShim = "<script>"
@@ -169,6 +203,27 @@ public class MainActivity extends Activity {
                 + "</script>";
         String patched = shellHtml.replace("<script>", bridgeShim + "<script>");
         shellView.loadDataWithBaseURL("https://cairn.local/", patched, "text/html", "utf-8", null);
+    }
+
+    private void initDownloadManager() {
+        downloadManager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        downloadReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) {
+                    pollActiveDownloads();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(downloadReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(downloadReceiver, filter);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void registerPredictiveBack() {
@@ -276,6 +331,11 @@ public class MainActivity extends Activity {
         public void setHasResults(final boolean value) {
             hasSearchResults = value;
         }
+
+        @JavascriptInterface
+        public void pollDownloads() {
+            runOnUiThread(MainActivity.this::pollActiveDownloads);
+        }
     }
 
     private void handleRustOps(String opsJson) {
@@ -304,6 +364,44 @@ public class MainActivity extends Activity {
                         latestSearchSeq.incrementAndGet();
                         openInTab(op.getLong("tab_id"), op.getString("url"), op.optBoolean("is_private", false));
                         break;
+                    case "android_download":
+                        enqueueAndroidDownload(
+                                op.getLong("id"),
+                                op.getString("url"),
+                                op.optString("filename", "download"),
+                                op.optString("mime_type", ""),
+                                null,
+                                null
+                        );
+                        break;
+                    case "android_open_download":
+                        openDownloadedItem(
+                                op.optLong("dm_id", -1),
+                                op.optString("content_uri", ""),
+                                op.optString("mime_type", ""),
+                                op.optString("filename", "")
+                        );
+                        break;
+                    case "android_open_downloads_folder":
+                        try {
+                            Intent iDl = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+                            iDl.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(iDl);
+                        } catch (Throwable ignored) {
+                            Toast.makeText(this, "Could not open Downloads app", Toast.LENGTH_SHORT).show();
+                        }
+                        break;
+                    case "android_cancel_download":
+                    case "android_remove_download": {
+                        long dmId = op.optLong("dm_id", -1);
+                        if (downloadManager != null && dmId >= 0) {
+                            try {
+                                downloadManager.remove(dmId);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        break;
+                    }
                     case "reload": {
                         WebView wv = tabViews.get(op.getLong("tab_id"));
                         if (wv != null) {
@@ -714,12 +812,9 @@ public class MainActivity extends Activity {
             }
 
             attachWebViewSwipeGestures(wv);
-            wv.setDownloadListener((dlUrl, ua, cd, mime, len) -> {
-                if (dlUrl != null && (dlUrl.startsWith("http://") || dlUrl.startsWith("https://"))) {
-                    Toast.makeText(MainActivity.this, "Opening download…", Toast.LENGTH_SHORT).show();
-                    tryLaunchExternalScheme(dlUrl);
-                }
-            });
+            final WebView dlRef = wv;
+            wv.setDownloadListener((dlUrl, ua, cd, mime, len) ->
+                    enqueueFromWebView(dlUrl, ua, cd, mime, dlRef.getUrl()));
 
             final WebView ref = wv;
             wv.setWebViewClient(new WebViewClient() {
@@ -1123,6 +1218,277 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void enqueueFromWebView(String dlUrl, String userAgent, String contentDisposition, String mimeType, String referer) {
+        if (dlUrl == null) {
+            return;
+        }
+        String low = dlUrl.toLowerCase();
+        if (!low.startsWith("http://") && !low.startsWith("https://")) {
+            evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__(\"Cannot download this link type directly.\");");
+            return;
+        }
+        String guessed = "download";
+        try {
+            guessed = URLUtil.guessFileName(dlUrl, contentDisposition, mimeType);
+        } catch (Throwable ignored) {
+        }
+        String safeMime = mimeType != null ? mimeType : "";
+        try {
+            JSONObject enq = new JSONObject(nativeEnqueueDownload(dlUrl, guessed, safeMime));
+            if (!enq.optBoolean("ok", false)) {
+                evalShell("window.__CAIRN_SAFETY_WARN__ && window.__CAIRN_SAFETY_WARN__("
+                        + JSONObject.quote(enq.optString("error", "Download blocked")) + ");");
+                return;
+            }
+            enqueueAndroidDownload(
+                    enq.getLong("id"),
+                    enq.getString("url"),
+                    enq.optString("filename", guessed),
+                    enq.optString("mime_type", safeMime),
+                    userAgent,
+                    referer
+            );
+            scheduleSaveAll();
+        } catch (Throwable ignored) {
+            Toast.makeText(this, "Could not start download", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void enqueueAndroidDownload(
+            long id,
+            String url,
+            String filename,
+            String mimeType,
+            String userAgent,
+            String referer
+    ) {
+        if (downloadManager == null) {
+            nativeUpdateDownload(id, -1, "failed", 0, 0, "", "", "DownloadManager unavailable");
+            pushDownloadsSnapshot();
+            return;
+        }
+        try {
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            req.setTitle(filename);
+            req.setDescription("Cairn Browser download");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            if (mimeType != null && !mimeType.isEmpty()) {
+                req.setMimeType(mimeType);
+            }
+            try {
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) {
+                    req.addRequestHeader("Cookie", cookie);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (userAgent != null && !userAgent.isEmpty()) {
+                req.addRequestHeader("User-Agent", userAgent);
+            }
+            if (referer != null && (referer.startsWith("http://") || referer.startsWith("https://"))) {
+                req.addRequestHeader("Referer", referer);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
+                } catch (Throwable ignored) {
+                    req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, filename);
+                }
+            } else {
+                req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, filename);
+            }
+            long dmId = downloadManager.enqueue(req);
+            nativeAttachDownloadDmId(id, dmId);
+            scheduleSaveAll();
+            pushDownloadsSnapshot();
+            Toast.makeText(this, "Downloading " + filename + " (Menu → Downloads)", Toast.LENGTH_SHORT).show();
+            scheduleDownloadPoll(450);
+        } catch (Throwable e) {
+            String msg = e.getMessage() != null ? e.getMessage() : "Could not enqueue download";
+            nativeUpdateDownload(id, -1, "failed", 0, 0, "", "", msg);
+            scheduleSaveAll();
+            pushDownloadsSnapshot();
+            Toast.makeText(this, "Download failed: " + filename, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openDownloadedItem(long dmId, String contentUri, String mimeType, String filename) {
+        Uri uri = null;
+        if (downloadManager != null && dmId >= 0) {
+            try {
+                uri = downloadManager.getUriForDownloadedFile(dmId);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (uri == null && contentUri != null && !contentUri.isEmpty()) {
+            try {
+                uri = Uri.parse(contentUri);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (uri == null) {
+            Toast.makeText(this, "File not available: " + filename, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String mime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "*/*";
+        try {
+            Intent open = new Intent(Intent.ACTION_VIEW);
+            open.setDataAndType(uri, mime);
+            open.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(open);
+        } catch (Throwable ignored) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_VIEW);
+                fallback.setDataAndType(uri, "*/*");
+                fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+            } catch (Throwable ignored2) {
+                try {
+                    Intent viewAll = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+                    viewAll.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(viewAll);
+                } catch (Throwable ignored3) {
+                    Toast.makeText(this, "No app found to open " + filename, Toast.LENGTH_SHORT).show();
+                }
+            }
+        }
+    }
+
+    private void pushDownloadsSnapshot() {
+        evalShell("window.__CAIRN_DOWNLOADS__ && window.__CAIRN_DOWNLOADS__(" + nativeDownloadsJson() + ");");
+    }
+
+    private void scheduleDownloadPoll(long delayMs) {
+        if (!downloadPollScheduled) {
+            downloadPollScheduled = true;
+            mainHandler.postDelayed(downloadPollTask, delayMs);
+        }
+    }
+
+    private void pollActiveDownloads() {
+        if (downloadManager == null) {
+            return;
+        }
+        boolean anyChanged = false;
+        boolean anyTerminal = false;
+        int stillActive = 0;
+        try {
+            JSONObject rootObj = new JSONObject(nativeDownloadsJson());
+            JSONArray items = rootObj.optJSONArray("items");
+            if (items == null) {
+                return;
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.getJSONObject(i);
+                String curStatus = item.optString("status", "");
+                if (!"queued".equals(curStatus) && !"downloading".equals(curStatus)) {
+                    continue;
+                }
+                long id = item.optLong("id", 0);
+                long dmId = item.optLong("android_dm_id", -1);
+                String filename = item.optString("filename", "download");
+                if (dmId < 0) {
+                    stillActive++;
+                    continue;
+                }
+                Cursor c = null;
+                try {
+                    c = downloadManager.query(new DownloadManager.Query().setFilterById(dmId));
+                    if (c == null || !c.moveToFirst()) {
+                        if (nativeUpdateDownload(id, dmId, "canceled", 0, 0, "", "", "Removed from Downloads")) {
+                            anyChanged = true;
+                            anyTerminal = true;
+                        }
+                        continue;
+                    }
+                    int stCol = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                    int dlCol = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                    int totCol = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                    int uriCol = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI);
+                    int reasonCol = c.getColumnIndex(DownloadManager.COLUMN_REASON);
+
+                    int dmStatus = stCol >= 0 ? c.getInt(stCol) : DownloadManager.STATUS_PENDING;
+                    long dlBytes = dlCol >= 0 ? Math.max(0L, c.getLong(dlCol)) : 0L;
+                    long totBytes = totCol >= 0 ? Math.max(0L, c.getLong(totCol)) : 0L;
+                    String localUri = (uriCol >= 0 && !c.isNull(uriCol)) ? c.getString(uriCol) : "";
+                    int reason = reasonCol >= 0 ? c.getInt(reasonCol) : 0;
+
+                    String nextStatus = "downloading";
+                    String err = "";
+                    String contentUri = "";
+                    if (dmStatus == DownloadManager.STATUS_PENDING) {
+                        nextStatus = "queued";
+                        stillActive++;
+                    } else if (dmStatus == DownloadManager.STATUS_RUNNING
+                            || dmStatus == DownloadManager.STATUS_PAUSED) {
+                        nextStatus = "downloading";
+                        stillActive++;
+                    } else if (dmStatus == DownloadManager.STATUS_SUCCESSFUL) {
+                        nextStatus = "completed";
+                        anyTerminal = true;
+                        try {
+                            Uri fUri = downloadManager.getUriForDownloadedFile(dmId);
+                            if (fUri != null) {
+                                contentUri = fUri.toString();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    } else if (dmStatus == DownloadManager.STATUS_FAILED) {
+                        nextStatus = "failed";
+                        err = downloadReasonText(reason);
+                        anyTerminal = true;
+                    }
+                    boolean changed = nativeUpdateDownload(id, dmId, nextStatus, dlBytes, totBytes, localUri, contentUri, err);
+                    if (changed) {
+                        anyChanged = true;
+                        if ("completed".equals(nextStatus) && !"completed".equals(curStatus)) {
+                            Toast.makeText(this, "Downloaded " + filename, Toast.LENGTH_SHORT).show();
+                        } else if ("failed".equals(nextStatus) && !"failed".equals(curStatus)) {
+                            Toast.makeText(this, "Download failed: " + filename, Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                } finally {
+                    if (c != null) {
+                        c.close();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (anyChanged) {
+            pushDownloadsSnapshot();
+        }
+        if (anyTerminal) {
+            scheduleSaveAll();
+        }
+        if (stillActive > 0) {
+            scheduleDownloadPoll(600);
+        }
+    }
+
+    private static String downloadReasonText(int reason) {
+        switch (reason) {
+            case DownloadManager.ERROR_CANNOT_RESUME:
+                return "Cannot resume";
+            case DownloadManager.ERROR_DEVICE_NOT_FOUND:
+                return "Storage unavailable";
+            case DownloadManager.ERROR_FILE_ALREADY_EXISTS:
+                return "File already exists";
+            case DownloadManager.ERROR_FILE_ERROR:
+                return "File write error";
+            case DownloadManager.ERROR_HTTP_DATA_ERROR:
+                return "Network data error";
+            case DownloadManager.ERROR_INSUFFICIENT_SPACE:
+                return "Not enough storage";
+            case DownloadManager.ERROR_TOO_MANY_REDIRECTS:
+                return "Too many redirects";
+            case DownloadManager.ERROR_UNHANDLED_HTTP_CODE:
+                return "Server rejected download";
+            default:
+                return reason >= 400 && reason < 600 ? ("HTTP " + reason) : "Download failed";
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -1130,6 +1496,7 @@ public class MainActivity extends Activity {
         if (active != null) {
             active.onResume();
         }
+        pollActiveDownloads();
     }
 
     @Override
@@ -1143,6 +1510,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(downloadPollTask);
+        if (downloadReceiver != null) {
+            try {
+                unregisterReceiver(downloadReceiver);
+            } catch (Throwable ignored) {
+            }
+            downloadReceiver = null;
+        }
         if (Build.VERSION.SDK_INT >= 33 && backInvokedCallback != null) {
             try {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);

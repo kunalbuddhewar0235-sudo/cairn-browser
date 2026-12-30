@@ -2,6 +2,7 @@
 
 mod adblock;
 mod chrome;
+mod downloads;
 mod engines;
 mod games;
 mod motion;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use cairn_search::crawler::CrawlConfig;
 use cairn_search::demo::start_demo_site;
 use cairn_search::engine::{tls_backend_name, CairnEngine};
+use cairn_search::http_client::{fetch, HttpConfig};
 use cairn_search::inspect_url_safety;
 use cairn_search::instant::compute_instant_answer;
 use cairn_search::json::Json;
@@ -33,6 +35,7 @@ use wry::{Rect, WebView, WebViewBuilder};
 
 use crate::adblock::AdBlockEngine;
 use crate::chrome::render_shell_document;
+use crate::downloads::{DownloadManagerState, DownloadStatus};
 use crate::engines::SearchEngineRegistry;
 use crate::games::GameLibrary;
 use crate::motion::{benchmark_120fps, MotionState, TARGET_FRAME_TIME};
@@ -55,6 +58,7 @@ enum UserEvent {
     GameAdded(String),
     CrawlFinished(String),
     LiveSearchDone(u64, String),
+    DownloadsChanged(Option<String>),
     SafetyWarning(String),
 }
 
@@ -316,6 +320,8 @@ USAGE:\n  \
                     && html.contains("omniSuggest")
                     && html.contains("setHttpsBtn")
                     && html.contains("btnCompactWal")
+                    && html.contains("downloadsSheet")
+                    && html.contains("openDownloadsFromSettings")
             );
             let bench = benchmark_120fps(360);
             assert_eq!(bench.missed_budget_frames, 0);
@@ -349,6 +355,7 @@ fn run_browser() -> Result<(), String> {
     let prefs_path = data_dir.join("prefs.json");
     let games_path = data_dir.join("games.json");
     let engines_path = data_dir.join("engines.json");
+    let downloads_path = data_dir.join("downloads.json");
     let adblock_path = data_dir.join("adblock_cache.txt");
     let search_path = data_dir.join("cairn.state");
 
@@ -356,6 +363,7 @@ fn run_browser() -> Result<(), String> {
     browser_state.load_prefs(&prefs_path);
     let games = Arc::new(Mutex::new(GameLibrary::load(&games_path)));
     let mut engines = SearchEngineRegistry::load(&engines_path);
+    let downloads = Arc::new(Mutex::new(DownloadManagerState::load(&downloads_path)));
 
     let mut ab_init = AdBlockEngine::new();
     let _ = ab_init.load_cache(&adblock_path);
@@ -382,7 +390,7 @@ fn run_browser() -> Result<(), String> {
     let shell_webview = WebViewBuilder::new()
         .with_custom_protocol("cairn".to_string(), move |_id, request| {
             let uri = request.uri().to_string();
-            let body = if uri.contains("shell") || uri.contains("home") || uri.contains("games") || uri.ends_with('/') {
+            let body = if uri.contains("shell") || uri.contains("home") || uri.contains("games") || uri.contains("downloads") || uri.ends_with('/') {
                 shell_html.as_bytes().to_vec()
             } else {
                 b"Not found".to_vec()
@@ -419,6 +427,7 @@ fn run_browser() -> Result<(), String> {
                       gl: &Arc<Mutex<GameLibrary>>,
                       ab: &Arc<Mutex<AdBlockEngine>>,
                       se: &Arc<Mutex<CairnEngine>>,
+                      dl: &Arc<Mutex<DownloadManagerState>>,
                       eng_reg: &SearchEngineRegistry,
                       tab_drawer_open: bool| {
         let mut root = Json::object();
@@ -430,6 +439,10 @@ fn run_browser() -> Result<(), String> {
         root.insert("anti_fingerprint", Json::Bool(bs.anti_fingerprint));
         root.insert("tls_backend", Json::String(tls_backend_name().to_string()));
         root.insert("engines", eng_reg.to_json());
+        {
+            let d = dl.lock().unwrap_or_else(|e| e.into_inner());
+            root.insert("downloads", d.to_json());
+        }
         root.insert("fullscreen", Json::Bool(bs.fullscreen));
         root.insert("game_mode", Json::Bool(bs.game_mode_open));
         root.insert("compact_dock", Json::Bool(!bs.active().is_internal() && !bs.game_mode_open));
@@ -621,6 +634,7 @@ fn run_browser() -> Result<(), String> {
                 let _ = browser_state.save_prefs(&prefs_path);
                 let _ = games.lock().unwrap_or_else(|e| e.into_inner()).save(&games_path);
                 let _ = engines.save(&engines_path);
+                let _ = downloads.lock().unwrap_or_else(|e| e.into_inner()).save(&downloads_path);
                 let _ = adblock.lock().unwrap_or_else(|e| e.into_inner()).save_cache(&adblock_path);
                 let _ = search_engine.lock().unwrap_or_else(|e| e.into_inner()).save();
                 *control_flow = ControlFlow::Exit;
@@ -632,17 +646,17 @@ fn run_browser() -> Result<(), String> {
                 UserEvent::TitleChanged(tab_id, title) => {
                     if let Some(t) = browser_state.tabs.iter_mut().find(|t| t.id == tab_id) {
                         t.title = title;
-                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                     }
                 }
                 UserEvent::Navigated(tab_id, url) => {
                     if let Some(t) = browser_state.tabs.iter_mut().find(|t| t.id == tab_id) {
                         t.sync_url(url);
-                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                     }
                 }
                 UserEvent::AdblockBlocked => {
-                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                 }
                 UserEvent::SafetyWarning(msg) => {
                     let js = format!(
@@ -655,8 +669,20 @@ fn run_browser() -> Result<(), String> {
                     if seq == 0 || live_search_seq.load(Ordering::Relaxed) == seq {
                         let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({res_json});");
                         let _ = shell_webview.evaluate_script(&js);
-                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                     }
+                }
+                UserEvent::DownloadsChanged(opt_msg) => {
+                    if let Some(msg) = opt_msg {
+                        let js = format!(
+                            "window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});",
+                            Json::String(msg).to_json_string()
+                        );
+                        let _ = shell_webview.evaluate_script(&js);
+                    }
+                    let dl_json = downloads.lock().unwrap_or_else(|e| e.into_inner()).to_json().to_json_string();
+                    let js = format!("window.__CAIRN_DOWNLOADS__ && window.__CAIRN_DOWNLOADS__({dl_json});");
+                    let _ = shell_webview.evaluate_script(&js);
                 }
                 UserEvent::AdblockSynced(msg) | UserEvent::CrawlFinished(msg) | UserEvent::GameAdded(msg) => {
                     let js = format!(
@@ -664,7 +690,7 @@ fn run_browser() -> Result<(), String> {
                         Json::String(msg).to_json_string()
                     );
                     let _ = shell_webview.evaluate_script(&js);
-                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                 }
                 UserEvent::GameIpc(_tab_id, raw) => {
                     if let Ok(msg) = Json::parse(&raw) {
@@ -678,14 +704,14 @@ fn run_browser() -> Result<(), String> {
                                 });
                                 motion.fullscreen_blend.set_target(if browser_state.fullscreen { 1.0 } else { 0.0 });
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                             Some("exit_fullscreen") if browser_state.fullscreen => {
                                 browser_state.fullscreen = false;
                                 window.set_fullscreen(None);
                                 motion.fullscreen_blend.set_target(0.0);
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                             Some("ad_blocked") => {
                                 if let Some(host) = msg.get("host").and_then(Json::as_str) {
@@ -695,7 +721,7 @@ fn run_browser() -> Result<(), String> {
                                         *guard.recent_blocked_hosts.entry(host.to_string()).or_insert(0) += 1;
                                     }
                                 }
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                             _ => {}
                         }
@@ -706,7 +732,7 @@ fn run_browser() -> Result<(), String> {
                     let kind = msg.get("type").and_then(Json::as_str).unwrap_or("");
                     match kind {
                         "ready" => {
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
                         }
                         "suggest_open" => {
@@ -840,7 +866,7 @@ fn run_browser() -> Result<(), String> {
                                 }
                             }
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "search_click" => {
                             if let (Some(qid), Some(did), Some(url)) = (
@@ -865,7 +891,7 @@ fn run_browser() -> Result<(), String> {
                                         browser_state.active_mut().navigate(safe_url.clone(), Some(safe_url.clone()));
                                         ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, tab_id, is_priv, &safe_url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                         apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                        push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                                     }
                                     Err(e) => {
                                         let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -883,7 +909,7 @@ fn run_browser() -> Result<(), String> {
                                 let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = eng.record_rating(qid, did as u32, if rating >= 0 { 1 } else { -1 });
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "set_search_engine" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_str)
@@ -894,7 +920,7 @@ fn run_browser() -> Result<(), String> {
                                 let js = format!("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});", Json::String(note).to_json_string());
                                 let _ = shell_webview.evaluate_script(&js);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "add_search_engine" => {
                             let name = msg.get("name").and_then(Json::as_str).unwrap_or("");
@@ -909,7 +935,7 @@ fn run_browser() -> Result<(), String> {
                             };
                             let js = format!("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});", Json::String(note).to_json_string());
                             let _ = shell_webview.evaluate_script(&js);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "remove_search_engine" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_str)
@@ -917,21 +943,21 @@ fn run_browser() -> Result<(), String> {
                             {
                                 let _ = engines.save(&engines_path);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "new_tab" => {
                             live_search_seq.fetch_add(1, Ordering::Relaxed);
                             browser_state.game_mode_open = false;
                             browser_state.open_tab(HOME_URL, "Cairn Home");
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "new_private_tab" => {
                             live_search_seq.fetch_add(1, Ordering::Relaxed);
                             browser_state.game_mode_open = false;
                             browser_state.open_private_tab();
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "switch_tab" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_u64) {
@@ -939,7 +965,7 @@ fn run_browser() -> Result<(), String> {
                                 browser_state.game_mode_open = false;
                                 browser_state.switch_tab(id);
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "switch_tab_rel" => {
@@ -954,7 +980,7 @@ fn run_browser() -> Result<(), String> {
                                     browser_state.game_mode_open = false;
                                     browser_state.switch_tab(next_id);
                                     apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                    push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                                 }
                             }
                         }
@@ -966,7 +992,7 @@ fn run_browser() -> Result<(), String> {
                                     tab_private_flags.remove(&id);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "go_back" => {
@@ -978,7 +1004,7 @@ fn run_browser() -> Result<(), String> {
                                     ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "go_forward" => {
@@ -990,7 +1016,7 @@ fn run_browser() -> Result<(), String> {
                                     ensure_content_view(&mut content_views, &mut tab_hosts, &mut tab_private_flags, id, is_priv, &url, &window, &adblock, browser_state.anti_fingerprint, &proxy);
                                 }
                                 apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "reload" => {
@@ -1011,41 +1037,41 @@ fn run_browser() -> Result<(), String> {
                             browser_state.theme = browser_state.theme.toggle();
                             motion.theme_blend.set_target(if browser_state.theme == state::Theme::PureLight { 1.0 } else { 0.0 });
                             let _ = browser_state.save_prefs(&prefs_path);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "set_hand" => {
                             if let Some(m) = msg.get("mode").and_then(Json::as_str) {
                                 browser_state.hand_mode = HandMode::parse(m);
                                 let _ = browser_state.save_prefs(&prefs_path);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "toggle_motion" => {
                             browser_state.smooth_120fps = !browser_state.smooth_120fps;
                             let _ = browser_state.save_prefs(&prefs_path);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "toggle_https_only" => {
                             browser_state.https_only = !browser_state.https_only;
                             let _ = browser_state.save_prefs(&prefs_path);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "toggle_strip_tracking" => {
                             browser_state.strip_tracking = !browser_state.strip_tracking;
                             let _ = browser_state.save_prefs(&prefs_path);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "toggle_anti_fingerprint" => {
                             browser_state.anti_fingerprint = !browser_state.anti_fingerprint;
                             let _ = browser_state.save_prefs(&prefs_path);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "compact_wal" => {
                             let reclaimed = search_engine.lock().unwrap_or_else(|e| e.into_inner()).compact().unwrap_or(0);
                             let note = format!("Compacted Cairn WAL ({reclaimed} bytes reclaimed).");
                             let js = format!("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});", Json::String(note).to_json_string());
                             let _ = shell_webview.evaluate_script(&js);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "clear_data" => {
                             let removed = browser_state.close_private_tabs();
@@ -1059,7 +1085,7 @@ fn run_browser() -> Result<(), String> {
                             let js = "window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__(\"Cleared recent searches & closed private tabs.\");";
                             let _ = shell_webview.evaluate_script(js);
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "toggle_game_mode" => {
                             browser_state.game_mode_open = msg.get("open").and_then(Json::as_bool).unwrap_or(!browser_state.game_mode_open);
@@ -1073,7 +1099,7 @@ fn run_browser() -> Result<(), String> {
                             }
                             motion.game_mode_blend.set_target(if browser_state.game_mode_open { 1.0 } else { 0.0 });
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "set_loops" => {
                             if let Some(k) = msg.get("loops").and_then(Json::as_u64) {
@@ -1086,7 +1112,7 @@ fn run_browser() -> Result<(), String> {
                                 let note = format!("Reasoning loops set to {clamped}×.");
                                 let js = format!("window.__CAIRN_STATUS__ && window.__CAIRN_STATUS__({});", Json::String(note).to_json_string());
                                 let _ = shell_webview.evaluate_script(&js);
-                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                             }
                         }
                         "add_game" => {
@@ -1129,7 +1155,7 @@ fn run_browser() -> Result<(), String> {
                                 let _ = lib.toggle_favorite(id);
                                 let _ = lib.save(&games_path);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "remove_game" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_u64) {
@@ -1138,7 +1164,7 @@ fn run_browser() -> Result<(), String> {
                                     let _ = lib.save(&games_path);
                                 }
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "launch_game" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_u64) {
@@ -1165,7 +1191,7 @@ fn run_browser() -> Result<(), String> {
                                                 motion.fullscreen_blend.set_target(1.0);
                                             }
                                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                                         }
                                         Err(e) => {
                                             let _ = proxy.send_event(UserEvent::SafetyWarning(e));
@@ -1187,7 +1213,7 @@ fn run_browser() -> Result<(), String> {
                             });
                             motion.fullscreen_blend.set_target(if browser_state.fullscreen { 1.0 } else { 0.0 });
                             apply_layout(&window, &shell_webview, &content_views, &browser_state, last_dock_h, sheet_open, suggest_open);
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "adblock_toggle" => {
                             {
@@ -1196,7 +1222,7 @@ fn run_browser() -> Result<(), String> {
                                 ab.dirty = true;
                                 let _ = ab.save_cache(&adblock_path);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "adblock_toggle_source" => {
                             if let Some(id) = msg.get("id").and_then(Json::as_str) {
@@ -1207,7 +1233,7 @@ fn run_browser() -> Result<(), String> {
                                 }
                                 let _ = ab.save_cache(&adblock_path);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "adblock_add_rule" => {
                             if let Some(rule) = msg.get("rule").and_then(Json::as_str) {
@@ -1215,7 +1241,7 @@ fn run_browser() -> Result<(), String> {
                                 ab.add_custom_rule(rule);
                                 let _ = ab.save_cache(&adblock_path);
                             }
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
                         }
                         "adblock_sync" => {
                             let ab_arc = Arc::clone(&adblock);
@@ -1308,7 +1334,96 @@ fn run_browser() -> Result<(), String> {
                         "reset_learning" => {
                             let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
                             eng.reset_learning();
-                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &engines, tab_drawer_open);
+                            push_state(&shell_webview, &browser_state, &games, &adblock, &search_engine, &downloads, &engines, tab_drawer_open);
+                        }
+                        "add_download" => {
+                            let url = msg.get("url").and_then(Json::as_str).unwrap_or("");
+                            let name = msg.get("filename").and_then(Json::as_str);
+                            let mime = msg.get("mime_type").and_then(Json::as_str).unwrap_or("");
+                            let res = downloads.lock().unwrap_or_else(|e| e.into_inner()).enqueue(url, name, mime);
+                            match res {
+                                Ok(entry) => {
+                                    let _ = downloads.lock().unwrap_or_else(|e| e.into_inner()).save(&downloads_path);
+                                    let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Downloading {}…", entry.filename))));
+                                    spawn_desktop_download(
+                                        entry.id,
+                                        entry.url,
+                                        entry.filename,
+                                        Arc::clone(&downloads),
+                                        downloads_path.clone(),
+                                        default_downloads_dir(&data_dir),
+                                        proxy.clone(),
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = proxy.send_event(UserEvent::SafetyWarning(e));
+                                }
+                            }
+                        }
+                        "open_download" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let path_opt = downloads
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .find(id)
+                                    .map(|e| e.local_path.clone());
+                                if let Some(p) = path_opt && !p.is_empty() {
+                                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                                }
+                            }
+                        }
+                        "open_downloads_folder" => {
+                            let dir = default_downloads_dir(&data_dir);
+                            let _ = fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                        }
+                        "cancel_download" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let mut dl = downloads.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = dl.cancel(id);
+                                let _ = dl.save(&downloads_path);
+                            }
+                            let _ = proxy.send_event(UserEvent::DownloadsChanged(None));
+                        }
+                        "retry_download" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let entry_opt = {
+                                    let mut dl = downloads.lock().unwrap_or_else(|e| e.into_inner());
+                                    let r = dl.reset_for_retry(id);
+                                    if r.is_some() {
+                                        let _ = dl.save(&downloads_path);
+                                    }
+                                    r
+                                };
+                                if let Some(entry) = entry_opt {
+                                    let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Retrying {}…", entry.filename))));
+                                    spawn_desktop_download(
+                                        entry.id,
+                                        entry.url,
+                                        entry.filename,
+                                        Arc::clone(&downloads),
+                                        downloads_path.clone(),
+                                        default_downloads_dir(&data_dir),
+                                        proxy.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        "remove_download" => {
+                            if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                                let mut dl = downloads.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = dl.remove(id);
+                                let _ = dl.save(&downloads_path);
+                            }
+                            let _ = proxy.send_event(UserEvent::DownloadsChanged(None));
+                        }
+                        "clear_completed_downloads" => {
+                            {
+                                let mut dl = downloads.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = dl.clear_finished();
+                                let _ = dl.save(&downloads_path);
+                            }
+                            let _ = proxy.send_event(UserEvent::DownloadsChanged(None));
                         }
                         _ => {}
                     }
@@ -1441,4 +1556,129 @@ fn attach_webkit_cosmetic_stylesheet(wv: &WebView, cosmetic_css: &str, enabled: 
         );
         ucm.add_style_sheet(&sheet);
     }
+}
+
+fn default_downloads_dir(data_dir: &std::path::Path) -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DOWNLOAD_DIR")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg);
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join("Downloads");
+    }
+    data_dir.join("downloads")
+}
+
+fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+    let base = dir.join(filename);
+    if !base.exists() {
+        return base;
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 12 => (s, Some(e)),
+        _ => (filename, None),
+    };
+    for idx in 1..1000 {
+        let next = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = dir.join(next);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn spawn_desktop_download(
+    id: u64,
+    url: String,
+    filename: String,
+    downloads: Arc<Mutex<DownloadManagerState>>,
+    downloads_path: PathBuf,
+    target_dir: PathBuf,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    thread::spawn(move || {
+        let parsed = match ParsedUrl::parse(&url) {
+            Ok(p) => p,
+            Err(e) => {
+                let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                let _ = dl.update_progress(id, -1, DownloadStatus::Failed, 0, 0, "", "", &e);
+                let _ = dl.save(&downloads_path);
+                let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Download failed: {filename}"))));
+                return;
+            }
+        };
+        {
+            let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = dl.update_progress(id, -1, DownloadStatus::Downloading, 0, 0, "", "", "");
+            let _ = dl.save(&downloads_path);
+        }
+        let _ = proxy.send_event(UserEvent::DownloadsChanged(None));
+
+        let cfg = HttpConfig {
+            user_agent: "CairnBrowser/0.6".to_string(),
+            timeout: Duration::from_secs(120),
+            max_body_bytes: 256 * 1024 * 1024,
+            max_redirects: 8,
+            enable_openssl_tls: true,
+            block_private_ips: true,
+        };
+        match fetch(&parsed, &cfg) {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                let canceled = downloads
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .find(id)
+                    .is_none_or(|e| e.status == DownloadStatus::Canceled);
+                if canceled {
+                    return;
+                }
+                if let Err(e) = fs::create_dir_all(&target_dir) {
+                    let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                    let msg = format!("mkdir failed: {e}");
+                    let _ = dl.update_progress(id, -1, DownloadStatus::Failed, 0, 0, "", "", &msg);
+                    let _ = dl.save(&downloads_path);
+                    let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Download failed: {filename}"))));
+                    return;
+                }
+                let out_path = unique_download_path(&target_dir, &filename);
+                match fs::write(&out_path, &resp.body) {
+                    Ok(()) => {
+                        let sz = resp.body.len() as u64;
+                        let path_s = out_path.to_string_lossy().into_owned();
+                        let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                        let _ = dl.update_progress(id, -1, DownloadStatus::Completed, sz, sz, &path_s, "", "");
+                        let _ = dl.save(&downloads_path);
+                        let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Downloaded {filename}"))));
+                    }
+                    Err(e) => {
+                        let msg = format!("write failed: {e}");
+                        let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                        let _ = dl.update_progress(id, -1, DownloadStatus::Failed, 0, 0, "", "", &msg);
+                        let _ = dl.save(&downloads_path);
+                        let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Download failed: {filename}"))));
+                    }
+                }
+            }
+            Ok(resp) => {
+                let msg = format!("HTTP {}", resp.status);
+                let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                let _ = dl.update_progress(id, -1, DownloadStatus::Failed, 0, 0, "", "", &msg);
+                let _ = dl.save(&downloads_path);
+                let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Download failed: {filename} ({msg})"))));
+            }
+            Err(e) => {
+                let mut dl = downloads.lock().unwrap_or_else(|err| err.into_inner());
+                let _ = dl.update_progress(id, -1, DownloadStatus::Failed, 0, 0, "", "", &e);
+                let _ = dl.save(&downloads_path);
+                let _ = proxy.send_event(UserEvent::DownloadsChanged(Some(format!("Download failed: {filename}"))));
+            }
+        }
+    });
 }

@@ -419,6 +419,45 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     color: var(--text); line-height: 1.35;
   }
   .badge.shield { color: var(--shield); border-color: transparent; background: var(--shield-bg); }
+  .nav-btn { position: relative; }
+  .dl-dot {
+    display: none; position: absolute; top: 8px; right: 16px;
+    width: 6px; height: 6px; border-radius: 50%; background: var(--shield);
+  }
+  .nav-btn.has-dl .dl-dot { display: block; }
+  .dl-item {
+    padding: 12px 0; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .dl-item:last-child { border-bottom: none; }
+  .dl-top { display: flex; align-items: center; gap: 10px; }
+  .dl-ico {
+    width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+    background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--text); display: inline-flex; align-items: center; justify-content: center;
+  }
+  .dl-ico.done { color: var(--shield); background: var(--shield-bg); border-color: transparent; }
+  .dl-ico.fail { color: var(--danger); background: var(--danger-bg); border-color: transparent; }
+  .dl-info { flex: 1; min-width: 0; }
+  .dl-name { font-size: 13.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl-prog {
+    height: 3px; border-radius: 999px; background: var(--surface-2); overflow: hidden;
+  }
+  .dl-prog > span {
+    display: block; height: 100%; background: var(--shield); border-radius: 999px;
+    transition: width 220ms var(--ease);
+  }
+  .dl-prog.indet > span {
+    width: 38%; animation: slide-progress 1.15s infinite ease-in-out;
+  }
+  .dl-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .dl-empty {
+    text-align: center; padding: 28px 12px; color: var(--muted);
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .dl-empty strong { color: var(--text); font-size: 14px; }
+  .dl-empty span { font-size: 12px; }
 
   /* Buttons, Segmented Controls, Switches & Sheets */
   .btn {
@@ -562,6 +601,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
           <span class="badge shield" id="blockedBadge">0</span>
         </button>
         <button class="nav-btn" id="btnSettings" title="Menu">
+          <span class="dl-dot"></span>
           <svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
         </button>
       </div>
@@ -652,12 +692,37 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   </div>
 </div>
 
+<!-- Downloads Sheet -->
+<div class="sheet-backdrop" id="downloadsSheet">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
+      <div style="min-width:0;">
+        <h3>Downloads</h3>
+        <p class="sub" id="dlSub" style="margin-bottom:0;">0 items</p>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn sm" id="btnDlFolder">Folder</button>
+        <button class="btn sm danger" id="btnDlClear">Clear</button>
+      </div>
+    </div>
+    <form id="dlAddForm" style="display:flex;gap:6px;margin-bottom:10px;">
+      <input id="dlUrlInput" class="inline-input" type="url" placeholder="Paste file URL (https://...)" style="flex:1;padding:8px 11px;font-size:13px;" required>
+      <button class="btn sm primary" type="submit">Download</button>
+    </form>
+    <div id="downloadsList"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+      <button class="btn sm" data-close="downloadsSheet">Done</button>
+    </div>
+  </div>
+</div>
+
 <!-- Minimal Menu / Settings Sheet -->
 <div class="sheet-backdrop" id="settingsSheet">
   <div class="sheet">
     <div class="sheet-handle"></div>
     <h3>Menu</h3>
-    <p class="sub" id="menuMeta">Cairn v0.5.0 • Pure OLED</p>
+    <p class="sub" id="menuMeta">Cairn v0.6.0 • Pure OLED</p>
     <div class="quick-actions">
       <button class="btn qa-btn" id="btnNewTab">
         <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
@@ -675,6 +740,13 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         <svg class="ico" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
         Reload
       </button>
+    </div>
+    <div class="row">
+      <div><strong>Downloads</strong><div class="sub" id="dlMenuSub">Queue &amp; saved files</div></div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="badge" id="dlMenuBadge">0</span>
+        <button class="btn sm" id="openDownloadsFromSettings">Open</button>
+      </div>
     </div>
     <div class="row">
       <div><strong>Reasoning Loops</strong><div class="sub">Dory-style BPTT ranker (1× fast – 4× deep)</div></div>
@@ -759,6 +831,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     gamepad: `<svg class="ico xs" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 10v4M6 12h4"/></svg>`,
     eye: `<svg class="ico xs" viewBox="0 0 24 24"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="2.5"/></svg>`,
     globe: `<svg class="ico xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
+    download: `<svg class="ico sm" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 19h14"/></svg>`,
+    check: `<svg class="ico sm" viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>`,
+    alert: `<svg class="ico sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>`,
   };
 
   const send = (msg) => {
@@ -780,6 +855,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     tabs: [],
     games: [],
     engines: { default_id: "cairn", engines: [] },
+    downloads: { next_id: 1, active_count: 0, items: [] },
     tls_backend: "",
     recent_searches: [],
     search: { documents: 0, total_clicks: 0, mean_reciprocal_rank: 0, wal_bytes: 0, recurrent_loops: 2, recurrent_updates: 0 },
@@ -804,6 +880,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   let lastTabStripKey = "";
   let lastEnginesKey = "";
   let lastAbSourcesKey = "";
+  let lastDownloadsKey = "";
 
   function activeEngine() {
     const list = (app.engines && app.engines.engines) || [];
@@ -839,6 +916,14 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   function submitOmnibox(rawVal) {
     const v = String(rawVal || "").trim();
     if (!v) return;
+    if (v.toLowerCase() === "cairn://downloads") {
+      clearTimeout(blurTimer);
+      setSuggestOpen("hero", false);
+      setSuggestOpen("omni", false);
+      setTyping(false);
+      openSheet("downloadsSheet");
+      return;
+    }
     clearTimeout(blurTimer);
     setSuggestOpen("hero", false);
     setSuggestOpen("omni", false);
@@ -1200,7 +1285,113 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
     document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} BPTT learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.5.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.6.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    renderDownloads();
+  }
+
+  window.__CAIRN_DOWNLOADS__ = (dl) => {
+    if (dl && typeof dl === "object") {
+      app.downloads = dl;
+      renderDownloads();
+    }
+  };
+
+  function renderDownloads() {
+    const dl = app.downloads || { items: [], active_count: 0 };
+    const items = dl.items || [];
+    const active = Number(dl.active_count || 0);
+    const done = items.filter(i => i.status === "completed").length;
+
+    const btnSettings = document.getElementById("btnSettings");
+    if (btnSettings) btnSettings.classList.toggle("has-dl", active > 0);
+    const badge = document.getElementById("dlMenuBadge");
+    if (badge) {
+      badge.textContent = active > 0 ? `${active} active` : `${items.length}`;
+      badge.classList.toggle("shield", active > 0);
+    }
+    const menuSub = document.getElementById("dlMenuSub");
+    if (menuSub) {
+      menuSub.textContent = active > 0
+        ? `${active} downloading · ${done} saved`
+        : (items.length ? `${done} saved · ${items.length} total` : "Queue & saved files");
+    }
+    const sub = document.getElementById("dlSub");
+    if (sub) {
+      sub.textContent = active > 0
+        ? `${active} active · ${done} completed`
+        : (items.length ? `${items.length} item${items.length === 1 ? "" : "s"}` : "0 items");
+    }
+    const clearBtn = document.getElementById("btnDlClear");
+    if (clearBtn) {
+      clearBtn.disabled = !items.some(i => i.status !== "queued" && i.status !== "downloading");
+    }
+
+    const listEl = document.getElementById("downloadsList");
+    if (!listEl) return;
+    const key = items.map(i => `${i.id}|${i.status}|${i.downloaded_bytes}|${i.total_bytes}|${i.error}`).join("\n");
+    if (key === lastDownloadsKey) return;
+    lastDownloadsKey = key;
+    const prevScroll = listEl.scrollTop;
+
+    if (!items.length) {
+      listEl.innerHTML = `<div class="dl-empty">${ICONS.download}<strong>No downloads yet</strong><span>Tap any download link or paste a file URL above.</span></div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map(item => {
+      const st = item.status || "queued";
+      const dlBytes = Number(item.downloaded_bytes || 0);
+      const totBytes = Number(item.total_bytes || 0);
+      const pct = totBytes > 0 ? Math.min(100, Math.round((dlBytes / totBytes) * 100)) : 0;
+      const isAct = st === "queued" || st === "downloading";
+      const host = shortHost(item.url || "");
+      const icoCls = st === "completed" ? "done" : (st === "failed" ? "fail" : "");
+      const icoSvg = st === "completed" ? ICONS.check : (st === "failed" ? ICONS.alert : ICONS.download);
+      let meta = host;
+      if (st === "downloading") {
+        meta = totBytes > 0
+          ? `${formatBytes(dlBytes)} / ${formatBytes(totBytes)} (${pct}%) · ${host}`
+          : `${formatBytes(dlBytes)} downloaded · ${host}`;
+      } else if (st === "queued") {
+        meta = `Queued · ${host}`;
+      } else if (st === "completed") {
+        meta = `${totBytes > 0 ? formatBytes(totBytes) : formatBytes(dlBytes)} · Saved · ${host}`;
+      } else if (st === "failed") {
+        meta = `${item.error || "Download failed"} · ${host}`;
+      } else if (st === "canceled") {
+        meta = `Canceled · ${host}`;
+      }
+      const progHtml = isAct
+        ? `<div class="dl-prog ${totBytes > 0 ? "" : "indet"}"><span style="${totBytes > 0 ? `width:${pct}%` : ""}"></span></div>`
+        : "";
+      const primaryAct = st === "completed"
+        ? `<button class="btn sm primary" data-dl-open="${item.id}">Open</button>`
+        : (isAct
+            ? `<button class="btn sm" data-dl-cancel="${item.id}">Cancel</button>`
+            : `<button class="btn sm" data-dl-retry="${item.id}">Retry</button>`);
+      return `
+        <div class="dl-item">
+          <div class="dl-top">
+            <span class="dl-ico ${icoCls}">${icoSvg}</span>
+            <div class="dl-info">
+              <div class="dl-name">${esc(item.filename)}</div>
+              <div class="dl-meta">${esc(meta)}</div>
+            </div>
+            <div class="dl-actions">
+              ${primaryAct}
+              <button class="btn sm danger" data-dl-rm="${item.id}" title="Remove">${ICONS.x}</button>
+            </div>
+          </div>
+          ${progHtml}
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-dl-open]").forEach(b => b.onclick = () => send({ type: "open_download", id: Number(b.dataset.dlOpen) }));
+    listEl.querySelectorAll("[data-dl-cancel]").forEach(b => b.onclick = () => send({ type: "cancel_download", id: Number(b.dataset.dlCancel) }));
+    listEl.querySelectorAll("[data-dl-retry]").forEach(b => b.onclick = () => send({ type: "retry_download", id: Number(b.dataset.dlRetry) }));
+    listEl.querySelectorAll("[data-dl-rm]").forEach(b => b.onclick = () => send({ type: "remove_download", id: Number(b.dataset.dlRm) }));
+    listEl.scrollTop = prevScroll;
   }
 
   function render() {
@@ -1561,6 +1752,23 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("crawlStatus").textContent = "Crawling…";
     send({ type: "crawl", url });
   };
+  document.getElementById("openDownloadsFromSettings").onclick = () => {
+    lastDownloadsKey = "";
+    renderDownloads();
+    openSheet("downloadsSheet");
+    if (window.CairnBridge && typeof window.CairnBridge.pollDownloads === "function") {
+      window.CairnBridge.pollDownloads();
+    }
+  };
+  document.getElementById("dlAddForm").onsubmit = (e) => {
+    e.preventDefault();
+    const url = document.getElementById("dlUrlInput").value.trim();
+    if (!url) return;
+    send({ type: "add_download", url });
+    document.getElementById("dlUrlInput").value = "";
+  };
+  document.getElementById("btnDlFolder").onclick = () => send({ type: "open_downloads_folder" });
+  document.getElementById("btnDlClear").onclick = () => send({ type: "clear_completed_downloads" });
 
   // Touch swipe gestures across dock, tab strip, omnibox, sheets, and stage
   (function initSwipeGestures() {
