@@ -97,6 +97,7 @@ public class MainActivity extends Activity {
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<Long, String> tabHosts = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, String> tabThumbs = new ConcurrentHashMap<>();
     private final AtomicLong lastBadgePushMs = new AtomicLong(0);
     private final AtomicLong latestSearchSeq = new AtomicLong(0);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -127,6 +128,8 @@ public class MainActivity extends Activity {
     private boolean isFullscreen = false;
     private boolean wasFullscreenActive = false;
     private boolean tabDrawerOpen = false;
+    private boolean tabsOpen = false;
+    private boolean omniFocus = false;
     private boolean suggestOpen = false;
     private boolean sheetOpen = false;
     private boolean gameModeOpen = false;
@@ -141,6 +144,10 @@ public class MainActivity extends Activity {
     private int imeBottomPx = 0;
     private int navBottomPx = 0;
     private int statusTopPx = 0;
+    private int lastShellW = -2;
+    private int lastShellH = -2;
+    private int lastShellGravity = -1;
+    private int lastContentBottomMargin = -1;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -294,8 +301,10 @@ public class MainActivity extends Activity {
         boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
         int top = fsActive ? 0 : statusTopPx;
         int bottom = fsActive ? 0 : Math.max(imeBottomPx, navBottomPx);
-        root.setPadding(0, top, 0, bottom);
-        root.requestLayout();
+        if (root.getPaddingTop() != top || root.getPaddingBottom() != bottom) {
+            root.setPadding(0, top, 0, bottom);
+            root.requestLayout();
+        }
     }
 
     private void requestHighRefreshRate() {
@@ -480,11 +489,18 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
+                    case "capture_active_thumb": {
+                        long tId = op.optLong("tab_id", activeTabId);
+                        captureTabThumbnail(tId);
+                        break;
+                    }
                     case "layout":
                         showWeb = op.optBoolean("show_web", false);
                         activeTabId = op.optLong("active_tab_id", 1);
                         isFullscreen = op.optBoolean("fullscreen", false);
                         tabDrawerOpen = op.optBoolean("tab_drawer_open", false);
+                        tabsOpen = op.optBoolean("tabs_open", tabDrawerOpen);
+                        omniFocus = op.optBoolean("omni_focus", false);
                         suggestOpen = op.optBoolean("suggest_open", false);
                         sheetOpen = op.optBoolean("sheet_open", false);
                         gameModeOpen = op.optBoolean("game_mode", false);
@@ -570,6 +586,18 @@ public class MainActivity extends Activity {
         return Math.round(v * density);
     }
 
+    private void applyShellLayout(int w, int h, int gravity) {
+        if (lastShellW == w && lastShellH == h && lastShellGravity == gravity) {
+            return;
+        }
+        lastShellW = w;
+        lastShellH = h;
+        lastShellGravity = gravity;
+        FrameLayout.LayoutParams shellLp = new FrameLayout.LayoutParams(w, h);
+        shellLp.gravity = gravity;
+        shellView.setLayoutParams(shellLp);
+    }
+
     private void applyLayout() {
         boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
         if (fsActive) {
@@ -582,6 +610,8 @@ public class MainActivity extends Activity {
         }
         wasFullscreenActive = fsActive;
         updateRootPadding();
+
+        int bg = currentTheme.equals("light") ? Color.WHITE : Color.BLACK;
 
         if (customFullscreenView != null) {
             contentContainer.setVisibility(View.GONE);
@@ -599,38 +629,41 @@ public class MainActivity extends Activity {
             contentContainer.setVisibility(View.VISIBLE);
             setContentLayout(ViewGroup.LayoutParams.MATCH_PARENT, 0);
             showOnlyActiveTab();
-        } else if (showWeb) {
+        } else if (showWeb && !omniFocus && !tabsOpen) {
             shellView.setVisibility(View.VISIBLE);
-            float dockDp = 112f + (tabDrawerOpen ? 48f : 0f) + (suggestOpen ? 190f : 0f);
-            int maxDockPx = Math.round(root.getHeight() * 0.65f);
-            int dockPx = dp(dockDp);
-            if (maxDockPx > dp(116) && dockPx > maxDockPx) {
-                dockPx = maxDockPx;
+            // Fixed slim dock height: suggestions & tab previews open full-screen so WebView never thrashes!
+            int dockPx = dp(104f);
+            int rawH = root.getHeight();
+            if (rawH > 0) {
+                int usableH = Math.max(dp(120), rawH - root.getPaddingTop() - root.getPaddingBottom());
+                int maxDockPx = Math.max(dp(64), Math.round(usableH * 0.45f));
+                if (dockPx > maxDockPx) {
+                    dockPx = maxDockPx;
+                }
             }
             contentContainer.setVisibility(View.VISIBLE);
             setContentLayout(ViewGroup.LayoutParams.MATCH_PARENT, dockPx);
-
-            FrameLayout.LayoutParams shellLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dockPx);
-            shellLp.gravity = Gravity.BOTTOM;
-            shellView.setLayoutParams(shellLp);
-            shellView.setBackgroundColor(currentTheme.equals("light") ? Color.WHITE : Color.BLACK);
+            applyShellLayout(ViewGroup.LayoutParams.MATCH_PARENT, dockPx, Gravity.BOTTOM);
+            shellView.setBackgroundColor(bg);
             showOnlyActiveTab();
         } else {
             shellView.setVisibility(View.VISIBLE);
             progressBar.setVisibility(View.GONE);
             contentContainer.setVisibility(View.GONE);
-            FrameLayout.LayoutParams shellLp = new FrameLayout.LayoutParams(
+            applyShellLayout(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.FILL
             );
-            shellLp.gravity = Gravity.FILL;
-            shellView.setLayoutParams(shellLp);
-            shellView.setBackgroundColor(currentTheme.equals("light") ? Color.WHITE : Color.BLACK);
+            shellView.setBackgroundColor(bg);
         }
     }
 
     private void setContentLayout(int w, int bottomMargin) {
+        if (lastContentBottomMargin == bottomMargin) {
+            return;
+        }
+        lastContentBottomMargin = bottomMargin;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.MATCH_PARENT);
         lp.bottomMargin = bottomMargin;
         contentContainer.setLayoutParams(lp);
@@ -639,6 +672,32 @@ public class MainActivity extends Activity {
     private void showOnlyActiveTab() {
         for (Map.Entry<Long, WebView> e : tabViews.entrySet()) {
             e.getValue().setVisibility(e.getKey() == activeTabId ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void captureTabThumbnail(final long tabId) {
+        final WebView wv = tabViews.get(tabId);
+        if (wv == null || wv.getVisibility() != View.VISIBLE || wv.getWidth() < 40 || wv.getHeight() < 40) {
+            return;
+        }
+        try {
+            int targetW = Math.min(320, wv.getWidth());
+            float scale = targetW / (float) wv.getWidth();
+            int targetH = Math.max(120, Math.min(480, Math.round(wv.getHeight() * scale)));
+            Bitmap bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+            canvas.drawColor("light".equals(currentTheme) ? Color.WHITE : Color.BLACK);
+            canvas.scale(scale, scale);
+            canvas.translate(-wv.getScrollX(), -wv.getScrollY());
+            wv.draw(canvas);
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(16384);
+            bmp.compress(Bitmap.CompressFormat.JPEG, 62, baos);
+            bmp.recycle();
+            String b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP);
+            String dataUrl = "data:image/jpeg;base64," + b64;
+            tabThumbs.put(tabId, dataUrl);
+            evalShell("window.__CAIRN_TAB_THUMB__ && window.__CAIRN_TAB_THUMB__(" + tabId + "," + JSONObject.quote(dataUrl) + ");");
+        } catch (Throwable ignored) {
         }
     }
 
@@ -816,19 +875,23 @@ public class MainActivity extends Activity {
 
     private void updateProgressBar(long tabId, int progress) {
         boolean fsActive = (isFullscreen && showWeb) || customFullscreenView != null;
-        if (tabId != activeTabId || !showWeb || fsActive) {
+        if (tabId != activeTabId || !showWeb || fsActive || omniFocus || tabsOpen) {
+            progressBar.animate().cancel();
             progressBar.setVisibility(View.GONE);
+            progressBar.setAlpha(1f);
             return;
         }
         if (progress >= 100) {
+            progressBar.animate().cancel();
             progressBar.setScaleX(1f);
-            progressBar.postDelayed(() -> {
-                if (progressBar.getScaleX() >= 0.99f) {
-                    progressBar.setVisibility(View.GONE);
-                    progressBar.setScaleX(0f);
-                }
-            }, 180);
+            progressBar.animate().alpha(0f).setDuration(180).withEndAction(() -> {
+                progressBar.setVisibility(View.GONE);
+                progressBar.setScaleX(0f);
+                progressBar.setAlpha(1f);
+            }).start();
         } else {
+            progressBar.animate().cancel();
+            progressBar.setAlpha(1f);
             progressBar.setVisibility(View.VISIBLE);
             progressBar.setScaleX(Math.max(0.08f, progress / 100f));
         }
@@ -1016,6 +1079,11 @@ public class MainActivity extends Activity {
                     injectShieldJs(ref, host);
                     updateProgressBar(tabId, 100);
                     evalShell("window.__CAIRN_UPDATE__ && window.__CAIRN_UPDATE__(" + nativeStateJson() + ");");
+                    mainHandler.postDelayed(() -> {
+                        if (!isDestroyed() && !isFinishing() && tabId == activeTabId && showWeb && !omniFocus && !tabsOpen) {
+                            captureTabThumbnail(tabId);
+                        }
+                    }, 380);
                 }
 
                 @Override
@@ -1262,6 +1330,7 @@ public class MainActivity extends Activity {
 
     private void destroyTabView(long tabId) {
         tabHosts.remove(tabId);
+        tabThumbs.remove(tabId);
         WebView wv = tabViews.remove(tabId);
         Boolean wasPriv = tabPrivate.remove(tabId);
         if (wv != null) {
@@ -1358,7 +1427,7 @@ public class MainActivity extends Activity {
             handleRustOps(nativeHandleIpc("{\"type\":\"set_fullscreen\",\"value\":false}"));
             return;
         }
-        if (sheetOpen || suggestOpen || tabDrawerOpen || gameModeOpen) {
+        if (sheetOpen || omniFocus || tabsOpen || suggestOpen || tabDrawerOpen || gameModeOpen) {
             evalShell("window.__CAIRN_CLOSE_TOP__ && window.__CAIRN_CLOSE_TOP__();");
             return;
         }

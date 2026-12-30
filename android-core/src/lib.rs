@@ -1,8 +1,8 @@
-//! Android JNI core for Cairn Browser v0.5.0.
+//! Android JNI core for Cairn Browser v0.8.0.
 //!
 //! Directly reuses the exact pure-Rust desktop modules (`adblock`, `chrome`,
-//! `engines`, `games`, `state`) alongside `cairn-search` v0.5.0
-//! (post-quantum `rustls`, fast concurrent live keyword search with grace window,
+//! `engines`, `games`, `state`) alongside `cairn-search` v0.6.0
+//! (post-quantum `rustls`, multi-source relevance-reranked live keyword search,
 //! UpsertDoc WAL + compaction, Dory-2.0-style Elastic Latent Recurrent Ranker with
 //! full BPTT, XML sitemaps, 304 conditional GET, BK-tree autocomplete, instant
 //! answers, and URL safety guards).
@@ -64,6 +64,7 @@ struct AppCore {
     adblock: AdBlockEngine,
     search_engine: CairnEngine,
     tab_drawer_open: bool,
+    omni_focus: bool,
     suggest_open: bool,
     sheet_open: bool,
     prefs_dirty: bool,
@@ -118,6 +119,7 @@ impl AppCore {
             adblock,
             search_engine,
             tab_drawer_open: false,
+            omni_focus: false,
             suggest_open: false,
             sheet_open: false,
             prefs_dirty: false,
@@ -147,6 +149,8 @@ impl AppCore {
             Json::Bool(!self.browser_state.active().is_internal() && !self.browser_state.game_mode_open),
         );
         root.insert("tab_drawer_open", Json::Bool(self.tab_drawer_open));
+        root.insert("tabs_open", Json::Bool(self.tab_drawer_open));
+        root.insert("omni_focus", Json::Bool(self.omni_focus));
         root.insert("tabs", self.browser_state.tabs_json());
         root.insert(
             "recent_searches",
@@ -172,15 +176,33 @@ impl AppCore {
         o
     }
 
+    fn capture_thumb_action(&self) -> Option<Json> {
+        let active = self.browser_state.active();
+        if !active.is_internal() && !self.browser_state.game_mode_open {
+            let mut o = Json::object();
+            o.insert("op", Json::String("capture_active_thumb".to_string()));
+            o.insert("tab_id", Json::Number(active.id as f64));
+            Some(o)
+        } else {
+            None
+        }
+    }
+
     fn layout_action(&self) -> Json {
         let mut o = Json::object();
         o.insert("op", Json::String("layout".to_string()));
         let active = self.browser_state.active();
-        let show_web = !active.is_internal() && !self.browser_state.game_mode_open && !self.sheet_open;
+        let show_web = !active.is_internal()
+            && !self.browser_state.game_mode_open
+            && !self.sheet_open
+            && !self.omni_focus
+            && !self.tab_drawer_open;
         o.insert("show_web", Json::Bool(show_web));
         o.insert("active_tab_id", Json::Number(active.id as f64));
         o.insert("fullscreen", Json::Bool(self.browser_state.fullscreen));
         o.insert("tab_drawer_open", Json::Bool(self.tab_drawer_open));
+        o.insert("tabs_open", Json::Bool(self.tab_drawer_open));
+        o.insert("omni_focus", Json::Bool(self.omni_focus));
         o.insert("suggest_open", Json::Bool(self.suggest_open));
         o.insert("sheet_open", Json::Bool(self.sheet_open));
         o.insert("game_mode", Json::Bool(self.browser_state.game_mode_open));
@@ -233,6 +255,21 @@ impl AppCore {
                 ops.push(self.push_state_action());
                 ops.push(self.layout_action());
             }
+            "omni_focus" => {
+                let open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                if open && !self.omni_focus {
+                    if let Some(cap) = self.capture_thumb_action() {
+                        ops.push(cap);
+                    }
+                    self.tab_drawer_open = false;
+                }
+                self.omni_focus = open;
+                if !open {
+                    self.suggest_open = false;
+                }
+                ops.push(self.layout_action());
+                ops.push(self.push_state_action());
+            }
             "suggest_open" => {
                 self.suggest_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
                 ops.push(self.layout_action());
@@ -264,6 +301,8 @@ impl AppCore {
                 let val = msg.get("value").and_then(Json::as_str).unwrap_or("");
                 let seq = msg.get("seq").and_then(Json::as_u64).unwrap_or(0);
                 self.suggest_open = false;
+                self.omni_focus = false;
+                self.tab_drawer_open = false;
                 match classify_omnibox(val) {
                     OmniboxAction::Blocked(reason) => ops.push(Self::warn_action(reason)),
                     OmniboxAction::Internal(target) => {
@@ -313,11 +352,14 @@ impl AppCore {
                             self.browser_state
                                 .active_mut()
                                 .navigate(HOME_URL.to_string(), Some(title));
-                            let resp = self.search_engine.search(&stripped_q, 12, true);
+                            let resp = self.search_engine.search(&stripped_q, 16, true);
+                            let q_word_count = stripped_q.split_whitespace().count().max(1);
+                            let has_full_local =
+                                resp.hits.iter().any(|h| h.matched_terms >= q_word_count);
                             let mut payload = CairnEngine::search_response_json(&resp, true);
-                            let needs_live = resp.hits.len() < 6
-                                && !stripped_q.is_empty()
-                                && resp.instant_answer.is_none();
+                            let needs_live = !stripped_q.is_empty()
+                                && resp.instant_answer.is_none()
+                                && (resp.hits.len() < 8 || !has_full_local);
                             payload.insert("searching_live", Json::Bool(needs_live));
                             payload.insert("seq", Json::Number(seq as f64));
                             payload.insert("from_bg", Json::Bool(false));
@@ -378,6 +420,8 @@ impl AppCore {
                                 .max(0.0);
                             let _ = self.search_engine.record_click(qid, did as u32, dwell);
                             self.search_dirty = true;
+                            self.omni_focus = false;
+                            self.tab_drawer_open = false;
                             let tab = self.browser_state.active_mut();
                             let tab_id = tab.id;
                             let is_priv = tab.is_private;
@@ -441,20 +485,35 @@ impl AppCore {
                 ops.push(self.push_state_action());
             }
             "new_tab" => {
+                if let Some(cap) = self.capture_thumb_action() {
+                    ops.push(cap);
+                }
                 self.browser_state.game_mode_open = false;
+                self.tab_drawer_open = false;
+                self.omni_focus = false;
                 self.browser_state.open_tab(HOME_URL, "Cairn Home");
                 ops.push(self.layout_action());
                 ops.push(self.push_state_action());
             }
             "new_private_tab" => {
+                if let Some(cap) = self.capture_thumb_action() {
+                    ops.push(cap);
+                }
                 self.browser_state.game_mode_open = false;
+                self.tab_drawer_open = false;
+                self.omni_focus = false;
                 self.browser_state.open_private_tab();
                 ops.push(self.layout_action());
                 ops.push(self.push_state_action());
             }
             "switch_tab" => {
                 if let Some(id) = msg.get("id").and_then(Json::as_u64) {
+                    if let Some(cap) = self.capture_thumb_action() {
+                        ops.push(cap);
+                    }
                     self.browser_state.game_mode_open = false;
+                    self.tab_drawer_open = false;
+                    self.omni_focus = false;
                     self.browser_state.switch_tab(id);
                     ops.push(self.layout_action());
                     ops.push(self.push_state_action());
@@ -466,9 +525,14 @@ impl AppCore {
                 if delta != 0 && len > 1 {
                     let cur_id = self.browser_state.active().id;
                     if let Some(idx) = self.browser_state.tabs.iter().position(|t| t.id == cur_id) {
+                        if let Some(cap) = self.capture_thumb_action() {
+                            ops.push(cap);
+                        }
                         let next_idx = (idx as i64 + delta).rem_euclid(len as i64) as usize;
                         let next_id = self.browser_state.tabs[next_idx].id;
                         self.browser_state.game_mode_open = false;
+                        self.tab_drawer_open = false;
+                        self.omni_focus = false;
                         self.browser_state.switch_tab(next_id);
                         ops.push(self.layout_action());
                         ops.push(self.push_state_action());
@@ -501,6 +565,8 @@ impl AppCore {
             }
             "go_home" => {
                 self.browser_state.game_mode_open = false;
+                self.omni_focus = false;
+                self.tab_drawer_open = false;
                 let tab = self.browser_state.active_mut();
                 tab.url = HOME_URL.to_string();
                 tab.title = "Cairn Home".to_string();
@@ -538,9 +604,19 @@ impl AppCore {
                 o.insert("tab_id", Json::Number(self.browser_state.active().id as f64));
                 ops.push(o);
             }
-            "tab_drawer" => {
-                self.tab_drawer_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+            "tab_drawer" | "tabs_open" => {
+                let open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
+                if open && !self.tab_drawer_open {
+                    if let Some(cap) = self.capture_thumb_action() {
+                        ops.push(cap);
+                    }
+                    self.omni_focus = false;
+                    self.suggest_open = false;
+                    self.sheet_open = false;
+                }
+                self.tab_drawer_open = open;
                 ops.push(self.layout_action());
+                ops.push(self.push_state_action());
             }
             "sheet_open" => {
                 self.sheet_open = msg.get("open").and_then(Json::as_bool).unwrap_or(false);
@@ -619,16 +695,21 @@ impl AppCore {
                 ops.push(self.push_state_action());
             }
             "toggle_game_mode" => {
-                self.browser_state.game_mode_open = msg
+                let next_open = msg
                     .get("open")
                     .and_then(Json::as_bool)
                     .unwrap_or(!self.browser_state.game_mode_open);
-                if self.browser_state.game_mode_open {
+                if next_open {
+                    if let Some(cap) = self.capture_thumb_action() {
+                        ops.push(cap);
+                    }
                     self.sheet_open = false;
                     self.tab_drawer_open = false;
+                    self.omni_focus = false;
                     self.suggest_open = false;
                     self.browser_state.fullscreen = false;
                 }
+                self.browser_state.game_mode_open = next_open;
                 ops.push(self.layout_action());
                 ops.push(self.push_state_action());
             }
@@ -699,6 +780,8 @@ impl AppCore {
                                     ops.push(Self::warn_action(w));
                                 }
                                 self.browser_state.game_mode_open = false;
+                                self.omni_focus = false;
+                                self.tab_drawer_open = false;
                                 let tab_id = self.browser_state.open_game_tab(
                                     game.id,
                                     safe_url.clone(),
@@ -1239,12 +1322,12 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
 ) -> jstring {
     let q = jstr(&mut env, query);
     // Perform network I/O outside CORE mutex so the 120 Hz UI thread never blocks!
-    let live_hits = cairn_search::live_keyword_search(&q, 10);
+    let live_hits = cairn_search::live_keyword_search(&q, 16);
     let seq_num = seq.max(0) as f64;
     let json = with_core(|c| {
         // UpsertDoc records append durably to the companion WAL (auto-compacts at 4 MB).
         let _ = c.search_engine.ingest_live_results(&live_hits);
-        let resp = c.search_engine.search(&q, 12, true);
+        let resp = c.search_engine.search(&q, 16, true);
         let mut payload = CairnEngine::search_response_json(&resp, true);
         payload.insert("searching_live", Json::Bool(false));
         payload.insert("seq", Json::Number(seq_num));

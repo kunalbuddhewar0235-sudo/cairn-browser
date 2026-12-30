@@ -362,55 +362,240 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   }
   .tile-add:hover { color: var(--text); background: var(--surface); }
 
-  /* Slim 5-Button One-Handed Bottom Dock */
+  /* Fluid 120 FPS Keyframes (GPU transform & opacity only) */
+  @keyframes riseIn {
+    from { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.985); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+  .rise { animation: riseIn 290ms var(--spring) both; }
+  .rise.d1 { animation-delay: 24ms; }
+  .rise.d2 { animation-delay: 48ms; }
+  .rise.d3 { animation-delay: 72ms; }
+  .rise.d4 { animation-delay: 96ms; }
+  .rise.d5 { animation-delay: 120ms; }
+  .rise.d6 { animation-delay: 144ms; }
+
+  /* Full-screen Focused Search Overlay (fixes bottom-omnibox blank/IME glitch) */
+  .omni-overlay {
+    position: fixed; inset: 0; z-index: 65;
+    background: var(--bg);
+    display: flex; flex-direction: column;
+    padding: max(12px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom));
+    opacity: 0; pointer-events: none;
+    transform: translate3d(0, 18px, 0) scale(0.99);
+    transition: opacity 190ms var(--ease), transform 250ms var(--spring);
+  }
+  .omni-overlay.open {
+    opacity: 1; pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  .omni-top {
+    width: 100%; max-width: 680px; margin: 0 auto 12px;
+    display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+  .omni-top .search-bar { flex: 1; height: 50px; }
+  .omni-clear {
+    width: 28px; height: 28px; border-radius: 999px; border: none;
+    background: var(--surface-2); color: var(--muted); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    transition: opacity 120ms, transform 120ms var(--spring);
+  }
+  .omni-clear:active { transform: scale(0.9); color: var(--text); }
+  .omni-cancel {
+    border: none; background: transparent; color: var(--text-soft);
+    font-size: 14px; font-weight: 600; padding: 8px 6px; cursor: pointer; flex-shrink: 0;
+    transition: opacity 120ms, transform 120ms var(--spring);
+  }
+  .omni-cancel:active { opacity: 0.6; transform: scale(0.95); }
+  .omni-body {
+    flex: 1; width: 100%; max-width: 680px; margin: 0 auto;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 24px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .omni-section-label {
+    font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); padding: 10px 4px 4px;
+  }
+  .omni-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 13px; border-radius: 14px; cursor: pointer;
+    background: transparent; color: var(--text-soft); font-size: 15px;
+    transition: background 120ms var(--ease), transform 120ms var(--spring);
+  }
+  .omni-row:hover, .omni-row:active { background: var(--surface); color: var(--text); }
+  .omni-row:active { transform: scale(0.985); }
+  .omni-row.answer {
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 14px 16px; border-radius: 18px; margin-bottom: 6px;
+  }
+  .omni-row.answer strong { font-size: 22px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+  /* Full-screen Visual Tab Preview Switcher */
+  .tabs-overlay {
+    position: fixed; inset: 0; z-index: 62;
+    background: var(--bg);
+    display: flex; flex-direction: column;
+    padding: max(12px, env(safe-area-inset-top)) 14px 0;
+    opacity: 0; pointer-events: none;
+    transform: translate3d(0, 20px, 0) scale(0.975);
+    transition: opacity 200ms var(--ease), transform 260ms var(--spring);
+  }
+  .tabs-overlay.open {
+    opacity: 1; pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  .tabs-head {
+    width: 100%; max-width: 960px; margin: 0 auto 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 2px; flex-shrink: 0;
+  }
+  .tabs-title-wrap { display: flex; align-items: baseline; gap: 8px; }
+  .tabs-title { font-size: 24px; font-weight: 800; letter-spacing: -0.035em; }
+  .tabs-count { font-size: 13px; color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tabs-scroll {
+    flex: 1; width: 100%; max-width: 960px; margin: 0 auto;
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 2px 2px 92px;
+  }
+  .tabs-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+  }
+  @media (min-width: 720px) {
+    .tabs-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  }
+  .tab-card {
+    position: relative; display: flex; flex-direction: column;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 20px; overflow: hidden; cursor: pointer;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+    transition: transform 190ms var(--spring), border-color 150ms var(--ease), opacity 180ms var(--ease);
+    touch-action: pan-y;
+    will-change: transform, opacity;
+  }
+  [data-theme="light"] .tab-card { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06); }
+  .tab-card:active { transform: scale(0.965); }
+  .tab-card.active {
+    border-color: var(--text);
+    box-shadow: 0 0 0 1.5px var(--text), 0 10px 26px rgba(0, 0, 0, 0.30);
+  }
+  .tab-card.private.active {
+    border-color: var(--shield);
+    box-shadow: 0 0 0 1.5px var(--shield), 0 10px 26px rgba(52, 211, 153, 0.16);
+  }
+  .tc-head {
+    display: flex; align-items: center; gap: 7px;
+    padding: 9px 9px 8px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .tc-ico {
+    width: 18px; height: 18px; border-radius: 5px; flex-shrink: 0;
+    background: var(--surface-2); color: var(--text);
+    font-size: 9.5px; font-weight: 800; text-transform: uppercase;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .tc-ico.priv { background: var(--shield-bg); color: var(--shield); }
+  .tc-title {
+    flex: 1; min-width: 0; font-size: 12px; font-weight: 650;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--text);
+  }
+  .tc-close {
+    width: 22px; height: 22px; border-radius: 999px; border: none;
+    background: transparent; color: var(--muted); cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 120ms, color 120ms, transform 120ms var(--spring);
+  }
+  .tc-close:hover, .tc-close:active { background: var(--surface-3); color: var(--text); transform: scale(0.9); }
+  .tc-preview {
+    position: relative; aspect-ratio: 3 / 3.5; width: 100%;
+    background: var(--bg); overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .tc-preview img {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; object-position: top center;
+    display: block; background: var(--bg);
+  }
+  .tc-placeholder {
+    width: 100%; height: 100%; padding: 16px 12px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; text-align: center;
+    background: radial-gradient(circle at 50% 35%, var(--surface-2) 0%, var(--bg) 78%);
+  }
+  .tc-placeholder.priv {
+    background: radial-gradient(circle at 50% 35%, var(--shield-bg) 0%, var(--bg) 80%);
+  }
+  .tc-placeholder.game {
+    background: radial-gradient(circle at 50% 35%, rgba(99, 102, 241, 0.22) 0%, var(--bg) 80%);
+  }
+  .tc-mono {
+    font-size: 32px; font-weight: 850; letter-spacing: -0.04em; color: var(--text);
+    opacity: 0.92; line-height: 1;
+  }
+  .tc-mini-lines {
+    width: 68%; display: flex; flex-direction: column; gap: 5px; margin-top: 4px; opacity: 0.35;
+  }
+  .tc-mini-lines i {
+    display: block; height: 5px; border-radius: 999px; background: var(--muted);
+  }
+  .tc-mini-lines i:last-child { width: 62%; margin: 0 auto; }
+  .tc-badge {
+    position: absolute; left: 8px; bottom: 8px;
+    font-size: 10px; font-weight: 700; letter-spacing: 0.02em;
+    color: var(--text); background: rgba(0, 0, 0, 0.62);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    padding: 3px 8px; border-radius: 999px; max-width: calc(100% - 16px);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .tc-badge.priv { color: var(--shield); }
+  .tabs-bar {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    padding: 12px 16px max(14px, env(safe-area-inset-bottom));
+    background: linear-gradient(to top, var(--bg) 72%, transparent);
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    pointer-events: none;
+  }
+  .tabs-bar > * { pointer-events: auto; }
+  .tabs-fab {
+    height: 44px; border-radius: 999px; padding: 0 20px; font-size: 14px; font-weight: 700;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  /* Slim 5-Button One-Handed Bottom Dock (stable height, zero thrashing) */
   .dock {
     pointer-events: auto;
     background: var(--bg);
     border-top: 1px solid var(--border);
-    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+    padding: 7px 12px max(9px, env(safe-area-inset-bottom));
   }
-  body.fs-mode .dock { display: none; }
-  .dock-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
+  body.fs-mode .dock,
+  body.tabs-open .dock,
+  body.omni-open .dock { display: none; }
+  .dock-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
   [data-hand="right"] .dock-inner { margin-right: 0; }
   [data-hand="left"] .dock-inner { margin-left: 0; }
   body.is-home .omnibox-row { display: none; }
 
   .omnibox-row { display: flex; align-items: center; gap: 6px; }
-  .omnibox-row .search-bar { flex: 1; height: 44px; padding: 4px 5px 4px 7px; }
-  .omnibox-row .search-bar input { font-size: 15px; }
-  .omnibox-row .go-btn { width: 34px; height: 34px; }
-
-  .tab-strip {
-    display: none; gap: 6px; overflow-x: auto; padding-bottom: 3px; scrollbar-width: none;
+  .omnibox-row .search-bar {
+    flex: 1; height: 42px; padding: 4px 5px 4px 7px;
+    background: var(--surface); border: 1px solid var(--border);
   }
-  .tab-strip::-webkit-scrollbar { display: none; }
-  .tab-strip.open { display: flex; }
-  .tab-pill {
-    display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
-    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 999px; padding: 7px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
-    max-width: 196px; transition: border-color 140ms, color 140ms, background 140ms;
-  }
-  .tab-pill.active { color: var(--text); border-color: var(--border-strong); background: var(--surface-2); }
-  .tab-pill.private { border-style: dashed; border-color: var(--shield); color: var(--shield); }
-  .t-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .t-close {
-    width: 18px; height: 18px; border-radius: 999px; display: inline-flex;
-    align-items: center; justify-content: center; opacity: 0.65;
-  }
-  .t-close:hover { background: var(--surface-3); opacity: 1; }
+  .omnibox-row .search-bar input { font-size: 14.5px; cursor: pointer; }
+  .omnibox-row .go-btn { width: 32px; height: 32px; }
 
   .nav-bar {
     display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; align-items: center;
   }
   .nav-btn {
-    height: 42px; border-radius: 13px; border: none; background: transparent;
+    height: 40px; border-radius: 13px; border: none; background: transparent;
     color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     transition: background 120ms, color 120ms, transform 120ms var(--spring);
   }
   .nav-btn:hover { color: var(--text-soft); }
-  .nav-btn:active { background: var(--surface-2); transform: scale(0.93); }
+  .nav-btn:active { background: var(--surface-2); transform: scale(0.92); }
   .nav-btn.active { color: var(--text); background: var(--surface-2); }
   .nav-btn:disabled { opacity: 0.28; }
   .badge {
@@ -575,11 +760,10 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   <div class="dock" id="dockWrap">
     <div class="dock-inner">
       <div class="suggest-box" id="omniSuggest"></div>
-      <div class="tab-strip" id="tabStrip"></div>
       <form class="omnibox-row" id="omniForm">
-        <div class="search-bar">
+        <div class="search-bar" id="omniBarTap">
           <button type="button" class="eng-btn" id="enginePill">Cairn</button>
-          <input id="omniInput" type="search" enterkeyhint="search" placeholder="Search or enter URL" autocomplete="off" spellcheck="false">
+          <input id="omniInput" type="search" readonly enterkeyhint="search" placeholder="Search or enter URL" autocomplete="off" spellcheck="false">
           <button type="submit" class="go-btn" title="Go">
             <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
           </button>
@@ -606,6 +790,47 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         </button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Full-screen Focused Search Overlay -->
+<div class="omni-overlay" id="omniOverlay" aria-hidden="true">
+  <form class="omni-top" id="omniOverlayForm">
+    <div class="search-bar">
+      <button type="button" class="eng-btn" id="omniOverlayEngPill">Cairn</button>
+      <input id="omniModalInput" type="search" enterkeyhint="search" placeholder="Search or enter URL" autocomplete="off" spellcheck="false">
+      <button type="button" class="omni-clear" id="omniClearBtn" title="Clear" style="display:none;">
+        <svg class="ico xs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+      <button type="submit" class="go-btn" title="Go">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </button>
+    </div>
+    <button type="button" class="omni-cancel" id="omniCancelBtn">Cancel</button>
+  </form>
+  <div class="omni-body" id="omniOverlayBody"></div>
+</div>
+
+<!-- Full-screen Visual Tab Preview Switcher -->
+<div class="tabs-overlay" id="tabsOverlay" aria-hidden="true">
+  <div class="tabs-head">
+    <div class="tabs-title-wrap">
+      <div class="tabs-title">Tabs</div>
+      <span class="tabs-count" id="tabsOverlayCount">1</span>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <button class="btn sm" id="tabsPrivBtn">Private</button>
+      <button class="btn sm" id="tabsDoneBtn">Done</button>
+    </div>
+  </div>
+  <div class="tabs-scroll" id="tabsScroll">
+    <div class="tabs-grid" id="tabsGrid"></div>
+  </div>
+  <div class="tabs-bar">
+    <button class="btn primary tabs-fab" id="tabsNewBtn">
+      <svg class="ico sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      New Tab
+    </button>
   </div>
 </div>
 
@@ -722,7 +947,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   <div class="sheet">
     <div class="sheet-handle"></div>
     <h3>Menu</h3>
-    <p class="sub" id="menuMeta">Cairn v0.7.0 • Pure OLED</p>
+    <p class="sub" id="menuMeta">Cairn v0.8.0 • Pure OLED</p>
     <div class="quick-actions">
       <button class="btn qa-btn" id="btnNewTab">
         <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
@@ -870,9 +1095,12 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     active_category: "All",
     show_explain: false,
     tab_drawer_open: false,
+    tabs_open: false,
+    omni_focus: false,
     last_search_ts: 0,
   };
 
+  const tabThumbs = Object.create(null);
   let suggestTimer = null;
   let toastTimer = null;
   let blurTimer = null;
@@ -882,10 +1110,11 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   let activeSearchSeq = 0;
   let lastStageKey = "";
   let lastStageKind = "";
-  let lastTabStripKey = "";
+  let lastTabsGridKey = "";
   let lastEnginesKey = "";
   let lastAbSourcesKey = "";
   let lastDownloadsKey = "";
+  let lastOmniEmptyKey = "";
 
   function activeEngine() {
     const list = (app.engines && app.engines.engines) || [];
@@ -918,6 +1147,67 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     activeSearchSeq = searchSeq;
   }
 
+  function openOmniOverlay(initialVal) {
+    const active = app.tabs.find(t => t.active);
+    const seed = initialVal !== undefined
+      ? String(initialVal)
+      : (active && !active.is_internal ? active.url : (app.last_results ? app.last_results.query : ""));
+    app.omni_focus = true;
+    app.tabs_open = false;
+    app.tab_drawer_open = false;
+    document.body.classList.add("omni-open");
+    document.body.classList.remove("tabs-open");
+    const ov = document.getElementById("omniOverlay");
+    if (ov) { ov.classList.add("open"); ov.setAttribute("aria-hidden", "false"); }
+    const tabOv = document.getElementById("tabsOverlay");
+    if (tabOv) { tabOv.classList.remove("open"); tabOv.setAttribute("aria-hidden", "true"); }
+    const modalIn = document.getElementById("omniModalInput");
+    const eng = activeEngine();
+    const ep = document.getElementById("omniOverlayEngPill");
+    if (ep) ep.textContent = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
+    send({ type: "omni_focus", open: true });
+    if (modalIn) {
+      modalIn.value = seed;
+      const clr = document.getElementById("omniClearBtn");
+      if (clr) clr.style.display = seed.length ? "inline-flex" : "none";
+      renderOmniIdle();
+      requestAnimationFrame(() => {
+        modalIn.focus();
+        try { modalIn.select(); } catch (_) {}
+      });
+    }
+  }
+
+  function closeOmniOverlay(notifyNative = true) {
+    if (!app.omni_focus) return;
+    app.omni_focus = false;
+    document.body.classList.remove("omni-open");
+    const ov = document.getElementById("omniOverlay");
+    if (ov) { ov.classList.remove("open"); ov.setAttribute("aria-hidden", "true"); }
+    const modalIn = document.getElementById("omniModalInput");
+    if (modalIn) modalIn.blur();
+    if (notifyNative) send({ type: "omni_focus", open: false });
+  }
+
+  function setTabsOverlay(open, notifyNative = true) {
+    const next = !!open;
+    app.tabs_open = next;
+    app.tab_drawer_open = next;
+    if (next) {
+      closeOmniOverlay(false);
+      setSuggestOpen("hero", false);
+      setSuggestOpen("omni", false);
+    }
+    document.body.classList.toggle("tabs-open", next);
+    const ov = document.getElementById("tabsOverlay");
+    if (ov) { ov.classList.toggle("open", next); ov.setAttribute("aria-hidden", next ? "false" : "true"); }
+    if (next) {
+      lastTabsGridKey = "";
+      renderTabsGrid();
+    }
+    if (notifyNative) send({ type: "tabs_open", open: next });
+  }
+
   function submitOmnibox(rawVal) {
     const v = String(rawVal || "").trim();
     if (!v) return;
@@ -925,13 +1215,17 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       clearTimeout(blurTimer);
       setSuggestOpen("hero", false);
       setSuggestOpen("omni", false);
+      closeOmniOverlay(false);
       setTyping(false);
       openSheet("downloadsSheet");
       return;
     }
     clearTimeout(blurTimer);
+    const wasOmniOpen = !!app.omni_focus;
     setSuggestOpen("hero", false);
     setSuggestOpen("omni", false);
+    closeOmniOverlay(false);
+    setTabsOverlay(false, false);
     setTyping(false);
     const heroIn = document.getElementById("heroInput");
     if (heroIn) heroIn.blur();
@@ -959,6 +1253,8 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       app.last_results = null;
       app.searching_live = false;
       notifyHasResults();
+    } else if (wasOmniOpen) {
+      applyChrome();
     }
     send({ type: "omnibox", value: v, seq });
   }
@@ -990,6 +1286,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   }
 
   function setSuggestOpen(target, open) {
+    if (target === "modal") return;
     const box = document.getElementById(target === "hero" ? "heroSuggest" : "omniSuggest");
     if (box) box.classList.toggle("open", !!open);
     if (target === "omni" && omniSuggestOpen !== !!open) {
@@ -1001,20 +1298,99 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   function requestSuggest(target, value) {
     clearTimeout(suggestTimer);
     const trimmed = String(value || "").trim();
-    if (!trimmed) { setSuggestOpen(target, false); return; }
+    if (!trimmed) {
+      if (target === "modal") renderOmniIdle();
+      else setSuggestOpen(target, false);
+      return;
+    }
     suggestTimer = setTimeout(() => {
       if (trimmed.startsWith("!") && !trimmed.includes(" ")) {
         renderSuggest(target, { query: trimmed, instant_answer: null, suggestions: [] });
         return;
       }
       send({ type: "suggest", target, query: trimmed });
-    }, 55);
+    }, 45);
+  }
+
+  function renderOmniIdle() {
+    const body = document.getElementById("omniOverlayBody");
+    if (!body) return;
+    const rec = (app.recent_searches || []).slice(0, 6);
+    const key = rec.join("|") + "|" + (app.engines && app.engines.default_id);
+    if (key === lastOmniEmptyKey && body.children.length > 0 && !body.dataset.suggesting) return;
+    lastOmniEmptyKey = key;
+    body.dataset.suggesting = "";
+    const parts = [];
+    if (rec.length) {
+      parts.push(`<div class="omni-section-label">Recent</div>`);
+      rec.forEach(q => {
+        parts.push(`<div class="omni-row" data-omni-pick="${esc(q)}"><span class="si-val">${esc(q)}</span><span class="si-meta">${ICONS.clock}</span></div>`);
+      });
+    }
+    const bangs = ((app.engines && app.engines.engines) || []).slice(0, 5);
+    if (bangs.length) {
+      parts.push(`<div class="omni-section-label">Quick Shortcuts</div><div class="chip-row" style="margin-top:2px;">` +
+        bangs.map(e => `<button type="button" class="chip" data-omni-fill="!${esc(e.bang)} ">!${esc(e.bang)} ${esc(e.name)}</button>`).join("") +
+        `</div>`);
+    }
+    body.innerHTML = parts.join("");
+    wireOmniRows(body);
+  }
+
+  function wireOmniRows(container) {
+    container.querySelectorAll("[data-omni-pick]").forEach(el => {
+      const pick = (e) => { e.preventDefault(); submitOmnibox(el.dataset.omniPick); };
+      el.onpointerdown = pick;
+      el.onmousedown = pick;
+    });
+    container.querySelectorAll("[data-omni-fill]").forEach(el => {
+      const fill = (e) => {
+        e.preventDefault();
+        const modalIn = document.getElementById("omniModalInput");
+        if (modalIn) {
+          modalIn.value = el.dataset.omniFill;
+          const clr = document.getElementById("omniClearBtn");
+          if (clr) clr.style.display = "inline-flex";
+          modalIn.focus();
+          requestSuggest("modal", modalIn.value);
+        }
+      };
+      el.onpointerdown = fill;
+      el.onmousedown = fill;
+    });
   }
 
   function renderSuggest(target, payload) {
-    const box = document.getElementById(target === "hero" ? "heroSuggest" : "omniSuggest");
-    if (!box) return;
     const q = String(payload.query || "").trim();
+    if (target === "modal") {
+      const body = document.getElementById("omniOverlayBody");
+      if (!body) return;
+      body.dataset.suggesting = "1";
+      const rows = [];
+      if (payload.instant_answer) {
+        const a = payload.instant_answer;
+        rows.push(`<div class="omni-row answer" data-omni-pick="${esc(a.result)}"><div><div class="instant-expr">${esc(a.expression)}</div><strong>= ${esc(a.result)}</strong></div><span class="si-meta">${esc(a.kind)}</span></div>`);
+      }
+      if (q.startsWith("!") && !q.includes(" ")) {
+        const kw = q.slice(1).toLowerCase();
+        ((app.engines && app.engines.engines) || [])
+          .filter(e => !kw || e.bang.startsWith(kw) || e.name.toLowerCase().includes(kw))
+          .slice(0, 6)
+          .forEach(e => {
+            rows.push(`<div class="omni-row" data-omni-fill="!${esc(e.bang)} "><span class="si-val"><strong>!${esc(e.bang)}</strong> ${esc(e.name)}</span><span class="si-meta">shortcut</span></div>`);
+          });
+      } else {
+        rows.push(`<div class="omni-row" data-omni-pick="${esc(q)}"><span class="si-val"><strong>${esc(q)}</strong></span><span class="si-meta">${looksLikeUrl(q) ? "Open URL" : "Search"}</span></div>`);
+        (payload.suggestions || []).filter(s => s.toLowerCase() !== q.toLowerCase()).slice(0, 6).forEach(s => {
+          rows.push(`<div class="omni-row" data-omni-pick="${esc(s)}"><span class="si-val">${esc(s)}</span><span class="si-meta">${ICONS.search}</span></div>`);
+        });
+      }
+      body.innerHTML = rows.join("");
+      wireOmniRows(body);
+      return;
+    }
+    const box = document.getElementById("heroSuggest");
+    if (!box) return;
     const rows = [];
     if (payload.instant_answer) {
       const a = payload.instant_answer;
@@ -1047,7 +1423,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       const fill = (e) => {
         e.preventDefault();
         clearTimeout(blurTimer);
-        const input = document.getElementById(target === "hero" ? "heroInput" : "omniInput");
+        const input = document.getElementById("heroInput");
         if (input) { input.value = el.dataset.fill; input.focus(); }
         setSuggestOpen(target, false);
       };
@@ -1084,12 +1460,33 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     return `home|${active?active.id:0}|${active&&active.is_private?1:0}|${eng.id}|${loops}|${rec}|${app.adblock.enabled?1:0}`;
   }
 
+  window.__CAIRN_TAB_THUMB__ = (tabId, dataUrl) => {
+    const id = String(tabId);
+    if (!dataUrl) return;
+    tabThumbs[id] = dataUrl;
+    if (app.tabs_open) {
+      const img = document.querySelector(`[data-thumb-img="${id}"]`);
+      if (img) {
+        img.src = dataUrl;
+        img.style.display = "block";
+        const ph = document.querySelector(`[data-thumb-ph="${id}"]`);
+        if (ph) ph.style.display = "none";
+      } else {
+        lastTabsGridKey = "";
+        renderTabsGrid();
+      }
+    }
+  };
+
   window.__CAIRN_UPDATE__ = (state) => {
     const prevResults = app.last_results;
     const prevLive = app.searching_live;
+    const prevOmni = app.omni_focus;
     app = Object.assign(app, state);
     if (state.last_results === undefined) app.last_results = prevResults;
     if (state.searching_live === undefined) app.searching_live = prevLive;
+    if (state.tabs_open !== undefined) app.tab_drawer_open = !!state.tabs_open;
+    if (state.omni_focus === undefined) app.omni_focus = prevOmni;
     applyChrome();
     if (currentStageKey() !== lastStageKey) {
       render();
@@ -1108,16 +1505,18 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   window.__CAIRN_CLOSE_TOP__ = () => {
     const anySheet = [...document.querySelectorAll(".sheet-backdrop")].some(s => s.classList.contains("open"));
     if (anySheet) { closeAllSheets(); return true; }
+    if (app.omni_focus) {
+      closeOmniOverlay(true);
+      return true;
+    }
     const hs = document.getElementById("heroSuggest");
     if (omniSuggestOpen || (hs && hs.classList.contains("open"))) {
       setSuggestOpen("omni", false);
       setSuggestOpen("hero", false);
       return true;
     }
-    if (app.tab_drawer_open) {
-      app.tab_drawer_open = false;
-      applyChrome();
-      send({ type: "tab_drawer", open: false });
+    if (app.tabs_open || app.tab_drawer_open) {
+      setTabsOverlay(false, true);
       return true;
     }
     if (app.game_mode) {
@@ -1158,7 +1557,10 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   };
 
   window.__CAIRN_SUGGEST__ = (payload) => {
-    if (payload) renderSuggest(payload.target === "hero" ? "hero" : "omni", payload);
+    if (payload) {
+      const t = payload.target === "modal" ? "modal" : (payload.target === "hero" ? "hero" : "omni");
+      renderSuggest(t, payload);
+    }
   };
 
   window.__CAIRN_SAFETY_WARN__ = (msg) => showToast(msg, true);
@@ -1170,6 +1572,120 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     showToast(msg, /error|could not|blocked/i.test(msg));
   };
 
+  function renderTabsGrid() {
+    const grid = document.getElementById("tabsGrid");
+    const cnt = document.getElementById("tabsOverlayCount");
+    if (cnt) cnt.textContent = String(app.tabs.length);
+    if (!grid) return;
+    const key = app.tabs.map(t => `${t.id}|${t.active?1:0}|${t.is_private?1:0}|${t.is_game?1:0}|${t.title||""}|${t.url||""}|${tabThumbs[String(t.id)]?1:0}`).join("\n");
+    if (key === lastTabsGridKey) return;
+    lastTabsGridKey = key;
+
+    // Prune closed tab thumbnails in memory.
+    const liveIds = new Set(app.tabs.map(t => String(t.id)));
+    Object.keys(tabThumbs).forEach(k => { if (!liveIds.has(k)) delete tabThumbs[k]; });
+
+    grid.innerHTML = app.tabs.map((t, idx) => {
+      const host = t.is_internal ? (t.is_private ? "Private Tab" : "Cairn Home") : shortHost(t.url || "");
+      const thumb = !t.is_internal ? tabThumbs[String(t.id)] : "";
+      const mono = t.is_game ? "G" : (t.is_private ? "P" : ((host || "C").charAt(0).toUpperCase()));
+      const phCls = t.is_private ? "priv" : (t.is_game ? "game" : "");
+      const delayCls = idx < 6 ? `rise d${idx}` : "";
+      const titleText = t.title || (t.is_internal ? (t.is_private ? "Private Tab" : "New Tab") : host);
+      return `
+        <div class="tab-card ${t.active ? "active" : ""} ${t.is_private ? "private" : ""} ${delayCls}" data-card-tab="${t.id}">
+          <div class="tc-head">
+            <span class="tc-ico ${t.is_private ? "priv" : ""}">${esc(mono)}</span>
+            <span class="tc-title">${esc(titleText)}</span>
+            <button type="button" class="tc-close" data-close-card="${t.id}" title="Close">${ICONS.x}</button>
+          </div>
+          <div class="tc-preview">
+            <img data-thumb-img="${t.id}" src="${thumb ? esc(thumb) : ""}" alt="" style="display:${thumb ? "block" : "none"};">
+            <div class="tc-placeholder ${phCls}" data-thumb-ph="${t.id}" style="display:${thumb ? "none" : "flex"};">
+              <div class="tc-mono">${esc(t.is_internal ? (t.is_private ? "P" : "C") : mono)}</div>
+              <div class="tc-mini-lines"><i></i><i></i><i></i></div>
+            </div>
+            <span class="tc-badge ${t.is_private ? "priv" : ""}">${esc(t.is_private ? "Private" : host)}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    grid.querySelectorAll("[data-card-tab]").forEach(card => {
+      const id = Number(card.dataset.cardTab);
+      card.onclick = (e) => {
+        if (e.target.closest("[data-close-card]") || card.dataset.swiped === "1") return;
+        invalidateSearch();
+        app.last_results = null;
+        app.searching_live = false;
+        notifyHasResults();
+        setTabsOverlay(false, false);
+        send({ type: "switch_tab", id });
+      };
+      // Live swipe-left/right physics to dismiss a tab card
+      let sx = 0, sy = 0, dx = 0, dragging = false, horiz = false;
+      card.addEventListener("touchstart", (e) => {
+        if (e.touches.length !== 1 || e.target.closest("[data-close-card]")) return;
+        sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0;
+        dragging = true; horiz = false; card.dataset.swiped = "";
+      }, { passive: true });
+      card.addEventListener("touchmove", (e) => {
+        if (!dragging || e.touches.length !== 1) return;
+        const mx = e.touches[0].clientX - sx;
+        const my = e.touches[0].clientY - sy;
+        if (!horiz) {
+          if (Math.abs(mx) > 10 && Math.abs(mx) > Math.abs(my) * 1.25) horiz = true;
+          else if (Math.abs(my) > 10) { dragging = false; return; }
+          else return;
+        }
+        dx = mx;
+        card.style.transition = "none";
+        card.style.transform = `translate3d(${dx}px, 0, 0) rotate(${dx * 0.03}deg)`;
+        card.style.opacity = String(Math.max(0.28, 1 - Math.abs(dx) / 260));
+      }, { passive: true });
+      const endSwipe = () => {
+        if (!dragging) return;
+        dragging = false;
+        if (!horiz) return;
+        if (Math.abs(dx) > 96) {
+          card.dataset.swiped = "1";
+          card.style.transition = "transform 190ms cubic-bezier(0.4,0,1,1), opacity 170ms ease";
+          card.style.transform = `translate3d(${dx > 0 ? 340 : -340}px, 0, 0) rotate(${dx > 0 ? 8 : -8}deg)`;
+          card.style.opacity = "0";
+          setTimeout(() => {
+            delete tabThumbs[String(id)];
+            send({ type: "close_tab", id });
+          }, 160);
+        } else {
+          card.style.transition = "transform 240ms cubic-bezier(0.22,1.14,0.36,1), opacity 180ms ease";
+          card.style.transform = "";
+          card.style.opacity = "";
+        }
+      };
+      card.addEventListener("touchend", endSwipe, { passive: true });
+      card.addEventListener("touchcancel", endSwipe, { passive: true });
+    });
+    grid.querySelectorAll("[data-close-card]").forEach(btn => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const id = Number(btn.dataset.closeCard);
+        const card = btn.closest(".tab-card");
+        if (card) {
+          card.style.transition = "transform 180ms cubic-bezier(0.4,0,1,1), opacity 150ms ease";
+          card.style.transform = "scale(0.86)";
+          card.style.opacity = "0";
+          setTimeout(() => {
+            delete tabThumbs[String(id)];
+            send({ type: "close_tab", id });
+          }, 140);
+        } else {
+          delete tabThumbs[String(id)];
+          send({ type: "close_tab", id });
+        }
+      };
+    });
+  }
+
   function applyChrome() {
     document.documentElement.setAttribute("data-theme", app.theme);
     document.documentElement.setAttribute("data-hand", app.hand_mode);
@@ -1177,8 +1693,21 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const isHome = !app.compact_dock && !app.game_mode && !app.last_results;
     document.body.classList.toggle("is-home", isHome);
     document.body.classList.toggle("compact-dock", !!app.compact_dock && !app.game_mode);
+    document.body.classList.toggle("tabs-open", !!app.tabs_open);
+    document.body.classList.toggle("omni-open", !!app.omni_focus);
     document.documentElement.classList.toggle("fs-mode", !!app.fullscreen);
     document.body.classList.toggle("fs-mode", !!app.fullscreen);
+
+    const tabsOv = document.getElementById("tabsOverlay");
+    if (tabsOv) {
+      tabsOv.classList.toggle("open", !!app.tabs_open);
+      tabsOv.setAttribute("aria-hidden", app.tabs_open ? "false" : "true");
+    }
+    const omniOv = document.getElementById("omniOverlay");
+    if (omniOv) {
+      omniOv.classList.toggle("open", !!app.omni_focus);
+      omniOv.setAttribute("aria-hidden", app.omni_focus ? "false" : "true");
+    }
 
     const active = app.tabs.find(t => t.active);
     const eng = activeEngine();
@@ -1186,49 +1715,19 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     document.getElementById("blockedBadge").textContent = app.adblock.blocked_count || 0;
     document.getElementById("btnBack").disabled = !(active && active.can_back) && !app.compact_dock && !app.last_results && !app.game_mode;
     document.getElementById("btnGames").classList.toggle("active", !!app.game_mode);
+    document.getElementById("btnTabs").classList.toggle("active", !!app.tabs_open);
 
     const pill = document.getElementById("enginePill");
     if (pill) pill.textContent = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
+    const ovPill = document.getElementById("omniOverlayEngPill");
+    if (ovPill) ovPill.textContent = eng.is_cairn ? "Cairn" : `!${eng.bang}`;
     const omniIn = document.getElementById("omniInput");
-    if (document.activeElement !== omniIn && active) {
+    if (omniIn && active) {
       omniIn.value = active.is_internal ? (app.last_results ? app.last_results.query : "") : active.url;
     }
 
-    const strip = document.getElementById("tabStrip");
-    strip.classList.toggle("open", !!app.tab_drawer_open);
-    const stripKey = app.tabs.map(t => `${t.id}|${t.active?1:0}|${t.is_private?1:0}|${t.is_game?1:0}|${t.title||""}`).join("\n");
-    if (stripKey !== lastTabStripKey) {
-      lastTabStripKey = stripKey;
-      const stripScroll = strip.scrollLeft;
-      strip.innerHTML = app.tabs.map(t => `
-        <div class="tab-pill ${t.active ? "active" : ""} ${t.is_private ? "private" : ""}" data-switch="${t.id}">
-          ${t.is_game ? ICONS.gamepad : (t.is_private ? ICONS.eye : ICONS.globe)}
-          <span class="t-title">${esc(t.title || "New Tab")}</span>
-          <span class="t-close" data-close-tab="${t.id}">${ICONS.x}</span>
-        </div>
-      `).join("") + `<button class="tab-pill" id="stripNewTab" style="color:var(--text);">${ICONS.plus.replace('class="ico"','class="ico xs"')} Tab</button>`;
-      strip.querySelectorAll("[data-switch]").forEach(el => {
-        el.onclick = (e) => {
-          if (e.target.closest("[data-close-tab]")) return;
-          invalidateSearch();
-          app.last_results = null;
-          app.searching_live = false;
-          notifyHasResults();
-          send({ type: "switch_tab", id: Number(el.dataset.switch) });
-        };
-      });
-      strip.querySelectorAll("[data-close-tab]").forEach(el => {
-        el.onclick = (e) => { e.stopPropagation(); send({ type: "close_tab", id: Number(el.dataset.closeTab) }); };
-      });
-      const snt = document.getElementById("stripNewTab");
-      if (snt) snt.onclick = () => {
-        invalidateSearch();
-        app.last_results = null;
-        app.searching_live = false;
-        notifyHasResults();
-        send({ type: "new_tab" });
-      };
-      strip.scrollLeft = stripScroll;
+    if (app.tabs_open) {
+      renderTabsGrid();
     }
 
     // Engines sheet
@@ -1291,7 +1790,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     const wal = (app.search && app.search.wal_bytes) || 0;
     const ups = (app.search && app.search.recurrent_updates) || 0;
     document.getElementById("walReadout").textContent = `${docs} docs • WAL ${formatBytes(wal)} • ${ups} BPTT learns`;
-    document.getElementById("menuMeta").textContent = `Cairn v0.7.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
+    document.getElementById("menuMeta").textContent = `Cairn v0.8.0 • ${loops}× BPTT • ${(app.adblock.total_rules || 0).toLocaleString()} rules`;
     renderDownloads();
   }
 
@@ -1436,7 +1935,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
           ${abOn ? `<span class="mini-dot"></span>` : ""}${loops}× AI · ${(app.adblock.source_count || 23)} lists
         </button>
       </div>
-      <div class="home-wrap">
+      <div class="home-wrap rise">
         <div class="home-brand">
           <div class="home-title">${isPriv ? "Private" : "Cairn"}</div>
           <div class="home-sub">${isPriv ? "Zero history saved to recent searches" : "Self-improving search · Pure Rust"}</div>
@@ -1487,7 +1986,7 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       <div class="results-wrap">
         ${app.searching_live ? `<div class="live-progress"></div><div class="live-bar"><span class="pulse"></span>Searching live web for "${esc(res.query)}"…</div>` : ""}
         ${ans ? `
-          <div class="instant-card">
+          <div class="instant-card rise">
             <div><div class="instant-expr">${esc(ans.expression)}</div><div class="instant-val">${esc(ans.result)}</div></div>
             <button class="btn sm" id="copyInstant">Copy</button>
           </div>
@@ -1495,16 +1994,17 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         ${(res.spell_suggestions || []).length ? `<div class="chip-row"><span style="font-size:12px;color:var(--muted);padding:6px 2px;">Did you mean:</span>${res.spell_suggestions.map(s => `<button class="chip" data-q="${esc(s.suggestion)}">${esc(s.suggestion)}</button>`).join("")}</div>` : ""}
         ${(res.expanded_terms || []).length ? `<div class="chip-row">${res.expanded_terms.map(t => `<span class="chip">+${esc(t.term)}</span>`).join("")}</div>` : ""}
         ${hits.length === 0 && !ans && !app.searching_live ? `
-          <div class="hit" style="cursor:default;">
+          <div class="hit rise" style="cursor:default;">
             <div class="hit-title">No results found</div>
             <div class="hit-snip" style="margin-top:6px;">Check your connection or try <button class="chip" data-q="!ddg ${esc(res.query)}">!ddg ${esc(res.query)}</button></div>
           </div>
         ` : ""}
-        ${hits.map(h => {
+        ${hits.map((h, idx) => {
           const host = shortHost(h.url);
           const initial = (host || "C").charAt(0).toUpperCase();
+          const dCls = idx < 6 ? `rise d${idx}` : "";
           return `
-          <div class="hit" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
+          <div class="hit ${dCls}" data-open-url="${esc(h.url)}" data-doc-id="${h.doc_id}" data-qid="${res.query_id}">
             <div class="hit-meta">
               <span class="site-ico">${esc(initial)}</span>
               <span>${esc(host)}</span>
@@ -1585,8 +2085,8 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
         ${cats.map(c => `<button class="chip ${app.active_category === c ? "active" : ""}" data-cat="${c}">${c}</button>`).join("")}
       </div>
       <div class="gm-grid">
-        ${list.map(g => `
-          <div class="game-tile" data-tile-play="${g.id}">
+        ${list.map((g, idx) => `
+          <div class="game-tile ${idx < 6 ? `rise d${idx}` : ""}" data-tile-play="${g.id}">
             <div class="tile-cover" style="background:linear-gradient(145deg, ${g.accent_primary}, ${g.accent_secondary});">
               ${esc(g.monogram)}
               <button class="tile-act rm" data-rm-game="${g.id}" title="Remove">${ICONS.x}</button>
@@ -1626,16 +2126,32 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   }
 
   function closeAllSheets() {
-    document.querySelectorAll(".sheet-backdrop").forEach(s => s.classList.remove("open"));
+    document.querySelectorAll(".sheet-backdrop").forEach(s => {
+      s.classList.remove("open");
+      const sh = s.querySelector(".sheet");
+      if (sh) { sh.style.transition = ""; sh.style.transform = ""; }
+    });
     send({ type: "sheet_open", open: false });
   }
   function openSheet(id) {
+    closeOmniOverlay(false);
+    setTabsOverlay(false, false);
     document.querySelectorAll(".sheet-backdrop").forEach(s => s.classList.remove("open"));
-    document.getElementById(id).classList.add("open");
+    const bd = document.getElementById(id);
+    if (bd) {
+      const sh = bd.querySelector(".sheet");
+      if (sh) { sh.style.transition = ""; sh.style.transform = ""; }
+      bd.classList.add("open");
+    }
     send({ type: "sheet_open", open: true });
   }
   function closeSheet(id) {
-    document.getElementById(id).classList.remove("open");
+    const bd = document.getElementById(id);
+    if (bd) {
+      bd.classList.remove("open");
+      const sh = bd.querySelector(".sheet");
+      if (sh) { sh.style.transition = ""; sh.style.transform = ""; }
+    }
     const anyOpen = [...document.querySelectorAll(".sheet-backdrop")].some(s => s.classList.contains("open"));
     send({ type: "sheet_open", open: anyOpen });
   }
@@ -1643,21 +2159,65 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => closeSheet(b.dataset.close));
   document.querySelectorAll(".sheet-backdrop").forEach(bd => bd.onclick = (e) => { if (e.target === bd) closeSheet(bd.id); });
 
+  // Compact bottom omnibox opens the glitch-free full-screen search overlay instead of resizing WebView!
   const omniIn = document.getElementById("omniInput");
-  omniIn.onfocus = () => { clearTimeout(blurTimer); setTyping(true); };
-  omniIn.oninput = (e) => requestSuggest("omni", e.target.value);
-  omniIn.onblur = () => {
-    clearTimeout(blurTimer);
-    blurTimer = setTimeout(() => { setSuggestOpen("omni", false); setTyping(false); }, 160);
+  const omniBarTap = document.getElementById("omniBarTap");
+  const openFromDock = (e) => {
+    if (e.target.closest("#enginePill") || e.target.closest(".go-btn")) return;
+    e.preventDefault();
+    openOmniOverlay();
   };
+  if (omniBarTap) omniBarTap.onclick = openFromDock;
+  omniIn.onclick = (e) => { e.preventDefault(); openOmniOverlay(); };
   document.getElementById("omniForm").onsubmit = (e) => {
     e.preventDefault();
-    submitOmnibox(omniIn.value);
+    openOmniOverlay();
   };
+
+  const omniModalIn = document.getElementById("omniModalInput");
+  const omniClearBtn = document.getElementById("omniClearBtn");
+  omniModalIn.oninput = (e) => {
+    const val = e.target.value;
+    if (omniClearBtn) omniClearBtn.style.display = val.length ? "inline-flex" : "none";
+    requestSuggest("modal", val);
+  };
+  omniClearBtn.onclick = () => {
+    omniModalIn.value = "";
+    omniClearBtn.style.display = "none";
+    renderOmniIdle();
+    omniModalIn.focus();
+  };
+  document.getElementById("omniCancelBtn").onclick = () => closeOmniOverlay(true);
+  document.getElementById("omniOverlayForm").onsubmit = (e) => {
+    e.preventDefault();
+    submitOmnibox(omniModalIn.value);
+  };
+  document.getElementById("omniOverlayEngPill").onclick = () => openSheet("enginesSheet");
   document.getElementById("enginePill").onclick = () => openSheet("enginesSheet");
   document.getElementById("openEnginesFromSettings").onclick = () => openSheet("enginesSheet");
 
+  // Full-screen Visual Tab Preview Switcher buttons
+  document.getElementById("tabsDoneBtn").onclick = () => setTabsOverlay(false, true);
+  document.getElementById("tabsNewBtn").onclick = () => {
+    invalidateSearch();
+    app.last_results = null;
+    app.searching_live = false;
+    notifyHasResults();
+    setTabsOverlay(false, false);
+    send({ type: "new_tab" });
+  };
+  document.getElementById("tabsPrivBtn").onclick = () => {
+    invalidateSearch();
+    app.last_results = null;
+    app.searching_live = false;
+    notifyHasResults();
+    setTabsOverlay(false, false);
+    send({ type: "new_private_tab" });
+  };
+
   document.getElementById("btnBack").onclick = () => {
+    if (app.omni_focus) { closeOmniOverlay(true); return; }
+    if (app.tabs_open) { setTabsOverlay(false, true); return; }
     if (app.game_mode) { invalidateSearch(); send({ type: "toggle_game_mode", open: false }); return; }
     if (app.compact_dock) { invalidateSearch(); send({ type: "go_back" }); return; }
     if (app.last_results) {
@@ -1672,19 +2232,17 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     send({ type: "go_back" });
   };
   document.getElementById("btnTabs").onclick = () => {
-    app.tab_drawer_open = !app.tab_drawer_open;
-    applyChrome();
-    send({ type: "tab_drawer", open: app.tab_drawer_open });
+    setTabsOverlay(!app.tabs_open, true);
   };
   document.getElementById("btnGames").onclick = () => {
     invalidateSearch();
     closeAllSheets();
+    closeOmniOverlay(false);
+    setTabsOverlay(false, false);
     setSuggestOpen("omni", false);
     setSuggestOpen("hero", false);
-    app.tab_drawer_open = false;
     app.active_category = "All";
     const openNext = !app.game_mode;
-    send({ type: "tab_drawer", open: false });
     send({ type: "toggle_game_mode", open: openNext });
   };
   document.getElementById("btnAdblock").onclick = () => openSheet("adblockSheet");
@@ -1777,10 +2335,9 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
   document.getElementById("btnDlFolder").onclick = () => send({ type: "open_downloads_folder" });
   document.getElementById("btnDlClear").onclick = () => send({ type: "clear_completed_downloads" });
 
-  // Touch swipe gestures across dock, tab strip, omnibox, sheets, and stage
+  // Touch swipe gestures across dock, omnibox, sheets (with live spring drag), and stage
   (function initSwipeGestures() {
     const dock = document.getElementById("dockWrap");
-    const strip = document.getElementById("tabStrip");
     const omniForm = document.getElementById("omniForm");
     const stageEl = document.getElementById("stage");
 
@@ -1796,14 +2353,8 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       dockActive = false;
       const dx = e.changedTouches[0].clientX - dockX;
       const dy = e.changedTouches[0].clientY - dockY;
-      if (dy < -42 && Math.abs(dy) > Math.abs(dx) * 1.4 && !app.tab_drawer_open) {
-        app.tab_drawer_open = true;
-        applyChrome();
-        send({ type: "tab_drawer", open: true });
-      } else if (dy > 38 && Math.abs(dy) > Math.abs(dx) * 1.4 && app.tab_drawer_open) {
-        app.tab_drawer_open = false;
-        applyChrome();
-        send({ type: "tab_drawer", open: false });
+      if (dy < -40 && Math.abs(dy) > Math.abs(dx) * 1.4 && !app.tabs_open) {
+        setTabsOverlay(true, true);
       }
     }, { passive: true });
 
@@ -1828,46 +2379,42 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
       }
     }, { passive: true });
 
-    if (strip) {
-      let sy = 0, sx = 0, sActive = false;
-      strip.addEventListener("touchstart", (e) => {
-        if (e.touches.length !== 1) return;
-        sx = e.touches[0].clientX;
-        sy = e.touches[0].clientY;
-        sActive = true;
-      }, { passive: true });
-      strip.addEventListener("touchend", (e) => {
-        if (!sActive || e.changedTouches.length !== 1) return;
-        sActive = false;
-        const dx = e.changedTouches[0].clientX - sx;
-        const dy = e.changedTouches[0].clientY - sy;
-        if (dy > 38 && Math.abs(dy) > Math.abs(dx) * 1.4 && app.tab_drawer_open) {
-          app.tab_drawer_open = false;
-          applyChrome();
-          send({ type: "tab_drawer", open: false });
-        }
-      }, { passive: true });
-    }
-
+    // Live touch-drag follow for bottom sheets (feels native at 120 Hz!)
     document.querySelectorAll(".sheet-backdrop").forEach(bd => {
       const sheet = bd.querySelector(".sheet");
       if (!sheet) return;
-      let startY = 0, startX = 0, canDrag = false;
+      let startY = 0, startX = 0, dragDy = 0, canDrag = false, vertical = false;
       sheet.addEventListener("touchstart", (e) => {
         if (e.touches.length !== 1) return;
         startY = e.touches[0].clientY;
         startX = e.touches[0].clientX;
+        dragDy = 0; vertical = false;
         canDrag = sheet.scrollTop <= 0;
       }, { passive: true });
-      sheet.addEventListener("touchend", (e) => {
-        if (!canDrag || e.changedTouches.length !== 1) return;
-        canDrag = false;
-        const dy = e.changedTouches[0].clientY - startY;
-        const dx = e.changedTouches[0].clientX - startX;
-        if (dy > 75 && Math.abs(dy) > Math.abs(dx) * 1.5 && sheet.scrollTop <= 0) {
-          closeSheet(bd.id);
-        }
+      sheet.addEventListener("touchmove", (e) => {
+        if (!canDrag || e.touches.length !== 1) return;
+        const dy = e.touches[0].clientY - startY;
+        const dx = e.touches[0].clientX - startX;
+        if (dy <= 0 && !vertical) { canDrag = false; return; }
+        if (!vertical && dy > 8 && dy > Math.abs(dx) * 1.2) vertical = true;
+        if (!vertical) return;
+        dragDy = Math.max(0, dy);
+        sheet.style.transition = "none";
+        sheet.style.transform = `translate3d(0, ${dragDy}px, 0)`;
       }, { passive: true });
+      const endDrag = () => {
+        if (!canDrag) return;
+        canDrag = false;
+        if (!vertical) return;
+        if (dragDy > 82) {
+          closeSheet(bd.id);
+        } else {
+          sheet.style.transition = "transform 240ms cubic-bezier(0.22,1.14,0.36,1)";
+          sheet.style.transform = "translate3d(0, 0, 0)";
+        }
+      };
+      sheet.addEventListener("touchend", endDrag, { passive: true });
+      sheet.addEventListener("touchcancel", endDrag, { passive: true });
     });
 
     if (stageEl) {
