@@ -1,5 +1,6 @@
 //! HTML `<audio>` / `<video>` playback state machine, timeline, seeking,
-//! WebVTT subtitle parser, MediaSource buffer model, and honest codec/DRM capabilities.
+//! WebVTT subtitle parser, MediaSource buffer model, container sniffing,
+//! pure-Rust RIFF/WAVE PCM audio decoder, and honest codec/DRM capabilities.
 
 #![forbid(unsafe_code)]
 
@@ -60,6 +61,128 @@ fn parse_vtt_ts(raw: &str) -> Option<u64> {
         [h, m, s] => Some((*h * 3600 + *m * 60 + *s) * 1000 + ms),
         _ => None,
     }
+}
+
+/// Detected media container format based on magic bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerFormat {
+    Wav,
+    Mp4,
+    WebM,
+    Ogg,
+    Flac,
+    Mp3,
+    Unknown,
+}
+
+/// Sniff container format from leading payload bytes (no allocation).
+pub fn detect_container(bytes: &[u8]) -> ContainerFormat {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return ContainerFormat::Wav;
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return ContainerFormat::Mp4;
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        return ContainerFormat::WebM;
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return ContainerFormat::Ogg;
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return ContainerFormat::Flac;
+    }
+    if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+    {
+        return ContainerFormat::Mp3;
+    }
+    ContainerFormat::Unknown
+}
+
+/// Decoded interleaved floating-point PCM audio buffer (`-1.0..=1.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub samples: Vec<f32>,
+}
+
+impl DecodedAudio {
+    pub fn duration_s(&self) -> f64 {
+        let frames = self.samples.len() as f64 / self.channels.max(1) as f64;
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            frames / self.sample_rate as f64
+        }
+    }
+}
+
+/// Pure-Rust RIFF/WAVE PCM (`8-bit` unsigned / `16-bit` signed) decoder.
+pub fn decode_wav_pcm(bytes: &[u8]) -> Result<DecodedAudio, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".to_string());
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && end - pos >= 16 {
+            let audio_fmt = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            let channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            let sample_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            let bps = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+            fmt = Some((audio_fmt, channels, sample_rate, bps));
+        } else if id == b"data" {
+            data_slice = Some(&bytes[pos..end]);
+            break;
+        }
+        // RIFF chunks are word-aligned (even byte lengths).
+        pos = end + (size & 1);
+    }
+
+    let (audio_fmt, channels, sample_rate, bps) =
+        fmt.ok_or_else(|| "WAV missing fmt chunk".to_string())?;
+    if audio_fmt != 1 {
+        return Err(format!("unsupported WAV encoding format {audio_fmt} (expected PCM=1)"));
+    }
+    if channels == 0 || sample_rate == 0 {
+        return Err("invalid WAV channel count or sample rate".to_string());
+    }
+    let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    let samples = match bps {
+        8 => data.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect(),
+        16 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair) as f32 / 32768.0)
+            .collect(),
+        _ => return Err(format!("unsupported WAV bit depth {bps} (supported: 8, 16)")),
+    };
+    Ok(DecodedAudio {
+        sample_rate,
+        channels,
+        bits_per_sample: bps,
+        samples,
+    })
 }
 
 /// HTMLMediaElement playback & seek state machine.
@@ -162,7 +285,9 @@ impl SourceBuffer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecSupport {
-    /// No in-tree decoder linked yet (native Android MediaCodec Rust integration pending).
+    /// Pure-Rust software PCM decoder available (RIFF/WAVE 8/16-bit).
+    SupportedSoftwarePcm,
+    /// No in-tree decoder linked yet (native Android MediaCodec / AAudio integration pending).
     PendingNativeDecoder,
     /// Proprietary/DRM protected streaming is NOT supported without licensed platform CDM.
     UnsupportedDrm,
@@ -171,8 +296,15 @@ pub enum CodecSupport {
 /// Honest media MIME support query (never claims DRM or unlinked codec playback works).
 pub fn can_play_type(mime: &str) -> CodecSupport {
     let low = mime.to_ascii_lowercase();
-    if low.contains("widevine") || low.contains("playready") || low.contains("fairplay") || low.contains("drm") {
+    if low.contains("widevine")
+        || low.contains("playready")
+        || low.contains("fairplay")
+        || low.contains("drm")
+    {
         return CodecSupport::UnsupportedDrm;
+    }
+    if low.contains("audio/wav") || low.contains("audio/wave") || low.contains("audio/x-wav") {
+        return CodecSupport::SupportedSoftwarePcm;
     }
     CodecSupport::PendingNativeDecoder
 }
@@ -194,7 +326,14 @@ mod tests {
         assert_eq!(el.current_time_s, 10.0);
         el.advance(1.0);
         assert!(el.paused);
-        assert_eq!(can_play_type("video/mp4; widevine"), CodecSupport::UnsupportedDrm);
+        assert_eq!(
+            can_play_type("video/mp4; widevine"),
+            CodecSupport::UnsupportedDrm
+        );
+        assert_eq!(
+            can_play_type("audio/wav"),
+            CodecSupport::SupportedSoftwarePcm
+        );
     }
 
     #[test]
@@ -204,5 +343,36 @@ mod tests {
         sb.append(1000, vec![1; 6]);
         assert!(sb.total_bytes() <= 10);
         assert!(sb.segments.contains_key(&1000));
+    }
+
+    #[test]
+    fn sniffs_containers_and_decodes_16bit_wav_pcm() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        for s in [0i16, 16384, -16384, 32767] {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(detect_container(&wav), ContainerFormat::Wav);
+        let decoded = decode_wav_pcm(&wav).unwrap();
+        assert_eq!(decoded.sample_rate, 8000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.samples.len(), 4);
+        assert!((decoded.samples[1] - 0.5).abs() < 0.001);
+        assert!((decoded.samples[2] + 0.5).abs() < 0.001);
+        assert_eq!(detect_container(b"\x00\x00\x00\x18ftypisom"), ContainerFormat::Mp4);
+        assert_eq!(detect_container(&[0x1a, 0x45, 0xdf, 0xa3]), ContainerFormat::WebM);
+        assert_eq!(detect_container(b"OggS\x00"), ContainerFormat::Ogg);
     }
 }

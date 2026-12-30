@@ -49,8 +49,9 @@ mod android_entry {
     use cairn_search::instant::compute_instant_answer;
     use ndk::native_window::NativeWindow;
 
+    use std::sync::mpsc::{self, Receiver, Sender};
     use super::adblock::{AdBlockEngine, FILTER_SOURCES, ResourceType, is_internal_host};
-    use super::games::{GameLibrary, PerfMonitor, PerfProfile, normalize_safe_game_url};
+    use super::games::{GameLibrary, GamePreview, PerfMonitor, PerfProfile, normalize_safe_game_url};
     use super::state::{HOME_URL, apply_navigation_safety, classify_omnibox, OmniboxAction};
 
     const MAX_TABS: usize = 12;
@@ -61,6 +62,12 @@ mod android_entry {
         Omnibox,
         AddGameUrl,
         SearchGames,
+        SetGameLogo(u64),
+    }
+
+    enum BgJobResult {
+        GamePreviewReady(Result<GamePreview, String>),
+        LogoCached { id: u64, result: Result<String, String> },
     }
 
     struct TabEntry {
@@ -127,6 +134,9 @@ mod android_entry {
         overlay_open: bool,
         game_search_query: String,
         game_favs_only: bool,
+        pending_preview: Option<GamePreview>,
+        bg_tx: Sender<BgJobResult>,
+        bg_rx: Receiver<BgJobResult>,
         status_banner: Option<String>,
         adblock: AdBlockEngine,
         games: GameLibrary,
@@ -156,6 +166,7 @@ mod android_entry {
                 }
                 games = GameLibrary::load(&dir.join("games.json"));
             }
+            let (bg_tx, bg_rx) = mpsc::channel();
             let perf = PerfMonitor::new(
                 16.67,
                 format!("unavailable ({})", vulkan_backend_status()),
@@ -170,6 +181,9 @@ mod android_entry {
                 overlay_open: false,
                 game_search_query: String::new(),
                 game_favs_only: false,
+                pending_preview: None,
+                bg_tx,
+                bg_rx,
                 status_banner: None,
                 adblock,
                 games,
@@ -411,7 +425,46 @@ mod android_entry {
                     self.render_internal_page("cairn://games");
                     return;
                 }
+                "cairn://confirm-add-game" => {
+                    if let Some(prev) = self.pending_preview.take() {
+                        match self.games.add_game_offline(
+                            &prev.canonical_url,
+                            Some(&prev.title),
+                            Some(&prev.description),
+                            "Custom",
+                        ) {
+                            Ok(entry) => {
+                                if let Some(slot) = self.games.games.iter_mut().find(|g| g.id == entry.id)
+                                    && slot.logo_url.is_none()
+                                {
+                                    slot.logo_url = prev.logo_url.clone();
+                                }
+                                let _ = self.games.save(&self.games_path());
+                                self.status_banner = Some(format!("Added '{}' (caching logo...)", entry.title));
+                                self.spawn_logo_cache(entry.id);
+                            }
+                            Err(e) => {
+                                self.status_banner = Some(format!("Could not add game: {e}"));
+                            }
+                        }
+                    }
+                    self.render_internal_page("cairn://games");
+                    return;
+                }
+                "cairn://game-preview" => {
+                    self.render_internal_page("cairn://game-preview");
+                    return;
+                }
                 _ => {}
+            }
+
+            if let Some(id_s) = target.strip_prefix("cairn://fetch-game-logo/")
+                && let Ok(gid) = id_s.parse::<u64>()
+            {
+                self.status_banner = Some("Fetching official logo in background...".to_string());
+                self.spawn_logo_cache(gid);
+                self.render_internal_page(&format!("cairn://game-settings/{gid}"));
+                return;
             }
 
             if let Some(idx_s) = target.strip_prefix("cairn://switch-tab/")
@@ -643,6 +696,8 @@ mod android_entry {
                     self.game_favs_only,
                     self.status_banner.as_deref(),
                 )
+            } else if page == "cairn://game-preview" {
+                render_game_preview_html(dark, tab_count, self.pending_preview.as_ref())
             } else if let Some(id_s) = page.strip_prefix("cairn://remove-game/")
                 && let Ok(gid) = id_s.parse::<u64>()
             {
@@ -768,6 +823,13 @@ mod android_entry {
                         self.omnibox_buf = self.game_search_query.clone();
                         app.show_soft_input(true);
                     }
+                    other if other.starts_with("cairn://set-game-logo/") => {
+                        if let Ok(gid) = other.trim_start_matches("cairn://set-game-logo/").parse::<u64>() {
+                            self.input_mode = InputMode::SetGameLogo(gid);
+                            self.omnibox_buf.clear();
+                            app.show_soft_input(true);
+                        }
+                    }
                     _ => {
                         self.input_mode = InputMode::None;
                         self.navigate_active(&href, true);
@@ -775,6 +837,51 @@ mod android_entry {
                 }
             }
             self.dirty = true;
+        }
+
+        fn spawn_logo_cache(&self, gid: u64) {
+            let Some(logo_dir) = self.logos_dir() else {
+                return;
+            };
+            let mut lib_clone = self.games.clone();
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let res = lib_clone
+                    .cache_game_logo(gid, &logo_dir)
+                    .map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string());
+                let _ = tx.send(BgJobResult::LogoCached { id: gid, result: res });
+            });
+        }
+
+        fn poll_bg_jobs(&mut self) {
+            while let Ok(msg) = self.bg_rx.try_recv() {
+                match msg {
+                    BgJobResult::GamePreviewReady(Ok(preview)) => {
+                        self.pending_preview = Some(preview);
+                        self.status_banner = Some("Preview loaded (no scripts executed)".to_string());
+                        self.render_internal_page("cairn://game-preview");
+                    }
+                    BgJobResult::GamePreviewReady(Err(e)) => {
+                        self.status_banner = Some(format!("Preview failed: {e}"));
+                        self.render_internal_page("cairn://games");
+                    }
+                    BgJobResult::LogoCached { id, result } => match result {
+                        Ok(fname) if !fname.is_empty() => {
+                            if let Some(g) = self.games.games.iter_mut().find(|g| g.id == id) {
+                                g.logo_cache_file = Some(fname);
+                            }
+                            let _ = self.games.save(&self.games_path());
+                            self.status_banner = Some("Official logo cached locally".to_string());
+                            self.dirty = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.status_banner = Some(format!("Logo cache failed: {e}"));
+                            self.dirty = true;
+                        }
+                    },
+                }
+            }
         }
 
         fn submit_input(&mut self) {
@@ -796,20 +903,28 @@ mod android_entry {
                 },
                 InputMode::AddGameUrl if !raw.is_empty() => {
                     match normalize_safe_game_url(&raw) {
-                        Ok(safe) => match self.games.add_game_offline(&safe, None, None, "Custom") {
-                            Ok(entry) => {
-                                let _ = self.games.save(&self.games_path());
-                                self.status_banner = Some(format!("Added '{}'", entry.title));
-                            }
-                            Err(e) => {
-                                self.status_banner = Some(format!("Could not add game: {e}"));
-                            }
-                        },
+                        Ok(safe) => {
+                            let lib_clone = self.games.clone();
+                            let tx = self.bg_tx.clone();
+                            self.status_banner = Some(format!("Fetching safe metadata preview for {safe}..."));
+                            std::thread::spawn(move || {
+                                let res = lib_clone.preview_game_url(&safe);
+                                let _ = tx.send(BgJobResult::GamePreviewReady(res));
+                            });
+                        }
                         Err(e) => {
                             self.status_banner = Some(format!("Rejected game URL: {e}"));
                         }
                     }
                     self.render_internal_page("cairn://games");
+                }
+                InputMode::SetGameLogo(gid) => {
+                    if self.games.set_custom_logo(gid, Some(&raw)) {
+                        let _ = self.games.save(&self.games_path());
+                        self.spawn_logo_cache(gid);
+                        self.status_banner = Some("Updated manual logo override".to_string());
+                    }
+                    self.render_internal_page(&format!("cairn://game-settings/{gid}"));
                 }
                 InputMode::SearchGames => {
                     self.game_search_query = raw;
@@ -1062,6 +1177,48 @@ mod android_entry {
         )
     }
 
+    fn render_game_preview_html(
+        dark: bool,
+        tab_count: usize,
+        preview: Option<&GamePreview>,
+    ) -> String {
+        let (bg, card, fg, accent) = base_palette(dark);
+        let bar = nav_bar_html(dark, tab_count, false);
+        let Some(p) = preview else {
+            return format!(
+                r#"<!doctype html><html><head><title>Preview</title></head>
+                <body style="margin:0;background:{bg};color:{fg};">{bar}
+                <div style="padding:24px;"><p>No preview pending.</p>
+                <a href="cairn://games" style="color:{accent};">Back to Games</a></div></body></html>"#
+            );
+        };
+        let dup_note = if p.is_duplicate {
+            "<p style=\"color:#fbbf24;\">Note: This canonical URL already exists in your library.</p>"
+        } else {
+            ""
+        };
+        let logo_note = p.logo_url.as_deref().unwrap_or("none (initials monogram fallback)");
+        format!(
+            r#"<!doctype html><html><head><title>Game Preview</title></head>
+            <body style="margin:0;background:{bg};color:{fg};">{bar}
+            <div style="padding:24px;display:flex;flex-direction:column;gap:10px;">
+                <h1 style="color:{accent};">Preview Before Adding</h1>
+                <div style="padding:14px;background:{card};border-radius:10px;">
+                    <p style="font-weight:bold;">{}</p>
+                    <p>{}</p>
+                    <p style="font-size:12px;color:#94a3b8;">URL: {}</p>
+                    <p style="font-size:12px;color:#94a3b8;">Detected logo: {logo_note}</p>
+                    {dup_note}
+                </div>
+                <div style="display:flex;flex-direction:row;gap:10px;">
+                    <a href="cairn://confirm-add-game" style="padding:12px;background:{accent};color:#000000;border-radius:8px;">Confirm Add Game</a>
+                    <a href="cairn://games" style="padding:12px;background:{card};color:{fg};border-radius:8px;">Cancel</a>
+                </div>
+            </div></body></html>"#,
+            p.title, p.description, p.canonical_url
+        )
+    }
+
     fn render_game_settings_html(
         dark: bool,
         tab_count: usize,
@@ -1078,6 +1235,12 @@ mod android_entry {
         } else {
             "Protected (default)"
         };
+        let logo_status = g
+            .logo_cache_file
+            .as_deref()
+            .or(g.custom_logo_override.as_deref())
+            .or(g.logo_url.as_deref())
+            .unwrap_or("monogram fallback");
         format!(
             r#"<!doctype html><html><head><title>Game Settings</title></head>
             <body style="margin:0;background:{bg};color:{fg};">{bar}
@@ -1087,9 +1250,12 @@ mod android_entry {
                     <p>URL: {}</p>
                     <p>Profile: {}</p>
                     <p>AdBlock: {ab_state}</p>
+                    <p>Logo: {logo_status}</p>
                     <p>Mobile compat: {}</p>
-                    <p>Note: WebGL 1/2 &amp; WebGPU are not yet implemented in CairnEngine.</p>
+                    <p>Engine: ES modules, wasmi Wasm &amp; Canvas 2D supported; WebGL 1/2 not yet implemented.</p>
                 </div>
+                <a href="cairn://fetch-game-logo/{}" style="padding:12px;background:{card};color:{accent};border-radius:8px;">Fetch / Cache Official Logo</a>
+                <a href="cairn://set-game-logo/{}" style="padding:12px;background:{card};color:{fg};border-radius:8px;">Set Manual Logo URL</a>
                 <a href="cairn://cycle-game-perf/{}" style="padding:12px;background:{card};color:{fg};border-radius:8px;">Cycle Perf Profile</a>
                 <a href="cairn://toggle-game-adblock/{}" style="padding:12px;background:{card};color:{fg};border-radius:8px;">Toggle Per-Game AdBlock Exception</a>
                 <a href="cairn://remove-game/{}" style="padding:12px;background:{card};color:#f87171;border-radius:8px;">Remove Game</a>
@@ -1099,6 +1265,8 @@ mod android_entry {
             g.url,
             g.perf_profile.as_str(),
             g.mobile_compat,
+            g.id,
+            g.id,
             g.id,
             g.id,
             g.id,
@@ -1293,6 +1461,7 @@ mod android_entry {
                 }) {}
             }
 
+            browser.poll_bg_jobs();
             if browser.dirty && browser.last_frame.elapsed() >= Duration::from_millis(8) {
                 browser.draw_frame();
             }

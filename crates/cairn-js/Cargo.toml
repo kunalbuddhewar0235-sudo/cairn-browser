@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 cairn-dom.workspace = true
+cairn-css.workspace = true
+cairn-gfx.workspace = true
 cairn-net.workspace = true
 cairn-search.workspace = true
 boa_engine.workspace = true
+wasmi.workspace = true

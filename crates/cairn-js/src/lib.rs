@@ -8,15 +8,24 @@
 
 #![forbid(unsafe_code)]
 
+pub mod modules;
+pub mod wasm;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::rc::Rc;
 
+use boa_engine::module::Module;
 use boa_engine::object::ObjectInitializer;
+use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
-use boa_engine::{js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source};
+use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source, js_string};
+use cairn_css::parse_color;
 use cairn_dom::{DomDocument, DomEvent, EventRegistry, NodeId, parse_html_fragment};
+use cairn_gfx::Canvas2D;
 use cairn_net::{BrowserNetworkClient, NetworkRequest};
+use modules::CairnModuleLoader;
 
 #[derive(Debug, Clone)]
 pub struct ScheduledTask {
@@ -42,6 +51,9 @@ pub struct HostState {
     pub history: Vec<String>,
     pub history_index: usize,
     pub dom_dirty: bool,
+    pub canvases: HashMap<usize, Canvas2D>,
+    pub offscreen_canvases: HashMap<usize, Canvas2D>,
+    pub next_offscreen_id: usize,
     pub network: Option<BrowserNetworkClient>,
 }
 
@@ -63,6 +75,9 @@ impl HostState {
             canceled_timers: Vec::new(),
             raf_queue: Vec::new(),
             dom_dirty: false,
+            canvases: HashMap::new(),
+            offscreen_canvases: HashMap::new(),
+            next_offscreen_id: 1,
             network: None,
         }
     }
@@ -82,18 +97,31 @@ fn with_host<R>(f: impl FnOnce(&mut HostState) -> R) -> Option<R> {
 
 pub struct JsRuntime {
     context: Context,
+    loader: Rc<CairnModuleLoader>,
     pub host: Rc<RefCell<HostState>>,
 }
 
 impl JsRuntime {
     pub fn new(host: HostState) -> Result<Self, String> {
+        let allow_network = host.network.is_some();
         let host_rc = Rc::new(RefCell::new(host));
-        let mut context = Context::default();
+        let loader = Rc::new(CairnModuleLoader::new(Rc::clone(&host_rc), allow_network));
+        let mut context = Context::builder()
+            .module_loader(Rc::clone(&loader))
+            .build()
+            .map_err(|e| format!("js context init failed: {e}"))?;
         install_globals(&mut context).map_err(|e| format!("js bootstrap failed: {e}"))?;
+        wasm::install_wasm(&mut context).map_err(|e| format!("wasm bootstrap failed: {e}"))?;
         Ok(Self {
             context,
+            loader,
             host: host_rc,
         })
+    }
+
+    /// Pre-register an ES module source in the loader cache (useful for inline/test modules).
+    pub fn register_module(&self, specifier: impl Into<String>, code: impl Into<String>) {
+        self.loader.register_source(specifier, code);
     }
 
     /// Evaluate a classic script against the real DOM and flush Promise microtasks.
@@ -106,6 +134,32 @@ impl JsRuntime {
             .map_err(|e| e.to_string());
         ACTIVE_HOST.with(|s| *s.borrow_mut() = None);
         out
+    }
+
+    /// Parse, link, and evaluate an ES module graph (`<script type="module">`) and flush jobs.
+    pub fn eval_module(&mut self, specifier: &str, code: &str) -> Result<(), String> {
+        ACTIVE_HOST.with(|s| *s.borrow_mut() = Some(Rc::clone(&self.host)));
+        let outcome = (|| -> Result<(), String> {
+            let module = Module::parse(
+                Source::from_bytes(code.as_bytes()).with_path(Path::new(specifier)),
+                None,
+                &mut self.context,
+            )
+            .map_err(|e| format!("module parse error ({specifier}): {e}"))?;
+            self.loader.cache_module(specifier, module.clone());
+            let promise = module.load_link_evaluate(&mut self.context);
+            let _ = self.context.run_jobs();
+            if let boa_engine::builtins::promise::PromiseState::Rejected(err) = promise.state() {
+                let msg = err
+                    .to_string(&mut self.context)
+                    .map(|s| s.to_std_string_escaped())
+                    .unwrap_or_else(|_| "module rejected".to_string());
+                return Err(format!("module evaluation failed ({specifier}): {msg}"));
+            }
+            Ok(())
+        })();
+        ACTIVE_HOST.with(|s| *s.borrow_mut() = None);
+        outcome
     }
 
     /// Pump scheduled timers, `requestAnimationFrame` callbacks, and pending Promise microtasks.
@@ -188,6 +242,14 @@ fn install_globals(ctx: &mut Context) -> JsResult<()> {
     register(ctx, "__cairn_raf", host_raf, 1)?;
     register(ctx, "__cairn_fetch_sync", host_fetch_sync, 2)?;
     register(ctx, "__cairn_history_push", host_history_push, 1)?;
+    register(ctx, "__cairn_canvas_init", host_canvas_init, 3)?;
+    register(ctx, "__cairn_canvas_fill_rect", host_canvas_fill_rect, 7)?;
+    register(ctx, "__cairn_canvas_stroke_rect", host_canvas_stroke_rect, 8)?;
+    register(ctx, "__cairn_canvas_clear", host_canvas_clear, 6)?;
+    register(ctx, "__cairn_canvas_line", host_canvas_line, 8)?;
+    register(ctx, "__cairn_canvas_circle", host_canvas_circle, 6)?;
+    register(ctx, "__cairn_canvas_get_pixels", host_canvas_get_pixels, 6)?;
+    register(ctx, "__cairn_canvas_put_pixels", host_canvas_put_pixels, 7)?;
 
     // Build console object cleanly.
     let console = ObjectInitializer::new(ctx)
@@ -461,9 +523,204 @@ fn host_fetch_sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     }
 }
 
-/// Standard JS surface built directly atop Cairn's real Rust DOM, storage, timer, and network host hooks.
+fn canvas_mut<R>(
+    h: &mut HostState,
+    is_offscreen: bool,
+    id: usize,
+    f: impl FnOnce(&mut Canvas2D) -> R,
+) -> Option<R> {
+    if is_offscreen {
+        h.offscreen_canvases.get_mut(&id).map(f)
+    } else {
+        h.canvases.get_mut(&id).map(f)
+    }
+}
+
+fn host_canvas_init(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_offscreen = args.get_or_undefined(0).to_boolean();
+    let req_id = narg(args, 1, ctx);
+    let w = (narg(args, 2, ctx) as u32).clamp(1, 2048);
+    let h_px = (narg(args, 3, ctx) as u32).clamp(1, 2048);
+    let out_id = with_host(|h| {
+        if is_offscreen {
+            let id = h.next_offscreen_id;
+            h.next_offscreen_id = h.next_offscreen_id.saturating_add(1);
+            h.offscreen_canvases.insert(id, Canvas2D::new(w, h_px));
+            id
+        } else {
+            let cw = h
+                .dom
+                .element(NodeId(req_id))
+                .and_then(|e| e.get_attr("width"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(w)
+                .clamp(1, 2048);
+            let ch = h
+                .dom
+                .element(NodeId(req_id))
+                .and_then(|e| e.get_attr("height"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(h_px)
+                .clamp(1, 2048);
+            h.canvases.entry(req_id).or_insert_with(|| Canvas2D::new(cw, ch));
+            req_id
+        }
+    })
+    .unwrap_or(0);
+    Ok(JsValue::from(out_id as i32))
+}
+
+fn host_canvas_fill_rect(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let color_s = sarg(args, 2, ctx);
+    let x = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0) as f32;
+    let y = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let w = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let h_px = args.get_or_undefined(6).to_number(ctx).unwrap_or(0.0) as f32;
+    let color = parse_color(&color_s).unwrap_or(cairn_css::Color::BLACK);
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| {
+            c.fill_color = color;
+            c.fill_rect(x, y, w, h_px);
+        });
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_canvas_stroke_rect(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let color_s = sarg(args, 2, ctx);
+    let lw = args.get_or_undefined(3).to_number(ctx).unwrap_or(1.0) as f32;
+    let x = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let y = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let w = args.get_or_undefined(6).to_number(ctx).unwrap_or(0.0) as f32;
+    let h_px = args.get_or_undefined(7).to_number(ctx).unwrap_or(0.0) as f32;
+    let color = parse_color(&color_s).unwrap_or(cairn_css::Color::BLACK);
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| {
+            c.stroke_color = color;
+            c.line_width = lw;
+            c.stroke_rect(x, y, w, h_px);
+        });
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_canvas_clear(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let x = args.get_or_undefined(2).to_number(ctx).unwrap_or(0.0) as f32;
+    let y = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0) as f32;
+    let w = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let h_px = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| c.clear_region(x, y, w, h_px));
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_canvas_line(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let color_s = sarg(args, 2, ctx);
+    let lw = args.get_or_undefined(3).to_number(ctx).unwrap_or(1.0) as f32;
+    let x0 = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let y0 = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let x1 = args.get_or_undefined(6).to_number(ctx).unwrap_or(0.0) as f32;
+    let y1 = args.get_or_undefined(7).to_number(ctx).unwrap_or(0.0) as f32;
+    let color = parse_color(&color_s).unwrap_or(cairn_css::Color::BLACK);
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| {
+            c.stroke_color = color;
+            c.line_width = lw;
+            c.draw_line(x0, y0, x1, y1);
+        });
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_canvas_circle(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let color_s = sarg(args, 2, ctx);
+    let cx = args.get_or_undefined(3).to_number(ctx).unwrap_or(0.0) as f32;
+    let cy = args.get_or_undefined(4).to_number(ctx).unwrap_or(0.0) as f32;
+    let r = args.get_or_undefined(5).to_number(ctx).unwrap_or(0.0) as f32;
+    let color = parse_color(&color_s).unwrap_or(cairn_css::Color::BLACK);
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| {
+            c.fill_color = color;
+            c.fill_circle(cx, cy, r);
+        });
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_canvas_get_pixels(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let x = narg(args, 2, ctx) as u32;
+    let y = narg(args, 3, ctx) as u32;
+    let w = (narg(args, 4, ctx) as u32).min(512);
+    let h_px = (narg(args, 5, ctx) as u32).min(512);
+    let data = with_host(|h| {
+        let c = if is_off {
+            h.offscreen_canvases.get(&id)
+        } else {
+            h.canvases.get(&id)
+        };
+        c.map(|cv| cv.get_image_data(x, y, w, h_px)).unwrap_or_default()
+    })
+    .unwrap_or_default();
+    let arr = JsArray::from_iter(data.into_iter().map(|b| JsValue::from(b as i32)), ctx);
+    Ok(arr.into())
+}
+
+fn host_canvas_put_pixels(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let is_off = args.get_or_undefined(0).to_boolean();
+    let id = narg(args, 1, ctx);
+    let dx = narg(args, 2, ctx) as u32;
+    let dy = narg(args, 3, ctx) as u32;
+    let w = narg(args, 4, ctx) as u32;
+    let h_px = narg(args, 5, ctx) as u32;
+    let mut bytes = Vec::new();
+    if let Some(obj) = args.get_or_undefined(6).as_object() {
+        let len = obj.get(js_string!("length"), ctx)?.to_number(ctx).unwrap_or(0.0) as usize;
+        bytes.reserve(len.min(4 * 512 * 512));
+        for i in 0..len.min(4 * 512 * 512) {
+            bytes.push(obj.get(i as u32, ctx)?.to_number(ctx).unwrap_or(0.0) as u8);
+        }
+    }
+    with_host(|h| {
+        canvas_mut(h, is_off, id, |c| c.put_image_data(&bytes, w, h_px, dx, dy));
+    });
+    Ok(JsValue::undefined())
+}
+
+/// Standard JS surface built directly atop Cairn's real Rust DOM, Canvas2D, storage, timer, and network host hooks.
 const WEB_API_BOOTSTRAP: &str = r#"
 (function(g) {
+  function makeCtx2d(id, isOffscreen) {
+    let lx = 0, ly = 0, cx = 0, cy = 0, cr = 0;
+    return {
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      fillRect(x, y, w, h) { __cairn_canvas_fill_rect(isOffscreen, id, String(this.fillStyle), +x, +y, +w, +h); },
+      strokeRect(x, y, w, h) { __cairn_canvas_stroke_rect(isOffscreen, id, String(this.strokeStyle), +this.lineWidth, +x, +y, +w, +h); },
+      clearRect(x, y, w, h) { __cairn_canvas_clear(isOffscreen, id, +x, +y, +w, +h); },
+      beginPath() { lx = 0; ly = 0; cr = 0; },
+      moveTo(x, y) { lx = +x; ly = +y; },
+      lineTo(x, y) { __cairn_canvas_line(isOffscreen, id, String(this.strokeStyle), +this.lineWidth, lx, ly, +x, +y); lx = +x; ly = +y; },
+      arc(x, y, r) { cx = +x; cy = +y; cr = +r; },
+      fill() { if (cr > 0) __cairn_canvas_circle(isOffscreen, id, String(this.fillStyle), cx, cy, cr); },
+      stroke() {},
+      getImageData(x, y, w, h) { return { width: w|0, height: h|0, data: __cairn_canvas_get_pixels(isOffscreen, id, x|0, y|0, w|0, h|0) }; },
+      putImageData(img, x, y) { if (img && img.data) __cairn_canvas_put_pixels(isOffscreen, id, x|0, y|0, img.width|0, img.height|0, img.data); },
+    };
+  }
   function Element(nodeId) {
     this.__id = nodeId;
     this.__listeners = {};
@@ -481,6 +738,15 @@ const WEB_API_BOOTSTRAP: &str = r#"
   Element.prototype.removeAttribute = function(k) { __cairn_remove_attr(this.__id, String(k)); };
   Element.prototype.appendChild = function(ch) { if (ch && ch.__id !== undefined) __cairn_append(this.__id, ch.__id); return ch; };
   Element.prototype.removeChild = function(ch) { if (ch && ch.__id !== undefined) __cairn_remove(this.__id, ch.__id); return ch; };
+  Element.prototype.getContext = function(kind) {
+    const k = String(kind).toLowerCase();
+    if (k === '2d') {
+      const id = __cairn_canvas_init(false, this.__id, 300, 150);
+      return makeCtx2d(id, false);
+    }
+    // Honest: WebGL 1/2 and WebGPU are not yet implemented.
+    return null;
+  };
   Element.prototype.addEventListener = function(type, fn) {
     (this.__listeners[type] = this.__listeners[type] || []).push(fn);
   };
@@ -488,6 +754,16 @@ const WEB_API_BOOTSTRAP: &str = r#"
     const list = this.__listeners[ev && ev.type] || [];
     for (const fn of list) fn.call(this, ev);
     return !(ev && ev.defaultPrevented);
+  };
+  g.OffscreenCanvas = function(w, h) {
+    this.width = (w|0) || 300;
+    this.height = (h|0) || 150;
+    this.__oid = __cairn_canvas_init(true, 0, this.width, this.height);
+    this.getContext = (k) => String(k).toLowerCase() === '2d' ? makeCtx2d(this.__oid, true) : null;
+    this.transferToImageBitmap = () => ({ width: this.width, height: this.height, close() {} });
+  };
+  g.createImageBitmap = function(src) {
+    return Promise.resolve({ width: (src && src.width) || 0, height: (src && src.height) || 0, close() {} });
   };
   function wrapEl(id) { return (id === null || id === undefined) ? null : new Element(id); }
 
@@ -615,7 +891,7 @@ mod tests {
     #[test]
     fn boa_js_mutates_real_dom_runs_promises_and_timers() {
         let parsed = parse_html(r#"<div id="app">Hello</div>"#);
-        let host = HostState::new(parsed.dom, "https://example.com/?k=v", "CairnEngine/0.9.0");
+        let host = HostState::new(parsed.dom, "https://example.com/?k=v", "CairnEngine/0.10.0");
         let mut rt = JsRuntime::new(host).unwrap();
         rt.eval_script(r#"
             const el = document.getElementById('app');
@@ -637,5 +913,50 @@ mod tests {
         assert_eq!(h.dom.element(app).unwrap().get_attr("data-timer"), Some("fired"));
         assert_eq!(h.local_storage.get("theme").map(String::as_str), Some("dark"));
         assert_eq!(h.console_logs[0], "example.com v");
+    }
+
+    #[test]
+    fn es_module_graph_canvas2d_and_wasmi_execute() {
+        let parsed = parse_html(r#"<canvas id="cv" width="32" height="32"></canvas><div id="out"></div>"#);
+        let host = HostState::new(parsed.dom, "https://example.com/app/index.html", "CairnEngine/0.10.0");
+        let mut rt = JsRuntime::new(host).unwrap();
+        rt.register_module("https://example.com/app/math.js", "export const add = (a, b) => a + b;");
+        rt.eval_module(
+            "https://example.com/app/main.js",
+            r#"
+            import { add } from './math.js';
+            document.getElementById('out').textContent = String(add(19, 23)) + ':' + import.meta.url;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.host.borrow().dom.text_content(rt.host.borrow().dom.get_element_by_id("out").unwrap()),
+            "42:https://example.com/app/main.js"
+        );
+
+        // Minimal Wasm binary exporting `add(i32, i32) -> i32`.
+        let wasm_add = "[0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]";
+        rt.eval_script(&format!(
+            r#"
+            const bytes = {wasm_add};
+            console.log('valid=' + WebAssembly.validate(bytes));
+            WebAssembly.instantiate(bytes).then(res => {{
+                console.log('wasm=' + res.instance.exports.add(17, 25));
+            }});
+            const cv = document.getElementById('cv');
+            const ctx = cv.getContext('2d');
+            ctx.fillStyle = '#34d399';
+            ctx.fillRect(0, 0, 16, 16);
+            console.log('gl=' + cv.getContext('webgl'));
+            "#
+        ))
+        .unwrap();
+        let h = rt.host.borrow();
+        assert!(h.console_logs.iter().any(|l| l == "valid=true"));
+        assert!(h.console_logs.iter().any(|l| l == "wasm=42"));
+        assert!(h.console_logs.iter().any(|l| l == "gl=null"));
+        let cv_id = h.dom.get_element_by_id("cv").unwrap().0;
+        let cv = h.canvases.get(&cv_id).expect("canvas buffer created");
+        assert!(cv.rgba_bytes()[1] > 180);
     }
 }

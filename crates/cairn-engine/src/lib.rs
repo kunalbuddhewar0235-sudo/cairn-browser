@@ -181,6 +181,8 @@ impl CairnPageEngine {
         self.load_html_with_csp(url, html, vw, vh, dpr, dark_mode, allow_network, None, adblock_allow)
     }
 
+    const MAX_IFRAME_DEPTH: u8 = 3;
+
     #[allow(clippy::too_many_arguments)]
     fn load_html_with_csp(
         &mut self,
@@ -193,6 +195,36 @@ impl CairnPageEngine {
         allow_network: bool,
         csp: Option<&CspPolicy>,
         mut adblock_allow: impl FnMut(&str, &str) -> bool,
+    ) -> RenderResult {
+        self.load_html_depth(
+            url,
+            html,
+            vw,
+            vh,
+            dpr,
+            dark_mode,
+            allow_network,
+            csp,
+            true,
+            0,
+            &mut adblock_allow,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_html_depth(
+        &mut self,
+        url: &str,
+        html: &str,
+        vw: u32,
+        vh: u32,
+        dpr: f32,
+        dark_mode: bool,
+        allow_network: bool,
+        csp: Option<&CspPolicy>,
+        allow_scripts: bool,
+        iframe_depth: u8,
+        adblock_allow: &mut dyn FnMut(&str, &str) -> bool,
     ) -> RenderResult {
         self.url = url.to_string();
         self.viewport_w = vw.max(100);
@@ -304,115 +336,128 @@ impl CairnPageEngine {
         }
 
         let mut layout_ready = !has_scripts;
-        match JsRuntime::new(js_host) {
-            Ok(mut rt) => {
-                let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
-                for st in &parsed.scripts {
-                    if st.is_module {
-                        self.diagnostics.record(
-                            &host,
-                            CompatCategory::UnsupportedJavaScript,
-                            "es_module_script",
-                            "ES module loader graph not yet implemented",
-                        );
-                        continue;
-                    }
-                    if let Some(ref src) = st.src {
-                        if !allow_network {
-                            continue;
-                        }
-                        if let Some(full_js_url) = resolve_relative(url, src)
-                            && adblock_allow(&full_js_url, &host)
-                        {
-                            let mut req = NetworkRequest::get(&full_js_url);
-                            req.referrer = Some(url.to_string());
-                            req.is_top_level_nav = false;
-                            let fetch_res = {
-                                let mut h = rt.host.borrow_mut();
-                                h.network.as_mut().map(|n| n.fetch(&req))
-                            };
-                            match fetch_res {
-                                Some(Ok(r)) if (200..300).contains(&r.status) => {
-                                    let code = r.text_lossy();
-                                    if let Err(e) = rt.eval_script(&code) {
+        if allow_scripts {
+            match JsRuntime::new(js_host) {
+                Ok(mut rt) => {
+                    let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
+                    for (idx, st) in parsed.scripts.iter().enumerate() {
+                        if let Some(ref src) = st.src {
+                            if !allow_network {
+                                continue;
+                            }
+                            if let Some(full_js_url) = resolve_relative(url, src)
+                                && adblock_allow(&full_js_url, &host)
+                            {
+                                let mut req = NetworkRequest::get(&full_js_url);
+                                req.referrer = Some(url.to_string());
+                                req.is_top_level_nav = false;
+                                let fetch_res = {
+                                    let mut h = rt.host.borrow_mut();
+                                    h.network.as_mut().map(|n| n.fetch(&req))
+                                };
+                                match fetch_res {
+                                    Some(Ok(r)) if (200..300).contains(&r.status) => {
+                                        let code = r.text_lossy();
+                                        let eval_res = if st.is_module {
+                                            rt.eval_module(&full_js_url, &code)
+                                        } else {
+                                            rt.eval_script(&code).map(|_| ())
+                                        };
+                                        if let Err(e) = eval_res {
+                                            self.diagnostics.record(
+                                                &host,
+                                                CompatCategory::UnsupportedJavaScript,
+                                                if st.is_module { "external_module_error" } else { "external_script_error" },
+                                                truncate_str(&e, 140),
+                                            );
+                                        } else {
+                                            self.last_scripts_executed += 1;
+                                        }
+                                    }
+                                    Some(Err(e)) => {
                                         self.diagnostics.record(
                                             &host,
-                                            CompatCategory::UnsupportedJavaScript,
-                                            "external_script_error",
+                                            CompatCategory::NetworkFailure,
+                                            "script_fetch",
                                             truncate_str(&e, 140),
                                         );
-                                    } else {
-                                        self.last_scripts_executed += 1;
                                     }
+                                    _ => {}
                                 }
-                                Some(Err(e)) => {
-                                    self.diagnostics.record(
-                                        &host,
-                                        CompatCategory::NetworkFailure,
-                                        "script_fetch",
-                                        truncate_str(&e, 140),
-                                    );
-                                }
-                                _ => {}
                             }
-                        }
-                    } else if !st.inline_code.trim().is_empty() {
-                        if !inline_allowed {
-                            self.diagnostics.record(
-                                &host,
-                                CompatCategory::UnsupportedJavaScript,
-                                "csp_inline_script",
-                                "blocked inline script per CSP policy",
-                            );
-                            continue;
-                        }
-                        match rt.eval_script(&st.inline_code) {
-                            Ok(_) => self.last_scripts_executed += 1,
-                            Err(e) => {
+                        } else if !st.inline_code.trim().is_empty() {
+                            if !inline_allowed {
                                 self.diagnostics.record(
                                     &host,
                                     CompatCategory::UnsupportedJavaScript,
-                                    "inline_script_error",
-                                    truncate_str(&e, 140),
+                                    "csp_inline_script",
+                                    "blocked inline script per CSP policy",
                                 );
+                                continue;
+                            }
+                            let eval_res = if st.is_module {
+                                let spec = format!("{url}#inline-module-{idx}.js");
+                                rt.eval_module(&spec, &st.inline_code)
+                            } else {
+                                rt.eval_script(&st.inline_code).map(|_| ())
+                            };
+                            match eval_res {
+                                Ok(()) => self.last_scripts_executed += 1,
+                                Err(e) => {
+                                    self.diagnostics.record(
+                                        &host,
+                                        CompatCategory::UnsupportedJavaScript,
+                                        if st.is_module { "inline_module_error" } else { "inline_script_error" },
+                                        truncate_str(&e, 140),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                let _ = rt.pump_event_loop(16);
+                    let _ = rt.pump_event_loop(16);
 
-                let (mutated_dom, dirty, logs, title_override, returned_net) = {
-                    let mut h = rt.host.borrow_mut();
-                    (
-                        if h.dom_dirty { Some(h.dom.clone()) } else { None },
-                        h.dom_dirty,
-                        h.console_logs.clone(),
-                        h.dom.title_override.clone(),
-                        h.network.take(),
-                    )
-                };
-                if let Some(net) = returned_net {
-                    self.network = net;
+                    let (mutated_dom, dirty, logs, title_override, returned_net, canvas_images) = {
+                        let mut h = rt.host.borrow_mut();
+                        let imgs: Vec<(String, cairn_gfx::DecodedImage)> = h
+                            .canvases
+                            .iter()
+                            .map(|(nid, cv)| (format!("cairn-canvas://{nid}"), cv.to_decoded_image()))
+                            .collect();
+                        (
+                            if h.dom_dirty { Some(h.dom.clone()) } else { None },
+                            h.dom_dirty,
+                            h.console_logs.clone(),
+                            h.dom.title_override.clone(),
+                            h.network.take(),
+                            imgs,
+                        )
+                    };
+                    for (key, img) in canvas_images {
+                        self.rasterizer.insert_image(key, img);
+                    }
+                    if let Some(net) = returned_net {
+                        self.network = net;
+                    }
+                    self.last_console_logs = logs;
+                    if let Some(t) = title_override
+                        && !t.trim().is_empty()
+                    {
+                        self.title = t;
+                    }
+                    if dirty && let Some(new_dom) = mutated_dom {
+                        self.dom = new_dom;
+                        layout_ready = false;
+                    }
+                    self.js = Some(rt);
                 }
-                self.last_console_logs = logs;
-                if let Some(t) = title_override
-                    && !t.trim().is_empty()
-                {
-                    self.title = t;
+                Err(e) => {
+                    self.diagnostics.record(
+                        &host,
+                        CompatCategory::UnsupportedJavaScript,
+                        "js_runtime_init",
+                        e,
+                    );
                 }
-                if dirty && let Some(new_dom) = mutated_dom {
-                    self.dom = new_dom;
-                    layout_ready = false;
-                }
-                self.js = Some(rt);
-            }
-            Err(e) => {
-                self.diagnostics.record(
-                    &host,
-                    CompatCategory::UnsupportedJavaScript,
-                    "js_runtime_init",
-                    e,
-                );
             }
         }
         if !layout_ready {
@@ -459,6 +504,83 @@ impl CairnPageEngine {
             }
         }
 
+        // Stage 6b: Render bounded nested `<iframe>` sub-documents into `cairn-iframe://<id>`.
+        if iframe_depth < Self::MAX_IFRAME_DEPTH {
+            type IframeSpec = (usize, Option<String>, Option<String>, bool, u32, u32);
+            let iframe_specs: Vec<IframeSpec> = self
+                .dom
+                .get_elements_by_tag_name("iframe")
+                .into_iter()
+                .filter_map(|nid| {
+                    let el = self.dom.element(nid)?;
+                    let srcdoc = el.get_attr("srcdoc").map(str::to_string);
+                    let src = el.get_attr("src").map(str::to_string);
+                    let child_scripts = el
+                        .get_attr("sandbox")
+                        .is_none_or(|sb| sb.split_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts")));
+                    let rect = self
+                        .layout
+                        .as_ref()
+                        .and_then(|l| l.boxes_by_node.get(&nid).copied())
+                        .unwrap_or_default();
+                    let cw = (rect.width.max(100.0) * self.dpr) as u32;
+                    let ch = (rect.height.max(100.0) * self.dpr) as u32;
+                    Some((nid.0, srcdoc, src, child_scripts, cw, ch))
+                })
+                .take(4)
+                .collect();
+
+            for (nid, srcdoc, src, child_scripts, cw, ch) in iframe_specs {
+                let child_payload = if let Some(doc_html) = srcdoc {
+                    Some((url.to_string(), doc_html, false))
+                } else if allow_network
+                    && let Some(raw_src) = src
+                    && let Some(full_url) = resolve_relative(url, &raw_src)
+                    && adblock_allow(&full_url, &host)
+                    && (csp.is_none()
+                        || parsed_page_url.as_ref().is_none_or(|pg| {
+                            ParsedUrl::parse(&full_url)
+                                .is_ok_and(|ru| csp.unwrap().allows_resource("frame-src", pg, &ru))
+                        }))
+                {
+                    let mut req = NetworkRequest::get(&full_url);
+                    req.referrer = Some(url.to_string());
+                    req.is_top_level_nav = false;
+                    self.network
+                        .fetch(&req)
+                        .ok()
+                        .filter(|r| (200..300).contains(&r.status))
+                        .map(|r| (r.final_url.clone(), r.text_lossy(), true))
+                } else {
+                    None
+                };
+                if let Some((child_url, child_html, child_net)) = child_payload {
+                    let mut child_engine = CairnPageEngine::new(self.is_mobile, true, true);
+                    let child_res = child_engine.load_html_depth(
+                        &child_url,
+                        &child_html,
+                        cw,
+                        ch,
+                        self.dpr,
+                        self.dark_mode,
+                        child_net,
+                        None,
+                        child_scripts,
+                        iframe_depth + 1,
+                        adblock_allow,
+                    );
+                    self.rasterizer.insert_image(
+                        format!("cairn-iframe://{nid}"),
+                        cairn_gfx::DecodedImage {
+                            width: child_res.width,
+                            height: child_res.height,
+                            rgba: child_res.rgba,
+                        },
+                    );
+                }
+            }
+        }
+
         // Stage 7: Build display list & rasterize (reusing internal framebuffer).
         let rgba = self.render_current();
         RenderResult {
@@ -487,16 +609,25 @@ impl CairnPageEngine {
                 let src = el.get_attr("src").unwrap_or("").to_string();
                 let kind = el.get_attr("type").unwrap_or("video/mp4").to_string();
                 let support = can_play_type(&kind);
-                let cat = match support {
-                    CodecSupport::UnsupportedDrm => CompatCategory::ProprietaryRequirement,
-                    CodecSupport::PendingNativeDecoder => CompatCategory::MediaIncompatibility,
-                };
-                self.diagnostics.record(
-                    host,
-                    cat,
-                    format!("html_{tag}"),
-                    format!("{kind}: {support:?}"),
-                );
+                match support {
+                    CodecSupport::SupportedSoftwarePcm => {}
+                    CodecSupport::UnsupportedDrm => {
+                        self.diagnostics.record(
+                            host,
+                            CompatCategory::ProprietaryRequirement,
+                            format!("html_{tag}"),
+                            format!("{kind}: {support:?}"),
+                        );
+                    }
+                    CodecSupport::PendingNativeDecoder => {
+                        self.diagnostics.record(
+                            host,
+                            CompatCategory::MediaIncompatibility,
+                            format!("html_{tag}"),
+                            format!("{kind}: {support:?}"),
+                        );
+                    }
+                }
                 self.media_elements
                     .push(MediaElementState::new(src, tag == "video"));
             }
@@ -506,15 +637,7 @@ impl CairnPageEngine {
                 host,
                 CompatCategory::GraphicsApiLimitation,
                 "canvas_webgl_check",
-                "Canvas 2D software surface available; WebGL 1/2 not yet implemented",
-            );
-        }
-        if !self.dom.get_elements_by_tag_name("iframe").is_empty() {
-            self.diagnostics.record(
-                host,
-                CompatCategory::MissingDomApi,
-                "iframe_subframe",
-                "Nested iframe browsing contexts not yet implemented",
+                "Canvas 2D DOM rendering implemented; WebGL 1/2 not yet implemented",
             );
         }
     }
@@ -723,5 +846,39 @@ mod tests {
         engine.resume();
         assert!(!engine.suspended);
         assert!(engine.layout.is_some());
+    }
+
+    #[test]
+    fn engine_es_modules_wasm_canvas_and_iframe_render() {
+        let html = r#"<!doctype html>
+        <html><head><title>Gap Closure Test</title>
+        <style>body { margin: 0; background: #000000; color: #ffffff; }</style>
+        </head><body>
+          <canvas id="cv" width="80" height="80"></canvas>
+          <iframe width="120" height="80" sandbox srcdoc="<html><body style='margin:0;background:#1d4ed8;'><p id='s'>Safe</p><script>document.getElementById('s').textContent='Pwned';</script></body></html>"></iframe>
+          <div id="mod-out">pending</div>
+          <script type="module">
+            const label = 'module-ok';
+            document.getElementById('mod-out').textContent = label;
+          </script>
+          <script>
+            const cv = document.getElementById('cv');
+            const ctx = cv.getContext('2d');
+            ctx.fillStyle = '#34d399';
+            ctx.fillRect(0, 0, 80, 80);
+            const wasmAdd = [0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11];
+            WebAssembly.instantiate(wasmAdd).then(r => console.log('wasm=' + r.instance.exports.add(20, 22)));
+          </script>
+        </body></html>"#;
+
+        let mut engine = CairnPageEngine::new(false, true, false);
+        let res = engine.load_html("https://example.com/", html, 320, 240, 1.0, true, false, |_, _| true);
+        assert_eq!(res.scripts_executed, 2);
+        assert!(res.console_logs.iter().any(|l| l == "wasm=42"));
+        let mod_el = engine.dom.get_element_by_id("mod-out").unwrap();
+        assert_eq!(engine.dom.text_content(mod_el), "module-ok");
+        // Green canvas pixel (#34d399 -> g=211) AND blue sandboxed iframe pixel (#1d4ed8 -> b=216) must both appear!
+        assert!(res.rgba.as_chunks::<4>().0.iter().any(|p| p[1] > 180 && p[2] > 120));
+        assert!(res.rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 180 && p[0] < 60));
     }
 }

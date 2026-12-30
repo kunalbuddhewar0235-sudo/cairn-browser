@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "gpu-vulkan")]
+pub mod vulkan;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -539,6 +542,8 @@ fn blit_image(pix: &mut Pixmap, rect: Rect, img: &DecodedImage) {
 pub struct Canvas2D {
     pix: Pixmap,
     pub fill_color: Color,
+    pub stroke_color: Color,
+    pub line_width: f32,
 }
 
 impl Canvas2D {
@@ -546,19 +551,209 @@ impl Canvas2D {
         Self {
             pix: Pixmap::new(width.max(1), height.max(1)).expect("canvas pixmap"),
             fill_color: Color::BLACK,
+            stroke_color: Color::BLACK,
+            line_width: 1.0,
         }
     }
 
+    pub fn width(&self) -> u32 {
+        self.pix.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.pix.height()
+    }
+
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        draw_rect(&mut self.pix, Rect { x, y, width: w, height: h }, self.fill_color, 0.0, None);
+        draw_rect(
+            &mut self.pix,
+            Rect { x, y, width: w, height: h },
+            self.fill_color,
+            0.0,
+            None,
+        );
+    }
+
+    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let lw = self.line_width.max(1.0);
+        let c = self.stroke_color;
+        draw_rect(&mut self.pix, Rect { x, y, width: w, height: lw }, c, 0.0, None);
+        draw_rect(
+            &mut self.pix,
+            Rect { x, y: y + (h - lw).max(0.0), width: w, height: lw },
+            c,
+            0.0,
+            None,
+        );
+        draw_rect(&mut self.pix, Rect { x, y, width: lw, height: h }, c, 0.0, None);
+        draw_rect(
+            &mut self.pix,
+            Rect { x: x + (w - lw).max(0.0), y, width: lw, height: h },
+            c,
+            0.0,
+            None,
+        );
+    }
+
+    pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(
+                self.stroke_color.r,
+                self.stroke_color.g,
+                self.stroke_color.b,
+                self.stroke_color.a,
+            );
+            paint.anti_alias = true;
+            let stroke = tiny_skia::Stroke {
+                width: self.line_width.max(1.0),
+                ..Default::default()
+            };
+            self.pix
+                .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32) {
+        if radius <= 0.0 {
+            return;
+        }
+        if let Some(path) = PathBuilder::from_circle(cx, cy, radius) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(
+                self.fill_color.r,
+                self.fill_color.g,
+                self.fill_color.b,
+                self.fill_color.a,
+            );
+            paint.anti_alias = true;
+            self.pix
+                .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
     }
 
     pub fn clear_rect(&mut self) {
         self.pix.fill(SkColor::TRANSPARENT);
     }
 
+    pub fn clear_region(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let pw = self.pix.width() as i32;
+        let ph = self.pix.height() as i32;
+        let x0 = (x.max(0.0) as i32).min(pw);
+        let y0 = (y.max(0.0) as i32).min(ph);
+        let x1 = ((x + w).max(0.0) as i32).min(pw);
+        let y1 = ((y + h).max(0.0) as i32).min(ph);
+        let data = self.pix.data_mut();
+        for ry in y0..y1 {
+            let row = (ry * pw) as usize;
+            let start = (row + x0 as usize) * 4;
+            let end = (row + x1 as usize) * 4;
+            if start < end && end <= data.len() {
+                data[start..end].fill(0);
+            }
+        }
+    }
+
+    pub fn get_image_data(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        let pw = self.pix.width();
+        let ph = self.pix.height();
+        let src = self.pix.data();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h {
+            let sy = y + row;
+            if sy >= ph {
+                break;
+            }
+            for col in 0..w {
+                let sx = x + col;
+                if sx >= pw {
+                    break;
+                }
+                let s = ((sy * pw + sx) * 4) as usize;
+                let d = ((row * w + col) * 4) as usize;
+                out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+        out
+    }
+
+    pub fn put_image_data(&mut self, rgba: &[u8], w: u32, h: u32, dx: u32, dy: u32) {
+        let pw = self.pix.width();
+        let ph = self.pix.height();
+        let dst = self.pix.data_mut();
+        for row in 0..h {
+            let ty = dy + row;
+            if ty >= ph {
+                break;
+            }
+            for col in 0..w {
+                let tx = dx + col;
+                if tx >= pw {
+                    break;
+                }
+                let s = ((row * w + col) * 4) as usize;
+                let d = ((ty * pw + tx) * 4) as usize;
+                if s + 4 <= rgba.len() && d + 4 <= dst.len() {
+                    dst[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+        }
+    }
+
     pub fn rgba_bytes(&self) -> &[u8] {
         self.pix.data()
+    }
+
+    pub fn to_decoded_image(&self) -> DecodedImage {
+        DecodedImage {
+            width: self.pix.width(),
+            height: self.pix.height(),
+            rgba: self.pix.data().to_vec(),
+        }
+    }
+}
+
+/// Offscreen canvas surface transferable into an `ImageBitmap`.
+pub struct OffscreenCanvas {
+    pub canvas: Canvas2D,
+}
+
+impl OffscreenCanvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            canvas: Canvas2D::new(width, height),
+        }
+    }
+
+    pub fn transfer_to_image_bitmap(&self) -> ImageBitmap {
+        ImageBitmap {
+            image: self.canvas.to_decoded_image(),
+        }
+    }
+}
+
+/// Immutable decoded bitmap handle matching the Web `ImageBitmap` foundation.
+#[derive(Debug, Clone)]
+pub struct ImageBitmap {
+    pub image: DecodedImage,
+}
+
+impl ImageBitmap {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Ok(Self {
+            image: decode_image_bytes(bytes)?,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.image.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.image.height
     }
 }
 
@@ -573,16 +768,12 @@ pub fn encode_ppm(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Probe whether Vulkan GPU acceleration via `wgpu` is compiled in & available.
+/// Probe whether Vulkan GPU acceleration via `wgpu` is compiled in & genuinely available.
 pub fn vulkan_backend_status() -> &'static str {
     #[cfg(feature = "gpu-vulkan")]
     {
-        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-        let _ = inst;
-        "wgpu_vulkan_compiled_ready"
+        static STATUS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        STATUS.get_or_init(vulkan::probe_vulkan_status).as_str()
     }
     #[cfg(not(feature = "gpu-vulkan"))]
     {

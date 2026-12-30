@@ -311,22 +311,33 @@ fn build_taffy_node(
         inline_buf.push(' ');
     }
 
-    // Replaced elements (`img`, `input`, `textarea`).
-    if el.tag == "img" {
+    // Replaced elements (`img`, `canvas`, `iframe`).
+    if matches!(el.tag.as_str(), "img" | "canvas" | "iframe") {
+        let (def_w, def_h) = if el.tag == "img" {
+            (180.0, 120.0)
+        } else {
+            (300.0, 150.0)
+        };
         let iw = el
             .get_attr("width")
             .and_then(|s| s.trim_end_matches("px").parse::<f32>().ok())
-            .unwrap_or(180.0);
+            .unwrap_or(def_w);
         let ih = el
             .get_attr("height")
             .and_then(|s| s.trim_end_matches("px").parse::<f32>().ok())
-            .unwrap_or(120.0);
+            .unwrap_or(def_h);
         let ts = to_taffy_style(st, vw, vh);
         let tid = taffy
             .new_leaf_with_context(
                 ts,
                 NodeContext {
-                    text: el.get_attr("alt").filter(|s| !s.is_empty()).map(str::to_string),
+                    text: if el.tag == "img" {
+                        el.get_attr("alt")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    },
                     font_size: st.font_size,
                     line_height: st.line_height,
                     is_image: true,
@@ -495,7 +506,12 @@ fn materialize_box(
         overflow_y: st.overflow_y,
         is_fixed: st.position == CssPos::Fixed,
         link_href: if el.tag == "a" { el.get_attr("href").map(str::to_string) } else { None },
-        img_src: if el.tag == "img" { el.get_attr("src").map(str::to_string) } else { None },
+        img_src: match el.tag.as_str() {
+            "img" => el.get_attr("src").map(str::to_string),
+            "canvas" => Some(format!("cairn-canvas://{}", dom_id.0)),
+            "iframe" => Some(format!("cairn-iframe://{}", dom_id.0)),
+            _ => None,
+        },
         text_runs,
         children,
     })
