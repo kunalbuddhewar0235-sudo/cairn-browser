@@ -10,10 +10,11 @@ pub mod cookies;
 pub mod security;
 pub mod ws;
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cairn_search::inspect_url_safety;
 use cairn_search::url::ParsedUrl;
@@ -25,6 +26,9 @@ pub use cache::{CachedResponse, HttpCache};
 pub use cookies::{Cookie, CookieJar, SameSite};
 pub use security::{is_mixed_content, is_same_origin, validate_cors_response, CspPolicy, ReferrerPolicy};
 pub use ws::{build_handshake_request, decode_frame, encode_client_frame, WsFrame, WsOpcode};
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
+const DNS_CACHE_MAX: usize = 256;
 
 pub type RawHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
@@ -98,6 +102,7 @@ fn shared_tls_config() -> Arc<ClientConfig> {
 pub struct BrowserNetworkClient {
     pub cookies: CookieJar,
     pub cache: HttpCache,
+    dns_cache: HashMap<String, (SocketAddr, Instant)>,
     pub user_agent: String,
     pub referrer_policy: ReferrerPolicy,
     pub https_only: bool,
@@ -112,6 +117,7 @@ impl BrowserNetworkClient {
         Self {
             cookies: CookieJar::new(reject_third_party_cookies, ephemeral),
             cache: HttpCache::new(16 * 1024 * 1024),
+            dns_cache: HashMap::new(),
             user_agent: user_agent.into(),
             referrer_policy: ReferrerPolicy::StrictOriginWhenCrossOrigin,
             https_only: false,
@@ -120,6 +126,33 @@ impl BrowserNetworkClient {
             max_body_bytes: 8 * 1024 * 1024,
             max_redirects: 8,
         }
+    }
+
+    pub fn clear_ephemeral_caches(&mut self) {
+        self.dns_cache.clear();
+        self.cache.prune_expired();
+    }
+
+    fn resolve_cached(&mut self, host: &str, port: u16) -> Result<SocketAddr, String> {
+        let key = format!("{host}:{port}");
+        if let Some(&(addr, ts)) = self.dns_cache.get(&key)
+            && ts.elapsed() < DNS_CACHE_TTL
+        {
+            return Ok(addr);
+        }
+        let sock_addr = key
+            .to_socket_addrs()
+            .map_err(|e| format!("dns failed for {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {host}"))?;
+        if self.dns_cache.len() >= DNS_CACHE_MAX {
+            self.dns_cache.retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
+            if self.dns_cache.len() >= DNS_CACHE_MAX {
+                self.dns_cache.clear();
+            }
+        }
+        self.dns_cache.insert(key, (sock_addr, Instant::now()));
+        Ok(sock_addr)
     }
 
     pub fn fetch(&mut self, req: &NetworkRequest) -> Result<NetworkResponse, String> {
@@ -146,9 +179,9 @@ impl BrowserNetworkClient {
                 return Err(format!("blocked mixed content: {cur_url}"));
             }
 
-            // Serve fresh cache entry on GET requests without Range override.
+            // Serve fresh cache entry on GET requests without Range override (LRU updated).
             if cur_method == "GET" && req.range.is_none()
-                && let Some(cached) = self.cache.get_fresh(&cur_url)
+                && let Some(cached) = self.cache.get_fresh_lru(&cur_url)
             {
                 let csp = find_hdr(&cached.headers, "content-security-policy").map(CspPolicy::parse);
                 return Ok(NetworkResponse {
@@ -200,8 +233,9 @@ impl BrowserNetworkClient {
                 }
             }
 
+            let sock_addr = self.resolve_cached(&parsed.host, parsed.port)?;
             let (status, resp_headers, raw_body) =
-                send_http1(&parsed, &cur_method, &hdrs, cur_body.as_deref(), self.timeout, self.max_body_bytes)?;
+                send_http1(&parsed, sock_addr, &cur_method, &hdrs, cur_body.as_deref(), self.timeout, self.max_body_bytes)?;
 
             for (k, v) in &resp_headers {
                 if k.eq_ignore_ascii_case("set-cookie") {
@@ -310,18 +344,13 @@ pub fn decompress_body(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<V
 
 fn send_http1(
     url: &ParsedUrl,
+    sock_addr: SocketAddr,
     method: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<RawHttpResponse, String> {
-    let addr = format!("{}:{}", url.host, url.port);
-    let sock_addr = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("dns failed for {}: {e}", url.host))?
-        .next()
-        .ok_or_else(|| format!("no address for {}", url.host))?;
     let stream = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| format!("connect failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));

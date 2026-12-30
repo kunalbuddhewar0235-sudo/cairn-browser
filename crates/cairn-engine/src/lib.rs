@@ -277,16 +277,20 @@ impl CairnPageEngine {
         let vw_f = self.viewport_w as f32 / self.dpr;
         let vh_f = self.viewport_h as f32 / self.dpr;
 
-        // Stage 4: Initial CSS cascade & layout.
-        self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
-        self.layout = Some(compute_layout(
-            &self.dom,
-            &self.styles,
-            vw_f,
-            vh_f,
-            self.dpr,
-            self.rasterizer.font.as_ref(),
-        ));
+        // Stage 4: Only compute initial layout before scripts if there are no scripts to run,
+        // avoiding a full wasted style+layout pass when JS mutates the DOM on load.
+        let has_scripts = !parsed.scripts.is_empty();
+        if !has_scripts {
+            self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
+            self.layout = Some(compute_layout(
+                &self.dom,
+                &self.styles,
+                vw_f,
+                vh_f,
+                self.dpr,
+                self.rasterizer.font.as_ref(),
+            ));
+        }
 
         // Stage 5: Execute inline & (when allowed) external scripts in Boa JS runtime.
         let ua = user_agent(self.is_mobile);
@@ -299,6 +303,7 @@ impl CairnPageEngine {
             js_host.network = Some(temp_net);
         }
 
+        let mut layout_ready = !has_scripts;
         match JsRuntime::new(js_host) {
             Ok(mut rt) => {
                 let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
@@ -397,16 +402,7 @@ impl CairnPageEngine {
                 }
                 if dirty && let Some(new_dom) = mutated_dom {
                     self.dom = new_dom;
-                    self.styles =
-                        compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
-                    self.layout = Some(compute_layout(
-                        &self.dom,
-                        &self.styles,
-                        vw_f,
-                        vh_f,
-                        self.dpr,
-                        self.rasterizer.font.as_ref(),
-                    ));
+                    layout_ready = false;
                 }
                 self.js = Some(rt);
             }
@@ -418,6 +414,17 @@ impl CairnPageEngine {
                     e,
                 );
             }
+        }
+        if !layout_ready {
+            self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
+            self.layout = Some(compute_layout(
+                &self.dom,
+                &self.styles,
+                vw_f,
+                vh_f,
+                self.dpr,
+                self.rasterizer.font.as_ref(),
+            ));
         }
 
         // Stage 6: Fetch and decode images within memory budget (optional).
@@ -452,7 +459,7 @@ impl CairnPageEngine {
             }
         }
 
-        // Stage 7: Build display list & rasterize.
+        // Stage 7: Build display list & rasterize (reusing internal framebuffer).
         let rgba = self.render_current();
         RenderResult {
             url: self.url.clone(),
@@ -549,7 +556,8 @@ impl CairnPageEngine {
         resolve_relative(&self.url, &href).or(Some(href))
     }
 
-    pub fn render_frame(&mut self, vw: u32, vh: u32, dpr: f32, dark_mode: bool) -> Vec<u8> {
+    /// Zero-copy frame render returning a borrowed slice into the reused framebuffer.
+    pub fn render_frame_slice(&mut self, vw: u32, vh: u32, dpr: f32, dark_mode: bool) -> &[u8] {
         let vw = vw.max(100);
         let vh = vh.max(100);
         let dpr = dpr.max(1.0);
@@ -579,10 +587,14 @@ impl CairnPageEngine {
                 self.rasterizer.font.as_ref(),
             ));
         }
-        self.render_current()
+        self.render_current_slice()
     }
 
-    fn render_current(&mut self) -> Vec<u8> {
+    pub fn render_frame(&mut self, vw: u32, vh: u32, dpr: f32, dark_mode: bool) -> Vec<u8> {
+        self.render_frame_slice(vw, vh, dpr, dark_mode).to_vec()
+    }
+
+    fn render_current_slice(&mut self) -> &[u8] {
         let bg = if self.dark_mode {
             Color::BLACK
         } else {
@@ -594,11 +606,16 @@ impl CairnPageEngine {
             self.display_list = DisplayList::default();
         }
         self.rasterizer
-            .render(&self.display_list, self.viewport_w, self.viewport_h, bg)
+            .render_reused(&self.display_list, self.viewport_w, self.viewport_h, bg)
+    }
+
+    fn render_current(&mut self) -> Vec<u8> {
+        self.render_current_slice().to_vec()
     }
 
     pub fn suspend(&mut self) {
         self.rasterizer.clear_caches();
+        self.network.clear_ephemeral_caches();
         self.layout = None;
         self.display_list = DisplayList::default();
         self.js = None;
@@ -608,7 +625,7 @@ impl CairnPageEngine {
     pub fn resume(&mut self) {
         if self.suspended {
             self.suspended = false;
-            let _ = self.render_frame(self.viewport_w, self.viewport_h, self.dpr, self.dark_mode);
+            let _ = self.render_frame_slice(self.viewport_w, self.viewport_h, self.dpr, self.dark_mode);
         }
     }
 

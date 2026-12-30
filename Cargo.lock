@@ -339,7 +339,7 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cairn-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "android-activity",
  "cairn-compat",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-browser"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cairn-compat",
  "cairn-css",
@@ -368,22 +368,22 @@ dependencies = [
 
 [[package]]
 name = "cairn-compat"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "cairn-css"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cairn-dom",
 ]
 
 [[package]]
 name = "cairn-dom"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "cairn-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cairn-compat",
  "cairn-css",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-gfx"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cairn-css",
  "cairn-dom",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-js"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "boa_engine",
  "cairn-dom",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-layout"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cairn-css",
  "cairn-dom",
@@ -431,11 +431,11 @@ dependencies = [
 
 [[package]]
 name = "cairn-media"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "cairn-net"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "brotli-decompressor",
  "cairn-search",
@@ -447,8 +447,8 @@ dependencies = [
 
 [[package]]
 name = "cairn-search"
-version = "0.6.0"
-source = "git+https://github.com/kunalbuddhewar0235-sudo/cairn-search.git?rev=0b81cdf#0b81cdfda7ae1e7cc296040b8989419e4abdd8a8"
+version = "0.7.0"
+source = "git+https://github.com/kunalbuddhewar0235-sudo/cairn-search.git?rev=353f81b0bddd8a88452d30638eda2a83c4d056c6#353f81b0bddd8a88452d30638eda2a83c4d056c6"
 dependencies = [
  "rustls",
  "rustls-pki-types",

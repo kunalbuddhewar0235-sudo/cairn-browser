@@ -3,7 +3,7 @@
 //! Zero Chromium, zero Blink, zero WebView, zero Servo, zero Wry, zero GTK, zero JNI.
 //! Connects `cairn-engine` (HTML5 DOM -> CSS -> taffy Layout -> Boa JS -> tiny-skia/Canvas2D
 //! + rustls TLS/HTTP/Cookies/CORS/CSP/WebSocket) with all preserved Cairn Browser modules:
-//!   Cairn Search v0.6.0, 23-source AdBlock, bookmarks, downloads, search engines, Game Mode,
+//!   Cairn Search v0.7.0, 25-source AdBlock, bookmarks, downloads, search engines, Game Mode,
 //!   120 FPS spring motion, privacy shield, tabs, private browsing, and pure dark/light themes.
 
 #![forbid(unsafe_code)]
@@ -12,7 +12,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use cairn_browser::adblock::{AdBlockEngine, FILTER_SOURCES};
+use cairn_browser::adblock::{AdBlockEngine, FILTER_SOURCES, ResourceType};
 use cairn_browser::bookmarks::BookmarkStore;
 use cairn_browser::downloads::DownloadManagerState;
 use cairn_browser::engines::SearchEngineRegistry;
@@ -59,8 +59,10 @@ fn print_usage() {
     println!("  cairn-browser --search <query>");
     println!("  cairn-browser --answer <expr>");
     println!("  cairn-browser --compat-report <url>");
+    println!("  cairn-browser --adblock-stats");
     println!("  cairn-browser --list-bookmarks | --add-bookmark <url> [title]");
     println!("  cairn-browser --list-downloads | --list-games | --list-engines");
+    println!("  cairn-browser --add-game <url> [title] | --remove-game <id> | --restore-default-games");
     println!("  cairn-browser --benchmark-120fps");
     println!("  cairn-browser --capabilities");
 }
@@ -238,8 +240,17 @@ fn run() -> Result<(), String> {
             if let Some(url) = eng.build_url(clean_q) {
                 println!("Engine: {} -> {url}", eng.name);
             } else {
-                println!("Engine: {} (local Cairn Search v0.6.0) query='{clean_q}'", eng.name);
+                println!("Engine: {} (local Cairn Search v0.7.0) query='{clean_q}'", eng.name);
             }
+            Ok(())
+        }
+        "--adblock-stats" => {
+            let mut adblock = AdBlockEngine::new();
+            let cache = dir.join("adblock_cache.txt");
+            if cache.exists() {
+                let _ = adblock.load_cache(&cache);
+            }
+            println!("{}", adblock.stats_json().to_pretty_string());
             Ok(())
         }
         "--render-html" => {
@@ -267,9 +278,14 @@ fn run() -> Result<(), String> {
             let h = parse_dim_arg(&args, "--height", 768);
             let dark = !args.iter().any(|a| a == "--light");
             let mut adblock = AdBlockEngine::new();
+            let cache = dir.join("adblock_cache.txt");
+            if cache.exists() {
+                let _ = adblock.load_cache(&cache);
+            }
             let mut engine = CairnPageEngine::new(false, true, false);
             let res = engine.load_url(url, w, h, 1.0, dark, |u, host| {
-                !adblock.check_url(u, Some(host)).blocked
+                let rtype = ResourceType::infer(u, "", "", "", u == url);
+                !adblock.check_request(u, Some(host), rtype, 0, false).blocked
             })?;
             let ppm = encode_ppm(&res.rgba, res.width, res.height);
             fs::write(out_path, ppm).map_err(|e| format!("write {out_path}: {e}"))?;
@@ -323,8 +339,51 @@ fn run() -> Result<(), String> {
         "--list-games" => {
             let lib = GameLibrary::load(&dir.join("games.json"));
             for g in &lib.games {
-                println!("[{}] {} ({}) — {}", g.id, g.title, g.category, g.url);
+                let compat = if g.desktop_first {
+                    format!("desktop-first, mobile={}", g.mobile_compat)
+                } else {
+                    format!("mobile={}", g.mobile_compat)
+                };
+                println!("[{}] {} ({}, {compat}) — {}", g.id, g.title, g.category, g.url);
             }
+            Ok(())
+        }
+        "--add-game" => {
+            let url = args.get(1).ok_or("missing game URL")?;
+            let title = args.get(2).map(String::as_str);
+            let path = dir.join("games.json");
+            let mut lib = GameLibrary::load(&path);
+            let entry = lib.add_game_from_url(url, title, "Custom")?;
+            lib.save(&path)?;
+            println!("Saved game [{}]: {} -> {}", entry.id, entry.title, entry.url);
+            Ok(())
+        }
+        "--remove-game" => {
+            let id: u64 = args
+                .get(1)
+                .ok_or("missing game id")?
+                .parse()
+                .map_err(|_| "game id must be an integer".to_string())?;
+            let path = dir.join("games.json");
+            let logos_dir = dir.join("logos");
+            let mut lib = GameLibrary::load(&path);
+            let conf = lib
+                .removal_confirmation(id)
+                .ok_or_else(|| format!("game id {id} not found"))?;
+            let res = lib.remove_game_persisted(id, true, &path, Some(&logos_dir))?;
+            println!("{}", conf.message);
+            println!("Removed '{}' (id={}).", res.removed_title, res.removed_id);
+            if let Some(w) = res.cleanup_warning {
+                eprintln!("warning: {w}");
+            }
+            Ok(())
+        }
+        "--restore-default-games" => {
+            let path = dir.join("games.json");
+            let mut lib = GameLibrary::load(&path);
+            let n = lib.restore_defaults();
+            lib.save(&path)?;
+            println!("Restored {n} default game(s); total={}.", lib.games.len());
             Ok(())
         }
         "--list-engines" => {

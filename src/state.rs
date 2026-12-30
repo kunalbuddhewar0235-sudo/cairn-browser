@@ -60,7 +60,7 @@ impl HandMode {
     }
 }
 
-/// Browser tab state with per-tab navigation history.
+/// Browser tab state with per-tab navigation history and stale-callback sequence tracking.
 #[derive(Debug, Clone)]
 pub struct Tab {
     pub id: u64,
@@ -72,6 +72,10 @@ pub struct Tab {
     pub game_id: Option<u64>,
     pub is_private: bool,
     pub loading: bool,
+    /// Preserved Cairn Search query when opening a result so Back restores search cleanly.
+    pub saved_search_query: Option<String>,
+    /// Monotonic per-tab navigation sequence invalidating stale async callbacks.
+    pub nav_seq: u64,
 }
 
 impl Tab {
@@ -87,6 +91,8 @@ impl Tab {
             game_id: None,
             is_private: false,
             loading: false,
+            saved_search_query: None,
+            nav_seq: 1,
         }
     }
 
@@ -102,6 +108,30 @@ impl Tab {
         self.history_index + 1 < self.history.len()
     }
 
+    pub fn bump_nav_seq(&mut self) -> u64 {
+        self.nav_seq = self.nav_seq.saturating_add(1);
+        self.nav_seq
+    }
+
+    pub fn is_stale_nav(&self, seq: u64) -> bool {
+        seq != self.nav_seq
+    }
+
+    /// Explicit Home action strictly separate from Back:
+    /// opens `cairn://home` immediately and resets ONLY this tab's history stack.
+    pub fn go_home(&mut self) {
+        self.url = HOME_URL.to_string();
+        self.title = "Cairn Home".to_string();
+        self.history.clear();
+        self.history.push(HOME_URL.to_string());
+        self.history_index = 0;
+        self.is_game = false;
+        self.game_id = None;
+        self.loading = false;
+        self.saved_search_query = None;
+        self.bump_nav_seq();
+    }
+
     pub fn navigate(&mut self, url: String, title: Option<String>) {
         if self.history_index + 1 < self.history.len() {
             self.history.truncate(self.history_index + 1);
@@ -110,14 +140,30 @@ impl Tab {
             self.history.push(url.clone());
             self.history_index = self.history.len() - 1;
         }
-        self.url = url;
+        self.url = url.clone();
+        if let Some(q) = url.strip_prefix("cairn://search?q=") {
+            self.saved_search_query = Some(q.replace('+', " "));
+        } else if url == HOME_URL {
+            self.saved_search_query = None;
+        }
         if let Some(t) = title {
             self.title = t;
         }
+        self.bump_nav_seq();
     }
 
-    /// Sync the tab URL reported by WebView callbacks (`onPageStarted`, `onPageFinished`,
-    /// `doUpdateVisitedHistory`) without wiping forward history on trailing-slash/duplicate updates.
+    /// Sync the tab URL reported by navigation callbacks without wiping forward history
+    /// on trailing-slash/duplicate updates. Ignores callbacks carrying a stale `seq`.
+    pub fn sync_url_if_current(&mut self, url: String, seq: u64) -> bool {
+        if self.is_stale_nav(seq) {
+            return false;
+        }
+        self.sync_url(url);
+        true
+    }
+
+    /// Sync the tab URL reported by navigation callbacks without wiping forward history
+    /// on trailing-slash/duplicate updates.
     pub fn sync_url(&mut self, url: String) {
         let cur_norm = normalize_history_key(&self.url);
         let new_norm = normalize_history_key(&url);
@@ -133,7 +179,7 @@ impl Tab {
             self.url = url;
             return;
         }
-        // If WebView reported the previous or next history entry (e.g. swipe gesture / OS back),
+        // If callback reported previous or next history entry (e.g. swipe / OS back),
         // move history_index instead of truncating forward stack.
         if self.history_index > 0
             && normalize_history_key(&self.history[self.history_index - 1]) == new_norm
@@ -158,6 +204,7 @@ impl Tab {
         if self.can_go_back() {
             self.history_index -= 1;
             self.url = self.history[self.history_index].clone();
+            self.bump_nav_seq();
             Some(self.url.clone())
         } else {
             None
@@ -168,11 +215,22 @@ impl Tab {
         if self.can_go_forward() {
             self.history_index += 1;
             self.url = self.history[self.history_index].clone();
+            self.bump_nav_seq();
             Some(self.url.clone())
         } else {
             None
         }
     }
+}
+
+/// Unified outcome of a Back action shared across desktop & Android runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackOutcome {
+    CloseOverlay,
+    ExitFullscreen,
+    NavigateHistory(String),
+    RestoreSearch(String),
+    AlreadyAtRoot,
 }
 
 fn is_consent_bounce_url(url: &str) -> bool {
@@ -215,6 +273,7 @@ pub struct BrowserState {
     pub strip_tracking: bool,
     pub anti_fingerprint: bool,
     pub reject_cookies: bool,
+    pub hide_newsletters: bool,
     pub game_mode_open: bool,
     pub fullscreen: bool,
     pub recent_searches: Vec<String>,
@@ -235,6 +294,7 @@ impl BrowserState {
             strip_tracking: true,
             anti_fingerprint: true,
             reject_cookies: true,
+            hide_newsletters: true,
             game_mode_open: false,
             fullscreen: false,
             recent_searches: Vec::new(),
@@ -248,6 +308,46 @@ impl BrowserState {
     pub fn active_mut(&mut self) -> &mut Tab {
         let idx = self.active_tab.min(self.tabs.len() - 1);
         &mut self.tabs[idx]
+    }
+
+    /// Explicit Home action separate from Back: resets ONLY the active tab to `cairn://home`
+    /// without closing other tabs or touching browsing data/history of other tabs.
+    pub fn go_home_active(&mut self) {
+        self.game_mode_open = false;
+        self.fullscreen = false;
+        self.active_mut().go_home();
+    }
+
+    /// Deterministic Back behavior shared by desktop & Android:
+    /// 1. close open modal/overlay, 2. exit fullscreen, 3. exit game mode,
+    /// 4. navigate tab history (preserving Cairn Search results when stepping back),
+    /// 5. report root when at Home.
+    pub fn back_action(&mut self, overlay_open: bool) -> BackOutcome {
+        if overlay_open {
+            return BackOutcome::CloseOverlay;
+        }
+        if self.fullscreen {
+            self.fullscreen = false;
+            return BackOutcome::ExitFullscreen;
+        }
+        if self.game_mode_open {
+            self.game_mode_open = false;
+            return BackOutcome::CloseOverlay;
+        }
+        if let Some(prev) = self.active_mut().go_back() {
+            if let Some(q) = prev.strip_prefix("cairn://search?q=") {
+                return BackOutcome::RestoreSearch(q.replace('+', " "));
+            }
+            return BackOutcome::NavigateHistory(prev);
+        }
+        if let Some(q) = self.active().saved_search_query.clone() {
+            self.active_mut().navigate(
+                format!("cairn://search?q={}", q.replace(' ', "+")),
+                Some(format!("Search: {q}")),
+            );
+            return BackOutcome::RestoreSearch(q);
+        }
+        BackOutcome::AlreadyAtRoot
     }
 
     pub fn open_tab(&mut self, url: impl Into<String>, title: impl Into<String>) -> u64 {
@@ -339,6 +439,7 @@ impl BrowserState {
         o.insert("strip_tracking", Json::Bool(self.strip_tracking));
         o.insert("anti_fingerprint", Json::Bool(self.anti_fingerprint));
         o.insert("reject_cookies", Json::Bool(self.reject_cookies));
+        o.insert("hide_newsletters", Json::Bool(self.hide_newsletters));
         o.insert(
             "recent_searches",
             Json::Array(
@@ -393,6 +494,9 @@ impl BrowserState {
         }
         if let Some(v) = json.get("reject_cookies").and_then(Json::as_bool) {
             self.reject_cookies = v;
+        }
+        if let Some(v) = json.get("hide_newsletters").and_then(Json::as_bool) {
+            self.hide_newsletters = v;
         }
         if let Some(arr) = json.get("recent_searches").and_then(Json::as_array) {
             self.recent_searches = arr
@@ -651,5 +755,55 @@ mod tests {
         assert_eq!(st.active().history.len(), hist_len);
         assert!(st.close_tab(t2));
         assert_eq!(st.tabs.len(), 1);
+    }
+
+    #[test]
+    fn navigation_home_back_multitab_and_stale_callback_isolation() {
+        let mut st = BrowserState::new(PathBuf::from("/tmp"));
+        // Tab 1: search -> open result -> visit another page
+        st.active_mut()
+            .navigate("cairn://search?q=rust+engine".to_string(), Some("Search: rust engine".to_string()));
+        st.active_mut()
+            .navigate("https://rust-lang.org/".to_string(), Some("Rust".to_string()));
+        let seq_before = st.active().nav_seq;
+        st.active_mut()
+            .navigate("https://doc.rust-lang.org/book/".to_string(), Some("Book".to_string()));
+        // Stale async callback from previous navigation must be ignored.
+        assert!(!st.active_mut().sync_url_if_current("https://stale.example/".to_string(), seq_before));
+        assert_eq!(st.active().url, "https://doc.rust-lang.org/book/");
+
+        // Tab 2: independent browsing session
+        let tab2 = st.open_tab("https://example.org/", "Example Org");
+        st.active_mut()
+            .navigate("https://example.net/page".to_string(), Some("Net".to_string()));
+        assert_eq!(st.tabs.len(), 2);
+
+        // Explicit Home on Tab 2 resets ONLY Tab 2 history; Tab 1 untouched.
+        st.go_home_active();
+        assert_eq!(st.active().url, HOME_URL);
+        assert_eq!(st.active().history, vec![HOME_URL.to_string()]);
+        assert_eq!(st.active().history_index, 0);
+        assert!(!st.active().can_go_back());
+
+        // Switching back to Tab 1 preserves full history and Back restores search results.
+        let tab1_id = st.tabs[0].id;
+        assert_eq!(st.switch_tab(tab1_id), Some(0));
+        assert_eq!(st.active().url, "https://doc.rust-lang.org/book/");
+        assert_eq!(
+            st.back_action(false),
+            BackOutcome::NavigateHistory("https://rust-lang.org/".to_string())
+        );
+        assert_eq!(
+            st.back_action(false),
+            BackOutcome::RestoreSearch("rust engine".to_string())
+        );
+        // Overlay closes before navigating history.
+        assert_eq!(st.back_action(true), BackOutcome::CloseOverlay);
+        assert_eq!(st.active().url, "cairn://search?q=rust+engine");
+        // Fullscreen exits before navigating history.
+        st.fullscreen = true;
+        assert_eq!(st.back_action(false), BackOutcome::ExitFullscreen);
+        assert!(!st.fullscreen);
+        assert!(st.tabs.iter().any(|t| t.id == tab2 && t.url == HOME_URL));
     }
 }
