@@ -1,0 +1,19 @@
+[package]
+name = "cairn-gfx"
+version.workspace = true
+edition.workspace = true
+description = "Cairn rendering & graphics pipeline: display lists, dirty-rect partial redraw, layer compositing, tiny-skia rasterizer, fontdue glyphs, image decode, Canvas 2D, optional wgpu Vulkan backend"
+license.workspace = true
+
+[features]
+default = []
+gpu-vulkan = ["dep:wgpu"]
+
+[dependencies]
+cairn-dom.workspace = true
+cairn-css.workspace = true
+cairn-layout.workspace = true
+tiny-skia.workspace = true
+fontdue.workspace = true
+image.workspace = true
+wgpu = { workspace = true, optional = true }

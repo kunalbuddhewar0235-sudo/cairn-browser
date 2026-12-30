@@ -1,0 +1,14 @@
+[package]
+name = "cairn-net"
+version.workspace = true
+edition.workspace = true
+description = "Browser networking & security: HTTP/1.1, rustls TLS 1.2/1.3, Cookies (SameSite/Secure/HttpOnly), CORS, CSP, Referrer-Policy, Cache/ETag/304, gzip/brotli, Range, RFC 6455 WebSocket"
+license.workspace = true
+
+[dependencies]
+cairn-search.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+rustls-pki-types.workspace = true
+flate2.workspace = true
+brotli-decompressor.workspace = true

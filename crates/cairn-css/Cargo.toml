@@ -1,0 +1,9 @@
+[package]
+name = "cairn-css"
+version.workspace = true
+edition.workspace = true
+description = "Independent pure-Rust CSS tokenizer, parser, selector matcher, specificity, cascade, custom properties, media queries, transforms & computed style"
+license.workspace = true
+
+[dependencies]
+cairn-dom.workspace = true

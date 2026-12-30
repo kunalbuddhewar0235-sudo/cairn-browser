@@ -1,0 +1,710 @@
+//! Unified Cairn web rendering engine integrating HTML5 DOM, CSS, layout (`taffy`),
+//! Boa JavaScript runtime, networking/security (`rustls` + cookies/CORS/CSP),
+//! `tiny-skia` rasterizer/Canvas 2D, media state/WebVTT, honest compatibility diagnostics,
+//! and memory-pressure tab suspension.
+
+#![forbid(unsafe_code)]
+
+use cairn_compat::{CompatCategory, SiteDiagnosticLog, user_agent};
+use cairn_css::{Color, StyleMap, Stylesheet, compute_styles, parse_stylesheet};
+use cairn_dom::{DomDocument, parse_html};
+use cairn_gfx::{DisplayList, Rasterizer, build_display_list, decode_image_bytes};
+use cairn_js::{HostState, JsRuntime};
+use cairn_layout::{LayoutTree, compute_layout};
+use cairn_media::{CodecSupport, MediaElementState, can_play_type};
+use cairn_net::{BrowserNetworkClient, CspPolicy, NetworkRequest};
+use cairn_search::inspect_url_safety;
+use cairn_search::url::ParsedUrl;
+
+#[derive(Debug, Clone)]
+pub struct RenderResult {
+    pub url: String,
+    pub title: String,
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub display_commands: usize,
+    pub scripts_executed: usize,
+    pub external_css_loaded: usize,
+    pub images_loaded: usize,
+    pub console_logs: Vec<String>,
+    pub diagnostics: String,
+    pub status: u16,
+    pub tls_used: bool,
+}
+
+pub struct CairnPageEngine {
+    pub url: String,
+    pub title: String,
+    pub dom: DomDocument,
+    pub stylesheets: Vec<Stylesheet>,
+    pub styles: StyleMap,
+    pub layout: Option<LayoutTree>,
+    pub display_list: DisplayList,
+    pub rasterizer: Rasterizer,
+    pub js: Option<JsRuntime>,
+    pub network: BrowserNetworkClient,
+    pub diagnostics: SiteDiagnosticLog,
+    pub media_elements: Vec<MediaElementState>,
+    pub scroll_y: f32,
+    pub dark_mode: bool,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub dpr: f32,
+    pub is_mobile: bool,
+    pub suspended: bool,
+    pub last_console_logs: Vec<String>,
+    pub last_scripts_executed: usize,
+    pub last_external_css: usize,
+    pub last_images_loaded: usize,
+    pub last_status: u16,
+    pub last_tls_used: bool,
+}
+
+impl CairnPageEngine {
+    pub fn new(is_mobile: bool, reject_third_party_cookies: bool, ephemeral: bool) -> Self {
+        let ua = user_agent(is_mobile);
+        Self {
+            url: "about:blank".to_string(),
+            title: "New Tab".to_string(),
+            dom: DomDocument::new(),
+            stylesheets: Vec::new(),
+            styles: StyleMap::new(),
+            layout: None,
+            display_list: DisplayList::default(),
+            rasterizer: Rasterizer::new(),
+            js: None,
+            network: BrowserNetworkClient::new(ua, reject_third_party_cookies, ephemeral),
+            diagnostics: SiteDiagnosticLog::new(),
+            media_elements: Vec::new(),
+            scroll_y: 0.0,
+            dark_mode: true,
+            viewport_w: 1080,
+            viewport_h: 2200,
+            dpr: 1.0,
+            is_mobile,
+            suspended: false,
+            last_console_logs: Vec::new(),
+            last_scripts_executed: 0,
+            last_external_css: 0,
+            last_images_loaded: 0,
+            last_status: 200,
+            last_tls_used: false,
+        }
+    }
+
+    pub fn load_url(
+        &mut self,
+        url: &str,
+        vw: u32,
+        vh: u32,
+        dpr: f32,
+        dark_mode: bool,
+        mut adblock_allow: impl FnMut(&str, &str) -> bool,
+    ) -> Result<RenderResult, String> {
+        let host = extract_host(url);
+        let safety = inspect_url_safety(url);
+        if !safety.safe_to_open {
+            let reason = safety
+                .warning
+                .unwrap_or_else(|| "unsafe URL".to_string());
+            self.diagnostics.record(
+                &host,
+                CompatCategory::NetworkFailure,
+                "url_safety",
+                reason.clone(),
+            );
+            return Err(format!("blocked unsafe URL: {reason}"));
+        }
+        if !adblock_allow(url, &host) {
+            return Err(format!("blocked by Cairn AdBlock: {url}"));
+        }
+
+        let mut req = NetworkRequest::get(url);
+        req.is_top_level_nav = true;
+        let resp = match self.network.fetch(&req) {
+            Ok(r) => r,
+            Err(err) => {
+                let low = err.to_ascii_lowercase();
+                let cat = if low.contains("tls") || low.contains("cert") || low.contains("handshake") {
+                    CompatCategory::TlsFailure
+                } else {
+                    CompatCategory::NetworkFailure
+                };
+                self.diagnostics.record(&host, cat, "document_fetch", err.clone());
+                return Err(err);
+            }
+        };
+
+        if matches!(resp.status, 401 | 403 | 407) {
+            self.diagnostics.record(
+                &host,
+                CompatCategory::AuthFailure,
+                format!("http_{}", resp.status),
+                "server rejected or requested authentication",
+            );
+        }
+
+        let html = resp.text_lossy();
+        self.last_status = resp.status;
+        self.last_tls_used = resp.tls_used;
+        let mut res = self.load_html_with_csp(
+            &resp.final_url,
+            &html,
+            vw,
+            vh,
+            dpr,
+            dark_mode,
+            true,
+            resp.csp.as_ref(),
+            adblock_allow,
+        );
+        res.status = resp.status;
+        res.tls_used = resp.tls_used;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_html(
+        &mut self,
+        url: &str,
+        html: &str,
+        vw: u32,
+        vh: u32,
+        dpr: f32,
+        dark_mode: bool,
+        allow_network: bool,
+        adblock_allow: impl FnMut(&str, &str) -> bool,
+    ) -> RenderResult {
+        self.last_status = 200;
+        self.last_tls_used = url.starts_with("https://");
+        self.load_html_with_csp(url, html, vw, vh, dpr, dark_mode, allow_network, None, adblock_allow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_html_with_csp(
+        &mut self,
+        url: &str,
+        html: &str,
+        vw: u32,
+        vh: u32,
+        dpr: f32,
+        dark_mode: bool,
+        allow_network: bool,
+        csp: Option<&CspPolicy>,
+        mut adblock_allow: impl FnMut(&str, &str) -> bool,
+    ) -> RenderResult {
+        self.url = url.to_string();
+        self.viewport_w = vw.max(100);
+        self.viewport_h = vh.max(100);
+        self.dpr = dpr.max(1.0);
+        self.dark_mode = dark_mode;
+        self.scroll_y = 0.0;
+        self.suspended = false;
+        self.media_elements.clear();
+        self.last_console_logs.clear();
+        self.last_scripts_executed = 0;
+        self.last_external_css = 0;
+        self.last_images_loaded = 0;
+
+        let host = extract_host(url);
+        let parsed_page_url = ParsedUrl::parse(url).ok();
+
+        // Stage 1: Independent HTML5 tokenization & DOM construction.
+        let parsed = parse_html(html);
+        self.dom = parsed.dom;
+        self.title = if parsed.title.trim().is_empty() {
+            host.clone()
+        } else {
+            parsed.title.clone()
+        };
+
+        // Stage 2: Scan media/graphics nodes & record honest diagnostics.
+        self.inspect_document_capabilities(&host);
+
+        // Stage 3: Parse stylesheets (external <link> + inline <style>).
+        self.stylesheets.clear();
+        if allow_network {
+            for href in &parsed.stylesheets {
+                if let Some(full_css_url) = resolve_relative(url, href) {
+                    if !adblock_allow(&full_css_url, &host) {
+                        continue;
+                    }
+                    if let (Some(pol), Some(pg), Ok(res_u)) =
+                        (csp, parsed_page_url.as_ref(), ParsedUrl::parse(&full_css_url))
+                        && !pol.allows_resource("style-src", pg, &res_u)
+                    {
+                        self.diagnostics.record(
+                            &host,
+                            CompatCategory::NetworkFailure,
+                            "csp_style_src",
+                            format!("blocked stylesheet {full_css_url}"),
+                        );
+                        continue;
+                    }
+                    let mut req = NetworkRequest::get(&full_css_url);
+                    req.referrer = Some(url.to_string());
+                    req.is_top_level_nav = false;
+                    match self.network.fetch(&req) {
+                        Ok(r) if (200..300).contains(&r.status) => {
+                            self.stylesheets.push(parse_stylesheet(&r.text_lossy()));
+                            self.last_external_css += 1;
+                        }
+                        Ok(r) => {
+                            self.diagnostics.record(
+                                &host,
+                                CompatCategory::NetworkFailure,
+                                "stylesheet_http",
+                                format!("HTTP {} for {full_css_url}", r.status),
+                            );
+                        }
+                        Err(e) => {
+                            self.diagnostics.record(
+                                &host,
+                                CompatCategory::NetworkFailure,
+                                "stylesheet_fetch",
+                                e,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for css_text in &parsed.inline_styles {
+            self.stylesheets.push(parse_stylesheet(css_text));
+        }
+
+        let vw_f = self.viewport_w as f32 / self.dpr;
+        let vh_f = self.viewport_h as f32 / self.dpr;
+
+        // Stage 4: Initial CSS cascade & layout.
+        self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
+        self.layout = Some(compute_layout(
+            &self.dom,
+            &self.styles,
+            vw_f,
+            vh_f,
+            self.dpr,
+            self.rasterizer.font.as_ref(),
+        ));
+
+        // Stage 5: Execute inline & (when allowed) external scripts in Boa JS runtime.
+        let ua = user_agent(self.is_mobile);
+        let mut js_host = HostState::new(self.dom.clone(), url, ua);
+        if allow_network {
+            let temp_net = std::mem::replace(
+                &mut self.network,
+                BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
+            );
+            js_host.network = Some(temp_net);
+        }
+
+        match JsRuntime::new(js_host) {
+            Ok(mut rt) => {
+                let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
+                for st in &parsed.scripts {
+                    if st.is_module {
+                        self.diagnostics.record(
+                            &host,
+                            CompatCategory::UnsupportedJavaScript,
+                            "es_module_script",
+                            "ES module loader graph not yet implemented",
+                        );
+                        continue;
+                    }
+                    if let Some(ref src) = st.src {
+                        if !allow_network {
+                            continue;
+                        }
+                        if let Some(full_js_url) = resolve_relative(url, src)
+                            && adblock_allow(&full_js_url, &host)
+                        {
+                            let mut req = NetworkRequest::get(&full_js_url);
+                            req.referrer = Some(url.to_string());
+                            req.is_top_level_nav = false;
+                            let fetch_res = {
+                                let mut h = rt.host.borrow_mut();
+                                h.network.as_mut().map(|n| n.fetch(&req))
+                            };
+                            match fetch_res {
+                                Some(Ok(r)) if (200..300).contains(&r.status) => {
+                                    let code = r.text_lossy();
+                                    if let Err(e) = rt.eval_script(&code) {
+                                        self.diagnostics.record(
+                                            &host,
+                                            CompatCategory::UnsupportedJavaScript,
+                                            "external_script_error",
+                                            truncate_str(&e, 140),
+                                        );
+                                    } else {
+                                        self.last_scripts_executed += 1;
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    self.diagnostics.record(
+                                        &host,
+                                        CompatCategory::NetworkFailure,
+                                        "script_fetch",
+                                        truncate_str(&e, 140),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if !st.inline_code.trim().is_empty() {
+                        if !inline_allowed {
+                            self.diagnostics.record(
+                                &host,
+                                CompatCategory::UnsupportedJavaScript,
+                                "csp_inline_script",
+                                "blocked inline script per CSP policy",
+                            );
+                            continue;
+                        }
+                        match rt.eval_script(&st.inline_code) {
+                            Ok(_) => self.last_scripts_executed += 1,
+                            Err(e) => {
+                                self.diagnostics.record(
+                                    &host,
+                                    CompatCategory::UnsupportedJavaScript,
+                                    "inline_script_error",
+                                    truncate_str(&e, 140),
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = rt.pump_event_loop(16);
+
+                let (mutated_dom, dirty, logs, title_override, returned_net) = {
+                    let mut h = rt.host.borrow_mut();
+                    (
+                        if h.dom_dirty { Some(h.dom.clone()) } else { None },
+                        h.dom_dirty,
+                        h.console_logs.clone(),
+                        h.dom.title_override.clone(),
+                        h.network.take(),
+                    )
+                };
+                if let Some(net) = returned_net {
+                    self.network = net;
+                }
+                self.last_console_logs = logs;
+                if let Some(t) = title_override
+                    && !t.trim().is_empty()
+                {
+                    self.title = t;
+                }
+                if dirty && let Some(new_dom) = mutated_dom {
+                    self.dom = new_dom;
+                    self.styles =
+                        compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
+                    self.layout = Some(compute_layout(
+                        &self.dom,
+                        &self.styles,
+                        vw_f,
+                        vh_f,
+                        self.dpr,
+                        self.rasterizer.font.as_ref(),
+                    ));
+                }
+                self.js = Some(rt);
+            }
+            Err(e) => {
+                self.diagnostics.record(
+                    &host,
+                    CompatCategory::UnsupportedJavaScript,
+                    "js_runtime_init",
+                    e,
+                );
+            }
+        }
+
+        // Stage 6: Fetch and decode images within memory budget (optional).
+        if allow_network {
+            let img_srcs = self.collect_image_srcs();
+            for src in img_srcs.into_iter().take(12) {
+                if self.rasterizer.image_cache.contains_key(&src) {
+                    continue;
+                }
+                let Some(full_url) = resolve_relative(url, &src) else {
+                    continue;
+                };
+                if !adblock_allow(&full_url, &host) {
+                    continue;
+                }
+                if let (Some(pol), Some(pg), Ok(res_u)) =
+                    (csp, parsed_page_url.as_ref(), ParsedUrl::parse(&full_url))
+                    && !pol.allows_resource("img-src", pg, &res_u)
+                {
+                    continue;
+                }
+                let mut req = NetworkRequest::get(&full_url);
+                req.referrer = Some(url.to_string());
+                req.is_top_level_nav = false;
+                if let Ok(r) = self.network.fetch(&req)
+                    && (200..300).contains(&r.status)
+                    && let Ok(decoded) = decode_image_bytes(&r.body)
+                {
+                    self.rasterizer.insert_image(src, decoded);
+                    self.last_images_loaded += 1;
+                }
+            }
+        }
+
+        // Stage 7: Build display list & rasterize.
+        let rgba = self.render_current();
+        RenderResult {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            rgba,
+            width: self.viewport_w,
+            height: self.viewport_h,
+            display_commands: self.display_list.commands.len(),
+            scripts_executed: self.last_scripts_executed,
+            external_css_loaded: self.last_external_css,
+            images_loaded: self.last_images_loaded,
+            console_logs: self.last_console_logs.clone(),
+            diagnostics: self.diagnostics.summary_for(&host),
+            status: self.last_status,
+            tls_used: self.last_tls_used,
+        }
+    }
+
+    fn inspect_document_capabilities(&mut self, host: &str) {
+        for tag in ["video", "audio"] {
+            for nid in self.dom.get_elements_by_tag_name(tag) {
+                let Some(el) = self.dom.element(nid) else {
+                    continue;
+                };
+                let src = el.get_attr("src").unwrap_or("").to_string();
+                let kind = el.get_attr("type").unwrap_or("video/mp4").to_string();
+                let support = can_play_type(&kind);
+                let cat = match support {
+                    CodecSupport::UnsupportedDrm => CompatCategory::ProprietaryRequirement,
+                    CodecSupport::PendingNativeDecoder => CompatCategory::MediaIncompatibility,
+                };
+                self.diagnostics.record(
+                    host,
+                    cat,
+                    format!("html_{tag}"),
+                    format!("{kind}: {support:?}"),
+                );
+                self.media_elements
+                    .push(MediaElementState::new(src, tag == "video"));
+            }
+        }
+        if !self.dom.get_elements_by_tag_name("canvas").is_empty() {
+            self.diagnostics.record(
+                host,
+                CompatCategory::GraphicsApiLimitation,
+                "canvas_webgl_check",
+                "Canvas 2D software surface available; WebGL 1/2 not yet implemented",
+            );
+        }
+        if !self.dom.get_elements_by_tag_name("iframe").is_empty() {
+            self.diagnostics.record(
+                host,
+                CompatCategory::MissingDomApi,
+                "iframe_subframe",
+                "Nested iframe browsing contexts not yet implemented",
+            );
+        }
+    }
+
+    fn collect_image_srcs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for nid in self.dom.get_elements_by_tag_name("img") {
+            if let Some(el) = self.dom.element(nid)
+                && let Some(src) = el.get_attr("src")
+                && !src.is_empty()
+                && !src.starts_with("data:")
+            {
+                out.push(src.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn scroll_by(&mut self, dy: f32) {
+        let max_scroll = self
+            .layout
+            .as_ref()
+            .map(|l| (l.content_height - l.viewport_h).max(0.0))
+            .unwrap_or(0.0);
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_scroll);
+    }
+
+    pub fn tap(&mut self, x: f32, y: f32) -> Option<String> {
+        let px_x = x / self.dpr.max(1.0);
+        let px_y = y / self.dpr.max(1.0);
+        let layout = self.layout.as_ref()?;
+        if let Some(node_id) = layout.hit_test_node(px_x, px_y, self.scroll_y)
+            && let Some(js) = self.js.as_mut()
+        {
+            js.dispatch_dom_event(node_id, "click");
+            let _ = js.pump_event_loop(4);
+        }
+        let (_, href) = layout.hit_test_link(px_x, px_y, self.scroll_y)?;
+        resolve_relative(&self.url, &href).or(Some(href))
+    }
+
+    pub fn render_frame(&mut self, vw: u32, vh: u32, dpr: f32, dark_mode: bool) -> Vec<u8> {
+        let vw = vw.max(100);
+        let vh = vh.max(100);
+        let dpr = dpr.max(1.0);
+        let need_relayout = self.suspended
+            || self.layout.is_none()
+            || self.viewport_w != vw
+            || self.viewport_h != vh
+            || (self.dpr - dpr).abs() > 0.01
+            || self.dark_mode != dark_mode;
+
+        self.viewport_w = vw;
+        self.viewport_h = vh;
+        self.dpr = dpr;
+        self.dark_mode = dark_mode;
+        self.suspended = false;
+
+        if need_relayout {
+            let vw_f = vw as f32 / dpr;
+            let vh_f = vh as f32 / dpr;
+            self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, dark_mode);
+            self.layout = Some(compute_layout(
+                &self.dom,
+                &self.styles,
+                vw_f,
+                vh_f,
+                dpr,
+                self.rasterizer.font.as_ref(),
+            ));
+        }
+        self.render_current()
+    }
+
+    fn render_current(&mut self) -> Vec<u8> {
+        let bg = if self.dark_mode {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+        if let Some(tree) = &self.layout {
+            self.display_list = build_display_list(tree, self.scroll_y);
+        } else {
+            self.display_list = DisplayList::default();
+        }
+        self.rasterizer
+            .render(&self.display_list, self.viewport_w, self.viewport_h, bg)
+    }
+
+    pub fn suspend(&mut self) {
+        self.rasterizer.clear_caches();
+        self.layout = None;
+        self.display_list = DisplayList::default();
+        self.js = None;
+        self.suspended = true;
+    }
+
+    pub fn resume(&mut self) {
+        if self.suspended {
+            self.suspended = false;
+            let _ = self.render_frame(self.viewport_w, self.viewport_h, self.dpr, self.dark_mode);
+        }
+    }
+
+    pub fn diagnostics_summary(&self) -> String {
+        let host = extract_host(&self.url);
+        self.diagnostics.summary_for(&host)
+    }
+}
+
+pub fn extract_host(url: &str) -> String {
+    if let Ok(p) = ParsedUrl::parse(url) {
+        return p.host;
+    }
+    url.strip_prefix("cairn://")
+        .map(|s| format!("cairn://{}", s.split('/').next().unwrap_or("")))
+        .unwrap_or_else(|| "local".to_string())
+}
+
+pub fn resolve_relative(base: &str, href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if trimmed.starts_with("cairn://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("javascript:") || trimmed.starts_with("vbscript:") {
+        return None;
+    }
+    let parsed = ParsedUrl::parse(base).ok()?;
+    parsed.resolve(trimmed).map(|u| u.canonical())
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_pipeline_parses_styles_runs_js_renders_and_suspends() {
+        let html = r#"<!doctype html>
+        <html>
+        <head>
+            <title>Cairn Pipeline Test</title>
+            <style>
+                body { margin: 0; padding: 12px; background: #000000; color: #f5f5f5; }
+                .card { display: flex; flex-direction: row; gap: 12px; padding: 16px; background: #16181d; border-radius: 10px; }
+                a { color: #34d399; }
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <h1 id="heading">Initial</h1>
+                <a id="lnk" href="https://example.org/next">Next Page</a>
+            </div>
+            <script>
+                document.getElementById('heading').textContent = 'Mutated by Boa!';
+                console.log('engine-ready');
+            </script>
+        </body>
+        </html>"#;
+
+        let mut engine = CairnPageEngine::new(false, true, false);
+        let res = engine.load_html(
+            "https://example.com/",
+            html,
+            480,
+            320,
+            1.0,
+            true,
+            false,
+            |_, _| true,
+        );
+        assert_eq!(res.title, "Cairn Pipeline Test");
+        assert_eq!(res.scripts_executed, 1);
+        assert_eq!(res.console_logs, vec!["engine-ready"]);
+        assert_eq!(res.rgba.len(), 480 * 320 * 4);
+        assert!(res.display_commands >= 2);
+        // Card background (#16181d) or accent text (#34d399) should appear in rendered pixels.
+        assert!(res.rgba.as_chunks::<4>().0.iter().any(|p| p[1] > 18));
+
+        let heading_id = engine.dom.get_element_by_id("heading").unwrap();
+        assert_eq!(engine.dom.text_content(heading_id), "Mutated by Boa!");
+
+        engine.scroll_by(12.0);
+        engine.suspend();
+        assert!(engine.suspended);
+        assert!(engine.layout.is_none());
+        engine.resume();
+        assert!(!engine.suspended);
+        assert!(engine.layout.is_some());
+    }
+}

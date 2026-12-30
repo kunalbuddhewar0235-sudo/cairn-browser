@@ -1,0 +1,8 @@
+[package]
+name = "cairn-dom"
+version.workspace = true
+edition.workspace = true
+description = "Independent pure-Rust HTML5 tokenizer, tree builder with error recovery, DOM arena, events, forms, Shadow DOM & observer foundations"
+license.workspace = true
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "cairn-media"
+version.workspace = true
+edition.workspace = true
+description = "HTML audio/video state machine, seeking, playback controls, WebVTT subtitles, MediaSource buffer model, and honest codec/DRM capability registry"
+license.workspace = true
+
+[dependencies]

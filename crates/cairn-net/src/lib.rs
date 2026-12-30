@@ -1,0 +1,506 @@
+//! Independent browser networking & security layer:
+//! HTTP/1.1, rustls TLS 1.2/1.3 (strict cert validation), gzip/deflate/brotli decompression,
+//! CookieJar (SameSite/Secure/HttpOnly), CORS, CSP, mixed-content blocking, Referrer-Policy,
+//! Cache-Control/ETag/304 cache, Range requests, redirects, and RFC 6455 WebSockets.
+
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod cookies;
+pub mod security;
+pub mod ws;
+
+use std::io::{Cursor, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use cairn_search::inspect_url_safety;
+use cairn_search::url::ParsedUrl;
+use flate2::read::{DeflateDecoder, GzDecoder};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::ServerName;
+
+pub use cache::{CachedResponse, HttpCache};
+pub use cookies::{Cookie, CookieJar, SameSite};
+pub use security::{is_mixed_content, is_same_origin, validate_cors_response, CspPolicy, ReferrerPolicy};
+pub use ws::{build_handshake_request, decode_frame, encode_client_frame, WsFrame, WsOpcode};
+
+pub type RawHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+#[derive(Debug, Clone)]
+pub struct NetworkRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub referrer: Option<String>,
+    pub range: Option<String>,
+    pub is_top_level_nav: bool,
+    pub with_credentials: bool,
+}
+
+impl NetworkRequest {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: None,
+            referrer: None,
+            range: None,
+            is_top_level_nav: true,
+            with_credentials: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkResponse {
+    pub final_url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub from_cache: bool,
+    pub tls_used: bool,
+    pub csp: Option<CspPolicy>,
+}
+
+impl NetworkResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn shared_tls_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
+
+pub struct BrowserNetworkClient {
+    pub cookies: CookieJar,
+    pub cache: HttpCache,
+    pub user_agent: String,
+    pub referrer_policy: ReferrerPolicy,
+    pub https_only: bool,
+    pub send_gpc_dnt: bool,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub max_redirects: usize,
+}
+
+impl BrowserNetworkClient {
+    pub fn new(user_agent: impl Into<String>, reject_third_party_cookies: bool, ephemeral: bool) -> Self {
+        Self {
+            cookies: CookieJar::new(reject_third_party_cookies, ephemeral),
+            cache: HttpCache::new(16 * 1024 * 1024),
+            user_agent: user_agent.into(),
+            referrer_policy: ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            https_only: false,
+            send_gpc_dnt: true,
+            timeout: Duration::from_secs(12),
+            max_body_bytes: 8 * 1024 * 1024,
+            max_redirects: 8,
+        }
+    }
+
+    pub fn fetch(&mut self, req: &NetworkRequest) -> Result<NetworkResponse, String> {
+        let mut cur_url = req.url.clone();
+        let mut cur_method = req.method.to_ascii_uppercase();
+        let mut cur_body = req.body.clone();
+        let origin_parsed = req.referrer.as_deref().and_then(|r| ParsedUrl::parse(r).ok());
+
+        for hop in 0..=self.max_redirects {
+            if !inspect_url_safety(&cur_url).safe_to_open {
+                return Err(format!("blocked unsafe URL: {cur_url}"));
+            }
+            let mut parsed = ParsedUrl::parse(&cur_url)?;
+            if self.https_only && parsed.scheme.eq_ignore_ascii_case("http") {
+                parsed.scheme = "https".to_string();
+                parsed.port = 443;
+                cur_url = parsed.canonical();
+            }
+
+            if let Some(page) = &origin_parsed
+                && !req.is_top_level_nav
+                && is_mixed_content(page, &parsed)
+            {
+                return Err(format!("blocked mixed content: {cur_url}"));
+            }
+
+            // Serve fresh cache entry on GET requests without Range override.
+            if cur_method == "GET" && req.range.is_none()
+                && let Some(cached) = self.cache.get_fresh(&cur_url)
+            {
+                let csp = find_hdr(&cached.headers, "content-security-policy").map(CspPolicy::parse);
+                return Ok(NetworkResponse {
+                    final_url: cached.url.clone(),
+                    status: cached.status,
+                    headers: cached.headers.clone(),
+                    body: cached.body.clone(),
+                    from_cache: true,
+                    tls_used: parsed.scheme.eq_ignore_ascii_case("https"),
+                    csp,
+                });
+            }
+
+            let same_site = origin_parsed
+                .as_ref()
+                .is_none_or(|p| is_same_origin(p, &parsed));
+            let is_third_party = !same_site;
+
+            let mut hdrs = req.headers.clone();
+            hdrs.push(("User-Agent".to_string(), self.user_agent.clone()));
+            hdrs.push(("Accept".to_string(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string()));
+            hdrs.push(("Accept-Encoding".to_string(), "gzip, deflate, br".to_string()));
+            hdrs.push(("Connection".to_string(), "close".to_string()));
+            if self.send_gpc_dnt {
+                hdrs.push(("DNT".to_string(), "1".to_string()));
+                hdrs.push(("Sec-GPC".to_string(), "1".to_string()));
+            }
+            if let Some(r) = &req.range {
+                hdrs.push(("Range".to_string(), r.clone()));
+            }
+            if let Some(page) = &origin_parsed
+                && let Some(ref_val) = self.referrer_policy.header_value(page, &parsed)
+            {
+                hdrs.push(("Referer".to_string(), ref_val));
+            }
+            if req.with_credentials
+                && let Some(ck) = self.cookies.cookie_header_for_request(&parsed, same_site, req.is_top_level_nav, false)
+            {
+                hdrs.push(("Cookie".to_string(), ck));
+            }
+            if cur_method == "GET" && req.range.is_none()
+                && let Some(stale) = self.cache.get_any(&cur_url)
+            {
+                if let Some(etag) = &stale.etag {
+                    hdrs.push(("If-None-Match".to_string(), etag.clone()));
+                }
+                if let Some(lm) = &stale.last_modified {
+                    hdrs.push(("If-Modified-Since".to_string(), lm.clone()));
+                }
+            }
+
+            let (status, resp_headers, raw_body) =
+                send_http1(&parsed, &cur_method, &hdrs, cur_body.as_deref(), self.timeout, self.max_body_bytes)?;
+
+            for (k, v) in &resp_headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    self.cookies.store_set_cookie(&parsed, v, is_third_party);
+                }
+            }
+
+            // Conditional 304 revalidation
+            if status == 304 && cur_method == "GET"
+                && let Some(prev) = self.cache.get_any(&cur_url)
+            {
+                let csp = find_hdr(&prev.headers, "content-security-policy").map(CspPolicy::parse);
+                return Ok(NetworkResponse {
+                    final_url: cur_url,
+                    status: 200,
+                    headers: prev.headers.clone(),
+                    body: prev.body.clone(),
+                    from_cache: true,
+                    tls_used: parsed.scheme.eq_ignore_ascii_case("https"),
+                    csp,
+                });
+            }
+
+            // Redirect handling (301/302/303/307/308)
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = find_hdr(&resp_headers, "location")
+            {
+                if hop >= self.max_redirects {
+                    return Err("too many redirects".to_string());
+                }
+                let next = parsed
+                    .resolve(loc)
+                    .ok_or_else(|| format!("invalid redirect Location: {loc}"))?;
+                cur_url = next.canonical();
+                if status == 303 || ((status == 301 || status == 302) && cur_method == "POST") {
+                    cur_method = "GET".to_string();
+                    cur_body = None;
+                }
+                continue;
+            }
+
+            let enc = find_hdr(&resp_headers, "content-encoding")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let body = decompress_body(&raw_body, &enc, self.max_body_bytes)?;
+
+            if !req.is_top_level_nav
+                && let Some(page) = &origin_parsed
+                && !is_same_origin(page, &parsed)
+            {
+                let origin_s = format!("{}://{}", page.scheme, page.host);
+                validate_cors_response(&origin_s, req.with_credentials, &resp_headers)?;
+            }
+
+            if cur_method == "GET" && req.range.is_none() {
+                self.cache.store(&cur_url, status, &resp_headers, &body);
+            }
+            let csp = find_hdr(&resp_headers, "content-security-policy").map(CspPolicy::parse);
+            return Ok(NetworkResponse {
+                final_url: cur_url,
+                status,
+                headers: resp_headers,
+                body,
+                from_cache: false,
+                tls_used: parsed.scheme.eq_ignore_ascii_case("https"),
+                csp,
+            });
+        }
+        Err("redirect loop".to_string())
+    }
+}
+
+fn find_hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+pub fn decompress_body(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if raw.is_empty() || encoding.is_empty() || encoding == "identity" {
+        return Ok(raw.to_vec());
+    }
+    let mut out = Vec::new();
+    let res = if encoding.contains("gzip") {
+        GzDecoder::new(Cursor::new(raw))
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut out)
+    } else if encoding.contains("deflate") {
+        DeflateDecoder::new(Cursor::new(raw))
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut out)
+    } else if encoding.contains("br") {
+        brotli_decompressor::Decompressor::new(Cursor::new(raw), 16 * 1024)
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut out)
+    } else {
+        return Ok(raw.to_vec());
+    };
+    res.map_err(|e| format!("decompress ({encoding}): {e}"))?;
+    if out.len() > max_bytes {
+        return Err("decompressed response exceeded size budget".to_string());
+    }
+    Ok(out)
+}
+
+fn send_http1(
+    url: &ParsedUrl,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<RawHttpResponse, String> {
+    let addr = format!("{}:{}", url.host, url.port);
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("dns failed for {}: {e}", url.host))?
+        .next()
+        .ok_or_else(|| format!("no address for {}", url.host))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let path_q = match &url.query {
+        Some(q) if !q.is_empty() => format!("{}?{q}", url.path),
+        _ => url.path.clone(),
+    };
+    let host_hdr = if (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80) {
+        url.host.clone()
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    let mut req_buf = format!("{method} {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\n");
+    for (k, v) in headers {
+        req_buf.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req_buf.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req_buf.push_str("\r\n");
+
+    let mut raw = Vec::new();
+    if url.scheme.eq_ignore_ascii_case("https") {
+        let sni = ServerName::try_from(url.host.clone())
+            .map_err(|_| format!("invalid TLS server name: {}", url.host))?;
+        let conn = ClientConnection::new(shared_tls_config(), sni)
+            .map_err(|e| format!("tls init failed: {e}"))?;
+        let mut tls = StreamOwned::new(conn, stream);
+        tls.write_all(req_buf.as_bytes()).map_err(|e| format!("tls write: {e}"))?;
+        if let Some(b) = body {
+            tls.write_all(b).map_err(|e| format!("tls write body: {e}"))?;
+        }
+        let _ = tls.flush();
+        let _ = tls.take((max_bytes + 65536) as u64).read_to_end(&mut raw);
+    } else {
+        let mut s = stream;
+        s.write_all(req_buf.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        if let Some(b) = body {
+            s.write_all(b).map_err(|e| format!("write body: {e}"))?;
+        }
+        let _ = s.flush();
+        let _ = s.take((max_bytes + 65536) as u64).read_to_end(&mut raw);
+    }
+
+    parse_http_response(&raw, max_bytes)
+}
+
+pub fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<RawHttpResponse, String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let mut lines = head.lines();
+    let status_line = lines.next().ok_or_else(|| "empty HTTP status line".to_string())?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("invalid HTTP status line: {status_line}"))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let body_raw = &raw[sep + 4..];
+    let is_chunked = find_hdr(&headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut body = if is_chunked {
+        decode_chunked(body_raw, max_bytes)?
+    } else {
+        body_raw.to_vec()
+    };
+    if body.len() > max_bytes {
+        body.truncate(max_bytes);
+    }
+    Ok((status, headers, body))
+}
+
+fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        let end = (pos + size).min(input.len());
+        out.extend_from_slice(&input[pos..end]);
+        if out.len() > max_bytes {
+            return Err("chunked body exceeded max_bytes".to_string());
+        }
+        pos = (end + 2).min(input.len());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn cookie_jar_enforces_samesite_secure_httponly_and_third_party() {
+        let mut jar = CookieJar::new(true, false);
+        let https_url = ParsedUrl::parse("https://app.example/login/step1").unwrap();
+        assert!(jar.store_set_cookie(&https_url, "sid=abc; Secure; HttpOnly; SameSite=Strict", false));
+        assert!(jar.store_set_cookie(&https_url, "theme=dark; SameSite=Lax", false));
+        assert!(!jar.store_set_cookie(&https_url, "ad=1; SameSite=None; Secure", true));
+        assert!(!jar.store_set_cookie(&https_url, "evil=1; Domain=other.org", false));
+        assert!(!jar.store_set_cookie(&https_url, "bad=1; SameSite=None", false));
+
+        // JS cannot see HttpOnly sid cookie.
+        let js_ck = jar.cookie_header_for_request(&https_url, true, false, true).unwrap();
+        assert!(!js_ck.contains("sid="));
+        assert!(js_ck.contains("theme=dark"));
+
+        // Cross-site top-level navigation sends Lax but NOT Strict.
+        let cross_nav = jar.cookie_header_for_request(&https_url, false, true, false).unwrap();
+        assert!(!cross_nav.contains("sid="));
+        assert!(cross_nav.contains("theme=dark"));
+    }
+
+    #[test]
+    fn cors_csp_mixed_content_and_referrer_policies() {
+        let page = ParsedUrl::parse("https://a.example/page").unwrap();
+        let sub_http = ParsedUrl::parse("http://b.example/x.js").unwrap();
+        let sub_https = ParsedUrl::parse("https://cdn.a.example/app.js").unwrap();
+        assert!(is_mixed_content(&page, &sub_http));
+        assert!(!is_mixed_content(&page, &sub_https));
+
+        assert!(ReferrerPolicy::StrictOriginWhenCrossOrigin.header_value(&page, &sub_http).is_none());
+        assert_eq!(
+            ReferrerPolicy::StrictOriginWhenCrossOrigin.header_value(&page, &sub_https).as_deref(),
+            Some("https://a.example")
+        );
+
+        let csp = CspPolicy::parse("default-src 'self'; script-src https://*.a.example");
+        assert!(csp.allows_resource("script-src", &page, &sub_https));
+        assert!(!csp.allows_resource("script-src", &page, &sub_http));
+        assert!(!csp.allows_inline_script());
+
+        let hdrs = vec![("Access-Control-Allow-Origin".into(), "*".into())];
+        assert!(validate_cors_response("https://a.example", false, &hdrs).is_ok());
+        assert!(validate_cors_response("https://a.example", true, &hdrs).is_err());
+    }
+
+    #[test]
+    fn gzip_cache_and_websocket_roundtrip() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello compressed cairn").unwrap();
+        let gz = enc.finish().unwrap();
+        let dec = decompress_body(&gz, "gzip", 1024).unwrap();
+        assert_eq!(dec, b"hello compressed cairn");
+
+        let mut cache = HttpCache::new(128 * 1024);
+        cache.store(
+            "https://example.com/",
+            200,
+            &[("Cache-Control".into(), "max-age=60".into()), ("ETag".into(), "\"v1\"".into())],
+            b"ok",
+        );
+        assert!(cache.get_fresh("https://example.com/").is_some());
+
+        let framed = encode_client_frame(WsOpcode::Text, b"ping cairn", [1, 2, 3, 4]);
+        let (decoded, consumed) = decode_frame(&framed).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(decoded.opcode, WsOpcode::Text);
+        assert_eq!(decoded.payload, b"ping cairn");
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "cairn-compat"
+version.workspace = true
+edition.workspace = true
+description = "Honest Cairn browser identification, Client Hints, capability registry, and per-site compatibility failure diagnostics"
+license.workspace = true
+
+[dependencies]

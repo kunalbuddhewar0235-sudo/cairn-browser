@@ -1,0 +1,12 @@
+[package]
+name = "cairn-layout"
+version.workspace = true
+edition.workspace = true
+description = "Cairn layout engine: Block, Inline text wrapping, Flexbox, CSS Grid (taffy), positioning, stacking contexts, overflow & scroll"
+license.workspace = true
+
+[dependencies]
+cairn-dom.workspace = true
+cairn-css.workspace = true
+taffy.workspace = true
+fontdue.workspace = true

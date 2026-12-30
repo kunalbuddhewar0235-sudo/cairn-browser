@@ -1,0 +1,21 @@
+[package]
+name = "cairn-engine"
+version.workspace = true
+edition.workspace = true
+description = "Unified Cairn web rendering engine integrating HTML5 DOM, CSS, layout, Boa JS, networking/security, gfx/Canvas2D, media, compatibility diagnostics, and tab memory budgeting"
+license.workspace = true
+
+[features]
+default = []
+gpu-vulkan = ["cairn-gfx/gpu-vulkan"]
+
+[dependencies]
+cairn-search.workspace = true
+cairn-dom.workspace = true
+cairn-css.workspace = true
+cairn-layout.workspace = true
+cairn-net.workspace = true
+cairn-js.workspace = true
+cairn-gfx.workspace = true
+cairn-media.workspace = true
+cairn-compat.workspace = true

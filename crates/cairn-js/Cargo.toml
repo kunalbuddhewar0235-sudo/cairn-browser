@@ -1,0 +1,12 @@
+[package]
+name = "cairn-js"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust JavaScript engine integration (boa_engine) with DOM bindings, event loop, timers, promises/microtasks, URL, FormData, Storage, fetch & observers"
+license.workspace = true
+
+[dependencies]
+cairn-dom.workspace = true
+cairn-net.workspace = true
+cairn-search.workspace = true
+boa_engine.workspace = true

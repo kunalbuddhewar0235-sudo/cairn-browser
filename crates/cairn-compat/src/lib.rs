@@ -1,0 +1,182 @@
+//! Honest Cairn Browser identification, Client Hints, capability registry, and
+//! per-site compatibility diagnostic system.
+//!
+//! Strictly NEVER spoofs Chrome, Blink, Gecko, Firefox, Safari, or WebKit User-Agents.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+pub const ENGINE_NAME: &str = "CairnEngine";
+pub const BROWSER_NAME: &str = "Cairn Browser";
+pub const BROWSER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Honest User-Agent string identifying Cairn's independent Rust engine.
+pub fn user_agent(is_mobile: bool) -> String {
+    if is_mobile {
+        format!("Mozilla/5.0 (Android; Mobile) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}")
+    } else {
+        format!("Mozilla/5.0 (Linux; x86_64) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}")
+    }
+}
+
+/// Consistent Client Hints headers matching `user_agent()`.
+pub fn client_hints(is_mobile: bool) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "Sec-CH-UA",
+            format!("\"Cairn Browser\";v=\"{BROWSER_VERSION}\", \"{ENGINE_NAME}\";v=\"{BROWSER_VERSION}\""),
+        ),
+        ("Sec-CH-UA-Mobile", if is_mobile { "?1" } else { "?0" }.to_string()),
+        ("Sec-CH-UA-Platform", if is_mobile { "\"Android\"" } else { "\"Linux\"" }.to_string()),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompatCategory {
+    UnsupportedJavaScript,
+    MissingDomApi,
+    UnsupportedCss,
+    LayoutError,
+    NetworkFailure,
+    TlsFailure,
+    AuthFailure,
+    MediaIncompatibility,
+    GraphicsApiLimitation,
+    ProprietaryRequirement,
+}
+
+impl CompatCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedJavaScript => "unsupported_js",
+            Self::MissingDomApi => "missing_dom_api",
+            Self::UnsupportedCss => "unsupported_css",
+            Self::LayoutError => "layout_error",
+            Self::NetworkFailure => "network_failure",
+            Self::TlsFailure => "tls_failure",
+            Self::AuthFailure => "auth_failure",
+            Self::MediaIncompatibility => "media_incompatibility",
+            Self::GraphicsApiLimitation => "graphics_api_limitation",
+            Self::ProprietaryRequirement => "proprietary_requirement",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatIssue {
+    pub category: CompatCategory,
+    pub feature: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SiteDiagnosticLog {
+    by_host: HashMap<String, Vec<CompatIssue>>,
+}
+
+impl SiteDiagnosticLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &mut self,
+        host: &str,
+        category: CompatCategory,
+        feature: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let key = host.to_ascii_lowercase();
+        let list = self.by_host.entry(key).or_default();
+        if list.len() >= 128 {
+            return;
+        }
+        let f = feature.into();
+        let d = detail.into();
+        if !list.iter().any(|i| i.category == category && i.feature == f && i.detail == d) {
+            list.push(CompatIssue {
+                category,
+                feature: f,
+                detail: d,
+            });
+        }
+    }
+
+    pub fn issues_for(&self, host: &str) -> &[CompatIssue] {
+        self.by_host
+            .get(&host.to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn summary_for(&self, host: &str) -> String {
+        let issues = self.issues_for(host);
+        if issues.is_empty() {
+            return format!("{host}: no compatibility issues recorded");
+        }
+        let mut counts: HashMap<CompatCategory, usize> = HashMap::new();
+        for i in issues {
+            *counts.entry(i.category).or_insert(0) += 1;
+        }
+        let mut parts: Vec<String> = counts
+            .into_iter()
+            .map(|(k, v)| format!("{}={v}", k.as_str()))
+            .collect();
+        parts.sort();
+        format!("{host}: {} issue(s) [{}]", issues.len(), parts.join(", "))
+    }
+}
+
+/// Honest feature matrix describing what CairnEngine actually implements vs does not.
+pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("html5_parser", "implemented_subset"),
+        ("dom_events_3phase", "implemented"),
+        ("shadow_dom_and_custom_elements", "foundation"),
+        ("css_cascade_vars_media", "implemented_subset"),
+        ("css_flexbox_grid_block", "implemented_via_taffy"),
+        ("js_ecmascript", "implemented_via_boa"),
+        ("fetch_cookies_cors_csp", "implemented"),
+        ("tls_1_2_1_3", "implemented_via_rustls"),
+        ("websocket_rfc6455", "implemented_foundation"),
+        ("canvas_2d", "implemented_subset"),
+        ("webgl_1_2", "unsupported_not_yet_implemented"),
+        ("webgpu", "backend_foundation_only"),
+        ("wasm", "unsupported_not_yet_implemented"),
+        ("drm_widevine_eme", "unsupported_proprietary"),
+        ("audio_video_codecs", "state_machine_and_vtt_only_no_hw_decoder_yet"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_agent_never_spoofs_other_engines() {
+        let ua_m = user_agent(true);
+        let ua_d = user_agent(false);
+        for ua in [&ua_m, &ua_d] {
+            assert!(ua.contains("CairnEngine"));
+            let low = ua.to_ascii_lowercase();
+            assert!(!low.contains("chrome/"));
+            assert!(!low.contains("edg/"));
+            assert!(!low.contains("firefox/"));
+            assert!(!low.contains("applewebkit/"));
+            assert!(!low.contains("gecko/"));
+        }
+    }
+
+    #[test]
+    fn diagnostic_log_deduplicates_and_summarizes() {
+        let mut log = SiteDiagnosticLog::new();
+        log.record("example.com", CompatCategory::GraphicsApiLimitation, "webgl2", "not implemented");
+        log.record("example.com", CompatCategory::GraphicsApiLimitation, "webgl2", "not implemented");
+        log.record("example.com", CompatCategory::UnsupportedCss, "backdrop-filter", "skipped");
+        assert_eq!(log.issues_for("example.com").len(), 2);
+        let s = log.summary_for("example.com");
+        assert!(s.contains("graphics_api_limitation=1"));
+        assert!(s.contains("unsupported_css=1"));
+    }
+}

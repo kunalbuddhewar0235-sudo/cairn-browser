@@ -1,0 +1,24 @@
+[package]
+name = "cairn-android"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust Android ARM64 NativeActivity application (android-activity native-activity + ndk ANativeWindow) with zero Java, Kotlin, JNI, or WebView"
+license.workspace = true
+
+[lib]
+name = "cairn_browser"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+gpu-vulkan = ["cairn-engine/gpu-vulkan"]
+
+[dependencies]
+cairn-compat.workspace = true
+cairn-gfx.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+cairn-search.workspace = true
+cairn-engine.workspace = true
+android-activity.workspace = true
+ndk.workspace = true

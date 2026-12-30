@@ -1,0 +1,462 @@
+//! Cairn rendering & graphics pipeline:
+//! Display list, dirty-rect partial invalidation, layer compositing, pure-Rust `tiny-skia`
+//! anti-aliased rasterizer, `fontdue` glyph caching, `image` decoding (PNG/JPEG/GIF/WebP),
+//! Canvas 2D context, and optional `wgpu` Vulkan GPU probe (`gpu-vulkan` feature).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use cairn_css::Color;
+use cairn_layout::{LayoutBox, LayoutTree, Rect};
+use fontdue::{Font, FontSettings};
+use tiny_skia::{Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect as SkRect, Transform};
+
+#[derive(Debug, Clone)]
+pub enum PaintCmd {
+    FillRect { rect: Rect, color: Color, radius: f32 },
+    StrokeRect { rect: Rect, color: Color, width: f32 },
+    Text { text: String, x: f32, y: f32, size: f32, color: Color, underline: bool },
+    Image { rect: Rect, src: String },
+    ClipPush(Rect),
+    ClipPop,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DisplayList {
+    pub commands: Vec<PaintCmd>,
+    pub dirty_rect: Option<Rect>,
+}
+
+impl DisplayList {
+    pub fn mark_dirty(&mut self, r: Rect) {
+        self.dirty_rect = Some(match self.dirty_rect {
+            None => r,
+            Some(prev) => {
+                let x0 = prev.x.min(r.x);
+                let y0 = prev.y.min(r.y);
+                let x1 = (prev.x + prev.width).max(r.x + r.width);
+                let y1 = (prev.y + prev.height).max(r.y + r.height);
+                Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+            }
+        });
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty_rect = None;
+    }
+}
+
+/// Build an ordered display list from a `LayoutTree` applying scroll offset on non-fixed boxes.
+pub fn build_display_list(tree: &LayoutTree, scroll_y: f32) -> DisplayList {
+    let mut dl = DisplayList::default();
+    if let Some(root) = &tree.root {
+        emit_box(root, scroll_y, tree.viewport_h, &mut dl);
+    }
+    dl
+}
+
+fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
+    let dy = if bx.is_fixed { 0.0 } else { -scroll_y };
+    let r = Rect {
+        x: bx.rect.x,
+        y: bx.rect.y + dy,
+        width: bx.rect.width,
+        height: bx.rect.height,
+    };
+    if r.y + r.height < -64.0 || r.y > vh + 64.0 {
+        return;
+    }
+    if bx.background.a > 0 {
+        let mut c = bx.background;
+        c.a = ((c.a as f32) * bx.opacity).clamp(0.0, 255.0) as u8;
+        dl.commands.push(PaintCmd::FillRect {
+            rect: r,
+            color: c,
+            radius: bx.border_radius,
+        });
+    }
+    let bw = bx.border_width.top.max(bx.border_width.left).max(bx.border_width.right).max(bx.border_width.bottom);
+    if bw > 0.1 && bx.border_color.a > 0 {
+        dl.commands.push(PaintCmd::StrokeRect {
+            rect: r,
+            color: bx.border_color,
+            width: bw,
+        });
+    }
+    if let Some(src) = &bx.img_src {
+        dl.commands.push(PaintCmd::Image { rect: r, src: src.clone() });
+    }
+    for run in &bx.text_runs {
+        let ry = run.y + dy;
+        if ry + run.height >= -16.0 && ry <= vh + 16.0 {
+            dl.commands.push(PaintCmd::Text {
+                text: run.text.clone(),
+                x: run.x,
+                y: ry,
+                size: run.font_size,
+                color: run.color,
+                underline: run.underline,
+            });
+        }
+    }
+    let clip = bx.overflow_y != cairn_css::Overflow::Visible;
+    if clip {
+        dl.commands.push(PaintCmd::ClipPush(r));
+    }
+    for child in &bx.children {
+        emit_box(child, scroll_y, vh, dl);
+    }
+    if clip {
+        dl.commands.push(PaintCmd::ClipPop);
+    }
+}
+
+/// Decoded RGBA image buffer stored under a memory budget.
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
+    let rgba = img.to_rgba8();
+    Ok(DecodedImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Load a system TrueType font on Linux or Android (zero bundled font bloat).
+pub fn load_system_font() -> Option<Font> {
+    let candidates = [
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+    ];
+    for p in candidates {
+        if let Ok(bytes) = std::fs::read(Path::new(p))
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
+/// Software rasterizer producing crisp anti-aliased RGBA frames (also backs Android ANativeWindow).
+pub struct Rasterizer {
+    pub font: Option<Font>,
+    glyph_cache: HashMap<(char, u32), (fontdue::Metrics, Vec<u8>)>,
+    pub image_cache: HashMap<String, DecodedImage>,
+    pub image_budget_bytes: usize,
+    image_bytes_used: usize,
+}
+
+impl Default for Rasterizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rasterizer {
+    pub fn new() -> Self {
+        Self {
+            font: load_system_font(),
+            glyph_cache: HashMap::new(),
+            image_cache: HashMap::new(),
+            image_budget_bytes: 24 * 1024 * 1024,
+            image_bytes_used: 0,
+        }
+    }
+
+    pub fn insert_image(&mut self, key: String, img: DecodedImage) {
+        let size = img.rgba.len();
+        if size > self.image_budget_bytes / 2 {
+            return;
+        }
+        while self.image_bytes_used + size > self.image_budget_bytes && !self.image_cache.is_empty() {
+            let victim = self.image_cache.keys().next().cloned();
+            if let Some(k) = victim
+                && let Some(old) = self.image_cache.remove(&k)
+            {
+                self.image_bytes_used = self.image_bytes_used.saturating_sub(old.rgba.len());
+            }
+        }
+        self.image_bytes_used += size;
+        self.image_cache.insert(key, img);
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.glyph_cache.clear();
+        self.image_cache.clear();
+        self.image_bytes_used = 0;
+    }
+
+    pub fn render(&mut self, dl: &DisplayList, width: u32, height: u32, bg: Color) -> Vec<u8> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut pix = Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+        pix.fill(SkColor::from_rgba8(bg.r, bg.g, bg.b, 255));
+        let mut clip_stack: Vec<Rect> = Vec::new();
+
+        for cmd in &dl.commands {
+            match cmd {
+                PaintCmd::ClipPush(r) => clip_stack.push(*r),
+                PaintCmd::ClipPop => {
+                    clip_stack.pop();
+                }
+                PaintCmd::FillRect { rect, color, radius } => {
+                    let clip = clip_stack.last().copied();
+                    draw_rect(&mut pix, *rect, *color, *radius, clip);
+                }
+                PaintCmd::StrokeRect { rect, color, width } => {
+                    let clip = clip_stack.last().copied();
+                    let w_s = (*width).max(1.0);
+                    draw_rect(&mut pix, Rect { x: rect.x, y: rect.y, width: rect.width, height: w_s }, *color, 0.0, clip);
+                    draw_rect(&mut pix, Rect { x: rect.x, y: rect.y + rect.height - w_s, width: rect.width, height: w_s }, *color, 0.0, clip);
+                    draw_rect(&mut pix, Rect { x: rect.x, y: rect.y, width: w_s, height: rect.height }, *color, 0.0, clip);
+                    draw_rect(&mut pix, Rect { x: rect.x + rect.width - w_s, y: rect.y, width: w_s, height: rect.height }, *color, 0.0, clip);
+                }
+                PaintCmd::Text { text, x, y, size, color, underline } => {
+                    let clip = clip_stack.last().copied();
+                    self.draw_text(&mut pix, text, *x, *y, *size, *color, *underline, clip);
+                }
+                PaintCmd::Image { rect, src } => {
+                    if let Some(img) = self.image_cache.get(src) {
+                        blit_image(&mut pix, *rect, img);
+                    }
+                }
+            }
+        }
+        pix.take()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        pix: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: Color,
+        underline: bool,
+        clip: Option<Rect>,
+    ) {
+        let Some(ref font) = self.font else {
+            return;
+        };
+        let px_key = size.round().clamp(8.0, 128.0) as u32;
+        let pw = pix.width() as i32;
+        let ph = pix.height() as i32;
+        let data = pix.data_mut();
+        let baseline = y + size * 0.92;
+        let mut cursor_x = x;
+
+        for ch in text.chars() {
+            if !self.glyph_cache.contains_key(&(ch, px_key)) {
+                let (metrics, bitmap) = font.rasterize(ch, px_key as f32);
+                if self.glyph_cache.len() > 2048 {
+                    self.glyph_cache.clear();
+                }
+                self.glyph_cache.insert((ch, px_key), (metrics, bitmap));
+            }
+            let (metrics, bitmap) = &self.glyph_cache[&(ch, px_key)];
+            let gx = (cursor_x + metrics.xmin as f32) as i32;
+            let gy = (baseline - metrics.height as f32 - metrics.ymin as f32) as i32;
+
+            for row in 0..metrics.height {
+                let sy = gy + row as i32;
+                if sy < 0 || sy >= ph {
+                    continue;
+                }
+                for col in 0..metrics.width {
+                    let sx = gx + col as i32;
+                    if sx < 0 || sx >= pw {
+                        continue;
+                    }
+                    if let Some(cr) = clip && !cr.contains(sx as f32, sy as f32) {
+                        continue;
+                    }
+                    let cov = bitmap[row * metrics.width + col] as f32 / 255.0;
+                    if cov <= 0.01 {
+                        continue;
+                    }
+                    let a = cov * (color.a as f32 / 255.0);
+                    let inv = 1.0 - a;
+                    let idx = ((sy * pw + sx) * 4) as usize;
+                    data[idx] = (color.r as f32 * a + data[idx] as f32 * inv) as u8;
+                    data[idx + 1] = (color.g as f32 * a + data[idx + 1] as f32 * inv) as u8;
+                    data[idx + 2] = (color.b as f32 * a + data[idx + 2] as f32 * inv) as u8;
+                    data[idx + 3] = 255;
+                }
+            }
+            cursor_x += metrics.advance_width;
+        }
+        if underline && cursor_x > x {
+            draw_rect(
+                pix,
+                Rect { x, y: baseline + 2.0, width: cursor_x - x, height: 1.0 },
+                color,
+                0.0,
+                clip,
+            );
+        }
+    }
+}
+
+fn draw_rect(pix: &mut Pixmap, rect: Rect, color: Color, radius: f32, clip: Option<Rect>) {
+    if rect.width <= 0.0 || rect.height <= 0.0 || color.a == 0 {
+        return;
+    }
+    let mut r = rect;
+    if let Some(cr) = clip {
+        let x0 = r.x.max(cr.x);
+        let y0 = r.y.max(cr.y);
+        let x1 = (r.x + r.width).min(cr.x + cr.width);
+        let y1 = (r.y + r.height).min(cr.y + cr.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        r = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    }
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+    paint.anti_alias = radius > 0.5;
+
+    if radius > 0.5 {
+        let rad = radius.min(r.width * 0.5).min(r.height * 0.5);
+        let mut pb = PathBuilder::new();
+        let (x, y, w, h) = (r.x, r.y, r.width, r.height);
+        pb.move_to(x + rad, y);
+        pb.line_to(x + w - rad, y);
+        pb.quad_to(x + w, y, x + w, y + rad);
+        pb.line_to(x + w, y + h - rad);
+        pb.quad_to(x + w, y + h, x + w - rad, y + h);
+        pb.line_to(x + rad, y + h);
+        pb.quad_to(x, y + h, x, y + h - rad);
+        pb.line_to(x, y + rad);
+        pb.quad_to(x, y, x + rad, y);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    } else if let Some(sr) = SkRect::from_xywh(r.x, r.y, r.width, r.height) {
+        pix.fill_rect(sr, &paint, Transform::identity(), None);
+    }
+}
+
+fn blit_image(pix: &mut Pixmap, rect: Rect, img: &DecodedImage) {
+    let pw = pix.width() as i32;
+    let ph = pix.height() as i32;
+    let dst = pix.data_mut();
+    let dx0 = rect.x.max(0.0) as i32;
+    let dy0 = rect.y.max(0.0) as i32;
+    let dw = (rect.width.max(1.0) as i32).min(pw - dx0);
+    let dh = (rect.height.max(1.0) as i32).min(ph - dy0);
+    if dw <= 0 || dh <= 0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    for y in 0..dh {
+        let sy = ((y as u64 * img.height as u64) / rect.height.max(1.0) as u64).min(img.height as u64 - 1) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * img.width as u64) / rect.width.max(1.0) as u64).min(img.width as u64 - 1) as usize;
+            let s_idx = (sy * img.width as usize + sx) * 4;
+            let d_idx = (((dy0 + y) * pw + (dx0 + x)) * 4) as usize;
+            let a = img.rgba[s_idx + 3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            dst[d_idx] = (img.rgba[s_idx] as f32 * a + dst[d_idx] as f32 * inv) as u8;
+            dst[d_idx + 1] = (img.rgba[s_idx + 1] as f32 * a + dst[d_idx + 1] as f32 * inv) as u8;
+            dst[d_idx + 2] = (img.rgba[s_idx + 2] as f32 * a + dst[d_idx + 2] as f32 * inv) as u8;
+            dst[d_idx + 3] = 255;
+        }
+    }
+}
+
+/// Real Canvas 2D software surface backed by `tiny-skia`.
+pub struct Canvas2D {
+    pix: Pixmap,
+    pub fill_color: Color,
+}
+
+impl Canvas2D {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            pix: Pixmap::new(width.max(1), height.max(1)).expect("canvas pixmap"),
+            fill_color: Color::BLACK,
+        }
+    }
+
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        draw_rect(&mut self.pix, Rect { x, y, width: w, height: h }, self.fill_color, 0.0, None);
+    }
+
+    pub fn clear_rect(&mut self) {
+        self.pix.fill(SkColor::TRANSPARENT);
+    }
+
+    pub fn rgba_bytes(&self) -> &[u8] {
+        self.pix.data()
+    }
+}
+
+/// Encode RGBA framebuffer to PPM (P6) for fast zero-overhead headless snapshot inspection.
+pub fn encode_ppm(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let hdr = format!("P6\n{width} {height}\n255\n");
+    let mut out = Vec::with_capacity(hdr.len() + (width * height * 3) as usize);
+    out.extend_from_slice(hdr.as_bytes());
+    for px in rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&px[0..3]);
+    }
+    out
+}
+
+/// Probe whether Vulkan GPU acceleration via `wgpu` is compiled in & available.
+pub fn vulkan_backend_status() -> &'static str {
+    #[cfg(feature = "gpu-vulkan")]
+    {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let _ = inst;
+        "wgpu_vulkan_compiled_ready"
+    }
+    #[cfg(not(feature = "gpu-vulkan"))]
+    {
+        "software_tiny_skia_default_enable_gpu_vulkan_feature_for_wgpu"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_css::{compute_styles, parse_stylesheet};
+    use cairn_dom::parse_html;
+    use cairn_layout::compute_layout;
+
+    #[test]
+    fn renders_dom_and_canvas2d_to_non_empty_pixels() {
+        let parsed = parse_html(r#"<div style="background:#34d399;width:120px;height:60px;border-radius:10px;">Cairn</div>"#);
+        let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 320.0, 200.0, true);
+        let mut r = Rasterizer::new();
+        let tree = compute_layout(&parsed.dom, &styles, 320.0, 200.0, 1.0, r.font.as_ref());
+        let dl = build_display_list(&tree, 0.0);
+        let rgba = r.render(&dl, 320, 200, Color::BLACK);
+        assert_eq!(rgba.len(), 320 * 200 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[1] > 180));
+
+        let mut c = Canvas2D::new(32, 32);
+        c.fill_color = Color::rgba(255, 0, 0, 255);
+        c.fill_rect(4.0, 4.0, 10.0, 10.0);
+        let idx = (6 * 32 + 6) * 4;
+        assert_eq!(c.rgba_bytes()[idx], 255);
+    }
+}

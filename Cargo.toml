@@ -1,25 +1,84 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/cairn-dom",
+    "crates/cairn-css",
+    "crates/cairn-layout",
+    "crates/cairn-net",
+    "crates/cairn-js",
+    "crates/cairn-gfx",
+    "crates/cairn-media",
+    "crates/cairn-compat",
+    "crates/cairn-engine",
+    "crates/cairn-android",
+]
+
+[workspace.package]
+version = "0.9.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "0b81cdf", features = ["rustls-tls"] }
+cairn-dom = { path = "crates/cairn-dom" }
+cairn-css = { path = "crates/cairn-css" }
+cairn-layout = { path = "crates/cairn-layout" }
+cairn-net = { path = "crates/cairn-net" }
+cairn-js = { path = "crates/cairn-js" }
+cairn-gfx = { path = "crates/cairn-gfx" }
+cairn-media = { path = "crates/cairn-media" }
+cairn-compat = { path = "crates/cairn-compat" }
+cairn-engine = { path = "crates/cairn-engine" }
+
+# Pure-Rust rendering, layout, JS, TLS, compression & image crates (zero WebView/Blink/Gecko/WebKit/Servo).
+boa_engine = "0.22.0"
+taffy = "0.17.0"
+tiny-skia = "0.12.0"
+fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
+brotli-decompressor = "6.4.2"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1.0.12"
+rustls-pki-types = "1.16.0"
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "wgsl"] }
+android-activity = { version = "0.6.2", features = ["native-activity"] }
+ndk = { version = "0.9.0", features = ["api-level-26", "nativewindow"] }
+
 [package]
 name = "cairn-browser"
-version = "0.8.0"
-edition = "2024"
-description = "Minimal one-handed pure dark/light Rust beta browser powered by Cairn Search v0.6.0 (multi-source relevance-reranked search), visual tab preview switcher, glitch-free full-screen search overlay, 120 FPS fluid animations, Downloads manager, YouTube/global ad & cookie shield, loop-free SPA back navigation, and fullscreen Game Mode"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+description = "Cairn Browser — independent pure-Rust web rendering engine, Cairn Search v0.6.0, tabs, bookmarks, downloads, 23-source adblocker, pure dark/light OLED UI, and Game Mode (zero WebView/Wry/GTK/Java/JNI)"
+license.workspace = true
+
+[lib]
+name = "cairn_browser"
+path = "src/lib.rs"
 
 [[bin]]
 name = "cairn-browser"
 path = "src/main.rs"
 
+[features]
+default = []
+gpu-vulkan = ["cairn-engine/gpu-vulkan", "cairn-gfx/gpu-vulkan"]
+
 [dependencies]
-# Self-improving pure-Rust search engine built in this project (with built-in post-quantum rustls TLS)
-cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "0b81cdf", features = ["rustls-tls"] }
+cairn-search.workspace = true
+cairn-dom.workspace = true
+cairn-css.workspace = true
+cairn-layout.workspace = true
+cairn-net.workspace = true
+cairn-js.workspace = true
+cairn-gfx.workspace = true
+cairn-media.workspace = true
+cairn-compat.workspace = true
+cairn-engine.workspace = true
 
-# Native OS window + WebView stack (WebKit2GTK on Linux, WebView2 on Windows, WKWebView on macOS)
-tao = "0.38.0"
-wry = "0.58.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19.0"
-webkit2gtk = "3.1.0"
+[dev-dependencies]
+flate2.workspace = true
 
 [profile.release]
 lto = "thin"
