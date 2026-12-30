@@ -834,19 +834,16 @@ fn run_browser() -> Result<(), String> {
                                     browser_state.push_recent_search(&q);
                                     if is_local_cairn {
                                         browser_state.active_mut().navigate(HOME_URL.to_string(), Some(title));
-                                        let (resp_json, needs_live) = {
+                                        let (resp_json, needs_live, resp_qid) = {
                                             let mut eng = search_engine.lock().unwrap_or_else(|e| e.into_inner());
                                             let resp = eng.search(&stripped_q, 16, true);
-                                            let q_word_count = stripped_q.split_whitespace().count().max(1);
-                                            let has_full_local = resp.hits.iter().any(|h| h.matched_terms >= q_word_count);
+                                            let nl = resp.needs_live;
+                                            let qid = resp.query_id;
                                             let mut payload = CairnEngine::search_response_json(&resp, true);
-                                            let nl = !stripped_q.is_empty()
-                                                && resp.instant_answer.is_none()
-                                                && (resp.hits.len() < 8 || !has_full_local);
                                             payload.insert("searching_live", Json::Bool(nl));
                                             payload.insert("seq", Json::Number(seq as f64));
                                             payload.insert("from_bg", Json::Bool(false));
-                                            (payload.to_json_string(), nl)
+                                            (payload.to_json_string(), nl, qid)
                                         };
                                         let js = format!("window.__CAIRN_SEARCH_RESULTS__ && window.__CAIRN_SEARCH_RESULTS__({resp_json});");
                                         let _ = shell_webview.evaluate_script(&js);
@@ -856,22 +853,30 @@ fn run_browser() -> Result<(), String> {
                                             let q_bg = stripped_q.clone();
                                             let seq_guard = Arc::clone(&live_search_seq);
                                             thread::spawn(move || {
-                                                if seq_guard.load(Ordering::Relaxed) != seq {
+                                                if seq_guard.load(Ordering::Acquire) != seq {
                                                     return;
                                                 }
                                                 let live_hits = cairn_search::live_keyword_search(&q_bg, 16);
+                                                if seq_guard.load(Ordering::Acquire) != seq {
+                                                    return;
+                                                }
                                                 let updated = {
-                                                    // Durably appended as UpsertDoc WAL records (auto-compacts at 4 MB).
+                                                    // Store strictly in query-keyed live cache; NEVER pollute main BM25F index.
                                                     let mut eng = se.lock().unwrap_or_else(|e| e.into_inner());
-                                                    let _ = eng.ingest_live_results(&live_hits);
-                                                    let resp = eng.search(&q_bg, 16, true);
+                                                    let resp = eng.apply_live_results_for_query(
+                                                        Some(resp_qid),
+                                                        &q_bg,
+                                                        &live_hits,
+                                                        16,
+                                                        true,
+                                                    );
                                                     let mut payload = CairnEngine::search_response_json(&resp, true);
                                                     payload.insert("searching_live", Json::Bool(false));
                                                     payload.insert("seq", Json::Number(seq as f64));
                                                     payload.insert("from_bg", Json::Bool(true));
                                                     payload.to_json_string()
                                                 };
-                                                if seq_guard.load(Ordering::Relaxed) == seq {
+                                                if seq_guard.load(Ordering::Acquire) == seq {
                                                     let _ = px.send_event(UserEvent::LiveSearchDone(seq, updated));
                                                 }
                                             });

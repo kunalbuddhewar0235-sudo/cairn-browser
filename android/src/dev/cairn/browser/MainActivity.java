@@ -540,6 +540,9 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             final String resJson = nativeLiveSearch(q, seq);
+                            if (resJson == null || resJson.isEmpty()) {
+                                return;
+                            }
                             runOnUiThread(() -> {
                                 if (seq > 0 && latestSearchSeq.get() != seq) {
                                     return;

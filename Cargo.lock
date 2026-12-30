@@ -118,7 +118,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cairn-browser"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "cairn-search",
  "gtk",
@@ -129,8 +129,8 @@ dependencies = [
 
 [[package]]
 name = "cairn-search"
-version = "0.5.0"
-source = "git+https://github.com/kunalbuddhewar0235-sudo/cairn-search.git?rev=f3a0e66#f3a0e66c7dff466f0b8b8efb2d13137c1df61e03"
+version = "0.7.0"
+source = "git+https://github.com/kunalbuddhewar0235-sudo/cairn-search.git?rev=4500164#45001645fc4a90264819e7c57004ca9952edf905"
 dependencies = [
  "rustls",
  "rustls-pki-types",

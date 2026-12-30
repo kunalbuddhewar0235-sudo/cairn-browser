@@ -29,6 +29,7 @@ mod shield;
 mod state;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -63,6 +64,8 @@ struct AppCore {
     downloads: DownloadManagerState,
     adblock: AdBlockEngine,
     search_engine: CairnEngine,
+    active_search_seq: u64,
+    active_search_qid: u64,
     tab_drawer_open: bool,
     omni_focus: bool,
     suggest_open: bool,
@@ -75,6 +78,7 @@ struct AppCore {
 }
 
 static CORE: OnceLock<Mutex<AppCore>> = OnceLock::new();
+static LIVE_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn atomic_write_file(path: &Path, content: &str, ext: &str) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -118,6 +122,8 @@ impl AppCore {
             downloads,
             adblock,
             search_engine,
+            active_search_seq: 0,
+            active_search_qid: 0,
             tab_drawer_open: false,
             omni_focus: false,
             suggest_open: false,
@@ -349,17 +355,15 @@ impl AppCore {
                         self.browser_state.push_recent_search(&q);
                         self.prefs_dirty = true;
                         if is_cairn {
+                            LIVE_SEARCH_SEQ.store(seq, Ordering::Release);
                             self.browser_state
                                 .active_mut()
                                 .navigate(HOME_URL.to_string(), Some(title));
                             let resp = self.search_engine.search(&stripped_q, 16, true);
-                            let q_word_count = stripped_q.split_whitespace().count().max(1);
-                            let has_full_local =
-                                resp.hits.iter().any(|h| h.matched_terms >= q_word_count);
+                            let needs_live = resp.needs_live;
+                            self.active_search_seq = seq;
+                            self.active_search_qid = resp.query_id;
                             let mut payload = CairnEngine::search_response_json(&resp, true);
-                            let needs_live = !stripped_q.is_empty()
-                                && resp.instant_answer.is_none()
-                                && (resp.hits.len() < 8 || !has_full_local);
                             payload.insert("searching_live", Json::Bool(needs_live));
                             payload.insert("seq", Json::Number(seq as f64));
                             payload.insert("from_bg", Json::Bool(false));
@@ -410,6 +414,9 @@ impl AppCore {
                         self.browser_state.strip_tracking,
                     ) {
                         Ok((safe_url, warn)) => {
+                            LIVE_SEARCH_SEQ.fetch_add(1, Ordering::Release);
+                            self.active_search_seq = 0;
+                            self.active_search_qid = 0;
                             if let Some(w) = warn {
                                 ops.push(Self::warn_action(w));
                             }
@@ -1321,20 +1328,36 @@ pub extern "C" fn Java_dev_cairn_browser_MainActivity_nativeLiveSearch(
     seq: jlong,
 ) -> jstring {
     let q = jstr(&mut env, query);
+    let seq_u64 = seq.max(0) as u64;
+    if seq_u64 > 0 && LIVE_SEARCH_SEQ.load(Ordering::Acquire) != seq_u64 {
+        return to_jstring(&env, "");
+    }
     // Perform network I/O outside CORE mutex so the 120 Hz UI thread never blocks!
     let live_hits = cairn_search::live_keyword_search(&q, 16);
-    let seq_num = seq.max(0) as f64;
+    if seq_u64 > 0 && LIVE_SEARCH_SEQ.load(Ordering::Acquire) != seq_u64 {
+        return to_jstring(&env, "");
+    }
+    let seq_num = seq_u64 as f64;
     let json = with_core(|c| {
-        // UpsertDoc records append durably to the companion WAL (auto-compacts at 4 MB).
-        let _ = c.search_engine.ingest_live_results(&live_hits);
-        let resp = c.search_engine.search(&q, 16, true);
+        if seq_u64 > 0 && c.active_search_seq != seq_u64 {
+            return String::new();
+        }
+        // Store strictly in query-keyed live cache; never pollute the permanent BM25F index.
+        let qid = if c.active_search_qid > 0 {
+            Some(c.active_search_qid)
+        } else {
+            None
+        };
+        let resp = c
+            .search_engine
+            .apply_live_results_for_query(qid, &q, &live_hits, 16, true);
         let mut payload = CairnEngine::search_response_json(&resp, true);
         payload.insert("searching_live", Json::Bool(false));
         payload.insert("seq", Json::Number(seq_num));
         payload.insert("from_bg", Json::Bool(true));
         payload.to_json_string()
     })
-    .unwrap_or_else(|| format!("{{\"hits\":[],\"searching_live\":false,\"seq\":{},\"from_bg\":true}}", seq.max(0)));
+    .unwrap_or_default();
     to_jstring(&env, &json)
 }
 

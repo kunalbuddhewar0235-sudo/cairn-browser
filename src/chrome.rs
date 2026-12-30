@@ -1540,9 +1540,17 @@ const SHELL_TEMPLATE: &str = r##"<!doctype html>
     if (!res) return;
     const rSeq = Number(res.seq || 0);
     if (rSeq > 0 && activeSearchSeq > 0 && rSeq < activeSearchSeq) return;
-    if (res.from_bg && (app.compact_dock || app.game_mode || !app.last_results)) return;
+    if (res.from_bg) {
+      if (app.compact_dock || app.game_mode || !app.last_results) return;
+      if (rSeq > 0 && activeSearchSeq > 0 && rSeq !== activeSearchSeq) return;
+      if (res.query_key && app.last_results.query_key && res.query_key !== app.last_results.query_key) return;
+      const curQ = String(app.last_results.query || "").trim().toLowerCase();
+      const newQ = String(res.query || "").trim().toLowerCase();
+      if (curQ && newQ && curQ !== newQ) return;
+    }
     if (rSeq > 0 && !res.from_bg) activeSearchSeq = Math.max(activeSearchSeq, rSeq);
 
+    // Always replace results cleanly — never append to prior query results.
     app.last_results = res;
     app.searching_live = !!res.searching_live;
     app.last_search_ts = performance.now();
