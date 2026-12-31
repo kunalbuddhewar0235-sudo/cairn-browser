@@ -47,9 +47,14 @@ fn js_webgl_glsl_vm_webgpu_and_clearkey_eme_work_end_to_end() {
                     enc.copyBufferToBuffer(b1, 0, b2, 0, 4);
                     d.queue.submit([enc.finish()]);
                     const out = new Uint8Array(b2.getMappedRange());
-                    const sm = d.createShaderModule({ code: '@compute fn main() {}' });
+                    const sm = d.createShaderModule({ code: '@compute @workgroup_size(1) fn main() {}' });
+                    const bad = d.createShaderModule({ code: '@compute @workgroup_size(1) fn main() { let x: u32 = true; }' });
+                    const gpuCtx = c.getContext('webgpu');
+                    gpuCtx.configure({ device: d });
                     return sm.compilationInfo().then(function(ci) {
-                        console.log('GPU_COPY=' + out[2] + ' WGSL_ERRS=' + ci.messages.length + ' FB=' + a.isFallbackAdapter);
+                        return bad.compilationInfo().then(function(bci) {
+                            console.log('GPU_COPY=' + out[2] + ' WGSL_ERRS=' + ci.messages.length + ' BAD_ERRS=' + bci.messages.length + ' HAS_TEX=' + Boolean(gpuCtx.getCurrentTexture()));
+                        });
                     });
                 });
             });
@@ -78,8 +83,10 @@ fn js_webgl_glsl_vm_webgpu_and_clearkey_eme_work_end_to_end() {
         "WebGPU buffer copy failed: {logs}"
     );
     assert!(
-        logs.contains("WGSL_ERRS=0"),
-        "WGSL validation failed: {logs}"
+        logs.contains("WGSL_ERRS=0")
+            && logs.contains("BAD_ERRS=1")
+            && logs.contains("HAS_TEX=true"),
+        "real naga WGSL validation / webgpu canvas failed: {logs}"
     );
     assert!(
         logs.contains("EME_CK=org.w3.clearkey"),

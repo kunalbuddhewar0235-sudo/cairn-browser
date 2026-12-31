@@ -28,6 +28,7 @@ use cairn_css::parse_color;
 use cairn_dom::{DomDocument, DomEvent, EventRegistry, NodeId, parse_html_fragment};
 use cairn_gfx::Canvas2D;
 use cairn_gfx::webgl::WebGlContext;
+use cairn_gfx::webgpu::WebGpuDevice;
 use cairn_net::{BrowserNetworkClient, NetworkRequest};
 use modules::CairnModuleLoader;
 
@@ -57,6 +58,9 @@ pub struct HostState {
     pub dom_dirty: bool,
     pub canvases: HashMap<usize, Canvas2D>,
     pub gl_contexts: HashMap<usize, WebGlContext>,
+    pub gpu_devices: HashMap<u32, WebGpuDevice>,
+    pub next_gpu_device_id: u32,
+    pub gpu_canvas_map: HashMap<usize, (u32, u32)>,
     pub offscreen_canvases: HashMap<usize, Canvas2D>,
     pub next_offscreen_id: usize,
     pub network: Option<BrowserNetworkClient>,
@@ -86,6 +90,9 @@ impl HostState {
             dom_dirty: false,
             canvases: HashMap::new(),
             gl_contexts: HashMap::new(),
+            gpu_devices: HashMap::new(),
+            next_gpu_device_id: 1,
+            gpu_canvas_map: HashMap::new(),
             offscreen_canvases: HashMap::new(),
             next_offscreen_id: 1,
             network: None,
@@ -873,6 +880,9 @@ const WEB_API_BOOTSTRAP: &str = r#"
     }
     if (k === 'webgl2') {
       return g.__cairn_make_webgl(this.__id, true);
+    }
+    if (k === 'webgpu') {
+      return g.__cairn_make_webgpu_ctx ? g.__cairn_make_webgpu_ctx(this.__id) : null;
     }
     return null;
   };

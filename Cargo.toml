@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -43,12 +43,14 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 webpki-roots = "1.0.12"
 rustls-pki-types = "1.16.0"
 wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "wgsl"] }
+naga = { version = "31.0.1", default-features = false, features = ["wgsl-in"] }
 wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "stable"] }
 symphonia = { version = "0.6.1", default-features = false, features = ["all-meta", "aac", "adpcm", "alac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 filmcraft-vp8 = "0.9.0"
 filmcraft-vp9 = { version = "0.9.0", default-features = false }
 filmcraft-av1 = { version = "0.9.0", default-features = false }
 rusty_h264-decoder = { version = "1.0.0", default-features = false, features = ["std"] }
+rusty_h264-encoder = { version = "1.0.0", default-features = false, features = ["std"] }
 aes = "0.9.4"
 ctr = "0.10.1"
 winit = "0.30.13"

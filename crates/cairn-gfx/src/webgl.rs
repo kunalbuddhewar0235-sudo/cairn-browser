@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use crate::glsl::{self, CompiledShader, GlslType, ShaderEnv, ShaderStage, Value};
+use crate::glsl::{self, CompiledShader, GlTexture, GlslType, ShaderEnv, ShaderStage, Value};
 
 pub const GL_POINTS: u32 = 0x0000;
 pub const GL_LINES: u32 = 0x0001;
@@ -82,6 +82,9 @@ pub struct WebGlContext {
     buffers: HashMap<u32, Vec<u8>>,
     bound_array_buf: u32,
     bound_elem_buf: u32,
+    textures: HashMap<u32, GlTexture>,
+    tex_units: [u32; 8],
+    active_tex_unit: usize,
     shaders: HashMap<u32, GlShader>,
     programs: HashMap<u32, GlProgram>,
     active_program: u32,
@@ -107,11 +110,58 @@ impl WebGlContext {
             buffers: HashMap::new(),
             bound_array_buf: 0,
             bound_elem_buf: 0,
+            textures: HashMap::new(),
+            tex_units: [0; 8],
+            active_tex_unit: 0,
             shaders: HashMap::new(),
             programs: HashMap::new(),
             active_program: 0,
             attribs: HashMap::new(),
             uniform_names: HashMap::new(),
+        }
+    }
+
+    pub fn create_texture(&mut self) -> u32 {
+        let id = self.alloc_id();
+        self.textures.insert(
+            id,
+            GlTexture {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+                linear: false,
+                repeat: false,
+            },
+        );
+        id
+    }
+
+    pub fn active_texture(&mut self, unit_enum: u32) {
+        let idx = unit_enum.saturating_sub(0x84C0) as usize;
+        self.active_tex_unit = idx.min(7);
+    }
+
+    pub fn bind_texture(&mut self, id: u32) {
+        self.tex_units[self.active_tex_unit] = id;
+    }
+
+    pub fn tex_image_2d_rgba(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
+        let tid = self.tex_units[self.active_tex_unit];
+        if let Some(t) = self.textures.get_mut(&tid) {
+            t.width = width.clamp(1, 1024);
+            t.height = height.clamp(1, 1024);
+            t.rgba = rgba;
+        }
+    }
+
+    pub fn tex_parameteri(&mut self, pname: u32, param: u32) {
+        let tid = self.tex_units[self.active_tex_unit];
+        if let Some(t) = self.textures.get_mut(&tid) {
+            if matches!(pname, 0x2800 | 0x2801) {
+                t.linear = matches!(param, 0x2601 | 0x2703 | 0x2701);
+            } else if matches!(pname, 0x2802 | 0x2803) {
+                t.repeat = param == 0x2901;
+            }
         }
     }
 
@@ -470,6 +520,29 @@ impl WebGlContext {
         let keys: Vec<String> = fs.inputs.iter().map(|d| d.name.clone()).collect();
         let mut interp = HashMap::with_capacity(keys.len());
 
+        // Exact screen-space barycentric derivatives for dFdx / dFdy / fwidth.
+        let dw0_dx = (v1.sy - v2.sy) * inv_area;
+        let dw1_dx = (v2.sy - v0.sy) * inv_area;
+        let dw2_dx = -(dw0_dx + dw1_dx);
+        let dw0_dy = (v2.sx - v1.sx) * inv_area;
+        let dw1_dy = (v0.sx - v2.sx) * inv_area;
+        let dw2_dy = -(dw0_dy + dw1_dy);
+        fenv.d_dx.clear();
+        fenv.d_dy.clear();
+        for k in &keys {
+            let a = v0.varyings.get(k).copied().unwrap_or([0.0; 4]);
+            let b = v1.varyings.get(k).copied().unwrap_or([0.0; 4]);
+            let c = v2.varyings.get(k).copied().unwrap_or([0.0; 4]);
+            let mut dx = [0.0f32; 4];
+            let mut dy = [0.0f32; 4];
+            for i in 0..4 {
+                dx[i] = dw0_dx * a[i] + dw1_dx * b[i] + dw2_dx * c[i];
+                dy[i] = dw0_dy * a[i] + dw1_dy * b[i] + dw2_dy * c[i];
+            }
+            fenv.d_dx.insert(k.clone(), dx);
+            fenv.d_dy.insert(k.clone(), dy);
+        }
+
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
             for x in min_x..=max_x {
@@ -613,6 +686,19 @@ impl WebGlContext {
 
         // Execute fragment shader per rasterized pixel in the pure-Rust GLSL VM.
         let mut fenv = ShaderEnv::new(uniforms);
+        for &tid in &self.tex_units {
+            if let Some(t) = self.textures.get(&tid) {
+                fenv.textures.push(t.clone());
+            } else {
+                fenv.textures.push(GlTexture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                    linear: false,
+                    repeat: false,
+                });
+            }
+        }
         match mode {
             GL_POINTS => {
                 for v in &verts {

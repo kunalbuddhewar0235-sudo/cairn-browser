@@ -13,3 +13,7 @@ filmcraft-av1.workspace = true
 rusty_h264-decoder.workspace = true
 aes.workspace = true
 ctr.workspace = true
+
+[dev-dependencies]
+rusty_h264-encoder.workspace = true
+rusty_h264-common = { version = "1.0.0", default-features = false, features = ["std"] }

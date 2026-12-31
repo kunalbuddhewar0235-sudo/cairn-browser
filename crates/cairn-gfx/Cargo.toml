@@ -16,4 +16,5 @@ cairn-layout.workspace = true
 tiny-skia.workspace = true
 fontdue.workspace = true
 image.workspace = true
+naga.workspace = true
 wgpu = { workspace = true, optional = true }

@@ -220,4 +220,41 @@ mod tests {
         let h264 = decode_h264_annex_b(b"\x00\x00\x00\x01\x67bad");
         assert!(h264.is_err() || h264.unwrap().is_empty());
     }
+
+    #[test]
+    fn decodes_real_multiframe_h264_annex_b_stream() {
+        use rusty_h264_common::YuvFrame;
+        use rusty_h264_encoder::{Encoder, EncoderConfig};
+
+        let (w, h) = (32usize, 32usize);
+        let cfg = EncoderConfig::baseline(w, h);
+        let mut enc = Encoder::new(cfg).expect("create h264 encoder");
+        let mut annex_b = Vec::new();
+        // 3 frames: dark-emerald, bright-emerald, mid-emerald (exercises IDR + P-frames).
+        for y_val in [60u8, 180u8, 120u8] {
+            let f = YuvFrame {
+                width: w,
+                height: h,
+                y: vec![y_val; w * h],
+                u: vec![110u8; (w / 2) * (h / 2)],
+                v: vec![90u8; (w / 2) * (h / 2)],
+            };
+            annex_b.extend_from_slice(&enc.encode(&f));
+        }
+        annex_b.extend_from_slice(&enc.flush());
+        let decoded = decode_h264_annex_b(&annex_b).expect("decode real h264 stream");
+        assert_eq!(decoded.len(), 3, "expected 3 decoded frames");
+        for (idx, target_y) in [60i32, 180, 120].iter().enumerate() {
+            assert_eq!(decoded[idx].width, 32);
+            assert_eq!(decoded[idx].height, 32);
+            // U=110, V=90 -> green channel closely tracks Y (BT.601)
+            let mid = (16 * 32 + 16) * 4;
+            let g = decoded[idx].rgba[mid + 1] as i32;
+            assert!(
+                (g - (*target_y + 33)).abs() < 25,
+                "frame {idx}: expected green near {}, got {g}",
+                target_y + 33
+            );
+        }
+    }
 }

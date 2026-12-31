@@ -172,11 +172,11 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "webgl_1_2",
-            "implemented_glsl_es_vm_vertex_fragment_discard_varyings_depth",
+            "implemented_glsl_es_vm_structs_sampler2d_dfdx_dfdy_varyings_discard_depth",
         ),
         (
             "webgpu_api",
-            "navigator_gpu_wgpu_vulkan_and_honest_software_fallback_adapter",
+            "implemented_naga_wgsl_validator_wgpu_vulkan_compute_render_and_software_fallback",
         ),
         (
             "desktop_gui",

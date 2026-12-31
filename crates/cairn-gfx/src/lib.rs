@@ -9,6 +9,7 @@ pub mod glsl;
 #[cfg(feature = "gpu-vulkan")]
 pub mod vulkan;
 pub mod webgl;
+pub mod webgpu;
 
 use std::collections::HashMap;
 use std::path::Path;

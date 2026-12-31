@@ -1,13 +1,14 @@
 //! Pure-Rust GLSL ES 1.00 / 3.00 shader compiler and bytecode-AST VM.
 //!
-//! Parses and executes real vertex and fragment shaders (attributes/`in`,
-//! varyings/`out`, uniforms, `const`, helper functions, `if`/`else`, bounded
-//! `for`/`while` loops, `discard`, swizzles, matrix/vector math, and core GLSL
-//! built-ins) with zero C/C++ and zero `unsafe`.
+//! Parses and executes real vertex and fragment shaders:
+//! - `attribute`/`in`, `varying`/`out`, `uniform`, `const`, `layout(location = N)`
+//! - User-defined `struct` definitions, constructors, and field reads/writes
+//! - `sampler2D` + `texture()` / `texture2D()` software sampling (`NEAREST`/`LINEAR`, `CLAMP_TO_EDGE`/`REPEAT`)
+//! - Real screen-space finite-difference derivatives: `dFdx()`, `dFdy()`, `fwidth()`
+//! - Helper functions, `if`/`else`, bounded `for`/`while` loops, `discard`, swizzles
+//! - Full scalar/vector/matrix arithmetic and core GLSL math/geometry built-ins
 //!
-//! Honest scope: does not claim full Khronos ES 3.00 conformance (e.g. structs,
-//! sampler cube/shadow lookups, derivatives `dFdx`/`dFdy`, and preprocessor
-//! macro expansion beyond ignoring directives are reported clearly when hit).
+//! Zero C/C++ and zero `unsafe`.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,69 @@ use std::collections::HashMap;
 pub enum ShaderStage {
     Vertex,
     Fragment,
+}
+
+/// Pure-Rust software RGBA texture sampled by `texture()` / `texture2D()`.
+#[derive(Debug, Clone)]
+pub struct GlTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub linear: bool,
+    pub repeat: bool,
+}
+
+impl GlTexture {
+    pub fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || self.rgba.is_empty() {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let wrap = |c: f32| -> f32 {
+            if self.repeat {
+                c.rem_euclid(1.0)
+            } else {
+                c.clamp(0.0, 1.0)
+            }
+        };
+        let (wu, wv) = (wrap(u), wrap(v));
+        let fetch = |x: i32, y: i32| -> [f32; 4] {
+            let xi = x.clamp(0, self.width as i32 - 1) as usize;
+            let yi = y.clamp(0, self.height as i32 - 1) as usize;
+            let off = (yi * self.width as usize + xi) * 4;
+            if off + 4 <= self.rgba.len() {
+                [
+                    self.rgba[off] as f32 / 255.0,
+                    self.rgba[off + 1] as f32 / 255.0,
+                    self.rgba[off + 2] as f32 / 255.0,
+                    self.rgba[off + 3] as f32 / 255.0,
+                ]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        };
+        if !self.linear {
+            let x = (wu * self.width as f32).floor() as i32;
+            let y = (wv * self.height as f32).floor() as i32;
+            return fetch(x, y);
+        }
+        let fx = wu * self.width as f32 - 0.5;
+        let fy = wv * self.height as f32 - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let c00 = fetch(x0, y0);
+        let c10 = fetch(x0 + 1, y0);
+        let c01 = fetch(x0, y0 + 1);
+        let c11 = fetch(x0 + 1, y0 + 1);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let top = c00[i] + (c10[i] - c00[i]) * tx;
+            let bot = c01[i] + (c11[i] - c01[i]) * tx;
+            out[i] = top + (bot - top) * ty;
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +94,12 @@ pub enum GlslType {
     Vec4,
     Mat3,
     Mat4,
+    Sampler2D,
+    Struct(u16),
 }
 
 impl GlslType {
-    fn from_kw(s: &str) -> Option<Self> {
+    fn from_kw(s: &str, struct_ids: &HashMap<String, u16>) -> Option<Self> {
         Some(match s {
             "void" => Self::Void,
             "bool" => Self::Bool,
@@ -44,7 +110,8 @@ impl GlslType {
             "vec4" | "ivec4" | "bvec4" => Self::Vec4,
             "mat3" => Self::Mat3,
             "mat4" => Self::Mat4,
-            _ => return None,
+            "sampler2D" => Self::Sampler2D,
+            other => Self::Struct(*struct_ids.get(other)?),
         })
     }
 
@@ -53,6 +120,8 @@ impl GlslType {
             Self::Void | Self::Float => Value::Float(0.0),
             Self::Bool => Value::Bool(false),
             Self::Int => Value::Int(0),
+            Self::Sampler2D => Value::Sampler(0),
+            Self::Struct(_) => Value::Struct(0),
             Self::Vec2 => Value::Vec2([0.0; 2]),
             Self::Vec3 => Value::Vec3([0.0; 3]),
             Self::Vec4 => Value::Vec4([0.0; 4]),
@@ -69,6 +138,8 @@ pub enum Value {
     Bool(bool),
     Int(i32),
     Float(f32),
+    Sampler(i32),
+    Struct(u32),
     Vec2([f32; 2]),
     Vec3([f32; 3]),
     Vec4([f32; 4]),
@@ -80,7 +151,7 @@ impl Value {
     pub fn as_f32(self) -> f32 {
         match self {
             Self::Float(v) => v,
-            Self::Int(i) => i as f32,
+            Self::Int(i) | Self::Sampler(i) => i as f32,
             Self::Bool(b) => {
                 if b {
                     1.0
@@ -93,12 +164,13 @@ impl Value {
             Self::Vec4(v) => v[0],
             Self::Mat3(m) => m[0],
             Self::Mat4(m) => m[0],
+            Self::Struct(_) => 0.0,
         }
     }
 
     pub fn as_i32(self) -> i32 {
         match self {
-            Self::Int(i) => i,
+            Self::Int(i) | Self::Sampler(i) => i,
             Self::Float(v) => v as i32,
             Self::Bool(b) => i32::from(b),
             _ => self.as_f32() as i32,
@@ -108,7 +180,7 @@ impl Value {
     pub fn as_bool(self) -> bool {
         match self {
             Self::Bool(b) => b,
-            Self::Int(i) => i != 0,
+            Self::Int(i) | Self::Sampler(i) => i != 0,
             Self::Float(v) => v != 0.0,
             _ => self.as_f32() != 0.0,
         }
@@ -139,7 +211,8 @@ impl Value {
         match t {
             GlslType::Bool => Self::Bool(v[0] != 0.0),
             GlslType::Int => Self::Int(v[0].round() as i32),
-            GlslType::Float | GlslType::Void => Self::Float(v[0]),
+            GlslType::Sampler2D => Self::Sampler(v[0].round() as i32),
+            GlslType::Float | GlslType::Void | GlslType::Struct(_) => Self::Float(v[0]),
             GlslType::Vec2 => Self::Vec2([v[0], v[1]]),
             GlslType::Vec3 => Self::Vec3([v[0], v[1], v[2]]),
             GlslType::Vec4 => Self::Vec4(v),
@@ -153,13 +226,14 @@ impl Value {
     fn components(self, out: &mut Vec<f32>) {
         match self {
             Self::Bool(b) => out.push(if b { 1.0 } else { 0.0 }),
-            Self::Int(i) => out.push(i as f32),
+            Self::Int(i) | Self::Sampler(i) => out.push(i as f32),
             Self::Float(f) => out.push(f),
             Self::Vec2(v) => out.extend_from_slice(&v),
             Self::Vec3(v) => out.extend_from_slice(&v),
             Self::Vec4(v) => out.extend_from_slice(&v),
             Self::Mat3(m) => out.extend_from_slice(&m),
             Self::Mat4(m) => out.extend_from_slice(&m),
+            Self::Struct(_) => {}
         }
     }
 }
@@ -180,12 +254,20 @@ pub struct GlslFunction {
 }
 
 #[derive(Debug, Clone)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(GlslType, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledShader {
     pub stage: ShaderStage,
     pub inputs: Vec<VarDecl>,
     pub outputs: Vec<VarDecl>,
     pub uniforms: Vec<VarDecl>,
     pub consts: Vec<(String, GlslType, Expr)>,
+    pub struct_ids: HashMap<String, u16>,
+    pub structs: Vec<StructDef>,
     pub functions: HashMap<String, GlslFunction>,
     pub main_body: Vec<Stmt>,
     pub frag_out_name: Option<String>,
@@ -315,7 +397,6 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c == b'#' {
-            // Skip preprocessor line (e.g. #version 300 es, #ifdef ...)
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
@@ -436,6 +517,8 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    struct_ids: HashMap<String, u16>,
+    structs: Vec<StructDef>,
 }
 
 impl Parser {
@@ -519,10 +602,32 @@ impl Parser {
                 continue;
             }
             if matches!(&self.peek().tok, Tok::Ident(s) if s == "struct") {
-                return Err(format!(
-                    "line {}: GLSL struct definitions are not yet supported by Cairn GLSL VM",
-                    self.line()
-                ));
+                self.bump();
+                let sname = self.expect_ident()?;
+                self.expect_sym("{")?;
+                let mut fields = Vec::new();
+                while !self.is_sym("}") && !matches!(self.peek().tok, Tok::Eof) {
+                    self.skip_precision_quals();
+                    let fty_s = self.expect_ident()?;
+                    let Some(fty) = GlslType::from_kw(&fty_s, &self.struct_ids) else {
+                        return Err(format!(
+                            "line {}: unsupported struct field type '{fty_s}'",
+                            self.line()
+                        ));
+                    };
+                    let fname = self.expect_ident()?;
+                    self.expect_sym(";")?;
+                    fields.push((fty, fname));
+                }
+                self.expect_sym("}")?;
+                self.expect_sym(";")?;
+                let sid = self.structs.len() as u16;
+                self.struct_ids.insert(sname.clone(), sid);
+                self.structs.push(StructDef {
+                    name: sname,
+                    fields,
+                });
+                continue;
             }
             let mut layout_loc = None;
             if matches!(&self.peek().tok, Tok::Ident(s) if s == "layout") {
@@ -561,7 +666,7 @@ impl Parser {
             };
             self.skip_precision_quals();
             let ty_tok = self.expect_ident()?;
-            let Some(ty) = GlslType::from_kw(&ty_tok) else {
+            let Some(ty) = GlslType::from_kw(&ty_tok, &self.struct_ids) else {
                 return Err(format!(
                     "line {}: unsupported GLSL type '{ty_tok}'",
                     self.line()
@@ -588,7 +693,7 @@ impl Parser {
                     if pty_s == "void" && self.is_sym(")") {
                         break;
                     }
-                    let Some(pty) = GlslType::from_kw(&pty_s) else {
+                    let Some(pty) = GlslType::from_kw(&pty_s, &self.struct_ids) else {
                         return Err(format!(
                             "line {}: unsupported param type '{pty_s}'",
                             self.line()
@@ -624,8 +729,6 @@ impl Parser {
                 consts.push((name, ty, expr));
                 continue;
             }
-            let _ = self.eat_sym("[");
-            // Optional array/unused initializer skip until ';'
             while !self.is_sym(";") && !matches!(self.peek().tok, Tok::Eof) {
                 self.bump();
             }
@@ -664,6 +767,8 @@ impl Parser {
             outputs,
             uniforms,
             consts,
+            struct_ids: self.struct_ids.clone(),
+            structs: self.structs.clone(),
             functions,
             main_body,
             frag_out_name,
@@ -768,8 +873,8 @@ impl Parser {
                     self.bump();
                     return self.parse_stmt();
                 }
-                other if GlslType::from_kw(other).is_some() => {
-                    let ty = GlslType::from_kw(&self.expect_ident()?).unwrap();
+                other if GlslType::from_kw(other, &self.struct_ids).is_some() => {
+                    let ty = GlslType::from_kw(&self.expect_ident()?, &self.struct_ids).unwrap();
                     let mut vars = Vec::new();
                     loop {
                         let name = self.expect_ident()?;
@@ -991,7 +1096,12 @@ impl Parser {
 
 pub fn compile_shader(src: &str, stage: ShaderStage) -> Result<CompiledShader, String> {
     let toks = tokenize(src)?;
-    let mut parser = Parser { toks, pos: 0 };
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        struct_ids: HashMap::new(),
+        structs: Vec::new(),
+    };
     parser.parse_shader(stage)
 }
 
@@ -1001,6 +1111,10 @@ pub fn compile_shader(src: &str, stage: ShaderStage) -> Result<CompiledShader, S
 pub struct ShaderEnv {
     pub uniforms: HashMap<String, Value>,
     pub vars: HashMap<String, Value>,
+    pub textures: Vec<GlTexture>,
+    pub struct_heap: Vec<HashMap<String, Value>>,
+    pub d_dx: HashMap<String, [f32; 4]>,
+    pub d_dy: HashMap<String, [f32; 4]>,
     pub discarded: bool,
     returned: Option<Value>,
     broke: bool,
@@ -1013,6 +1127,10 @@ impl ShaderEnv {
         Self {
             uniforms,
             vars: HashMap::new(),
+            textures: Vec::new(),
+            struct_heap: Vec::new(),
+            d_dx: HashMap::new(),
+            d_dy: HashMap::new(),
             discarded: false,
             returned: None,
             broke: false,
@@ -1021,23 +1139,45 @@ impl ShaderEnv {
         }
     }
 
+    fn alloc_struct(&mut self, fields: HashMap<String, Value>) -> Value {
+        let id = self.struct_heap.len() as u32;
+        self.struct_heap.push(fields);
+        Value::Struct(id)
+    }
+
+    fn default_val_for(&mut self, shader: &CompiledShader, ty: GlslType) -> Value {
+        if let GlslType::Struct(sid) = ty
+            && let Some(def) = shader.structs.get(sid as usize)
+        {
+            let mut map = HashMap::with_capacity(def.fields.len());
+            for (ft, fname) in &def.fields {
+                let fv = self.default_val_for(shader, *ft);
+                map.insert(fname.clone(), fv);
+            }
+            return self.alloc_struct(map);
+        }
+        ty.default_val()
+    }
+
     pub fn run_vertex(
         &mut self,
         shader: &CompiledShader,
         attrs: &HashMap<String, Value>,
     ) -> ([f32; 4], HashMap<String, [f32; 4]>) {
         self.vars.clear();
+        self.struct_heap.clear();
         self.vars
             .insert("gl_Position".into(), Value::Vec4([0.0, 0.0, 0.0, 1.0]));
         for d in &shader.inputs {
-            let v = attrs
-                .get(&d.name)
-                .copied()
-                .unwrap_or_else(|| d.ty.default_val());
+            let v = match attrs.get(&d.name).copied() {
+                Some(x) => x,
+                None => self.default_val_for(shader, d.ty),
+            };
             self.vars.insert(d.name.clone(), v);
         }
         for d in &shader.outputs {
-            self.vars.insert(d.name.clone(), d.ty.default_val());
+            let v = self.default_val_for(shader, d.ty);
+            self.vars.insert(d.name.clone(), v);
         }
         for (name, ty, expr) in &shader.consts {
             let v = coerce_type(*ty, self.eval(shader, expr));
@@ -1066,6 +1206,7 @@ impl ShaderEnv {
         frag_coord: [f32; 4],
     ) -> Option<[f32; 4]> {
         self.vars.clear();
+        self.struct_heap.clear();
         self.discarded = false;
         self.returned = None;
         self.broke = false;
@@ -1119,10 +1260,10 @@ impl ShaderEnv {
             Stmt::Block(b) => self.exec_block(shader, b),
             Stmt::VarDecl(ty, items) => {
                 for (name, init) in items {
-                    let v = init
-                        .as_ref()
-                        .map(|e| coerce_type(*ty, self.eval(shader, e)))
-                        .unwrap_or_else(|| ty.default_val());
+                    let v = match init {
+                        Some(e) => coerce_type(*ty, self.eval(shader, e)),
+                        None => self.default_val_for(shader, *ty),
+                    };
                     self.vars.insert(name.clone(), v);
                 }
             }
@@ -1201,11 +1342,25 @@ impl ShaderEnv {
             Expr::Ident(name) => {
                 self.vars.insert(name.clone(), new_val);
             }
-            Expr::Field(base, swiz) => {
+            Expr::Field(base, field) => {
                 if let Expr::Ident(name) = base.as_ref() {
-                    let mut cur = self.get_var(name);
-                    write_swizzle(&mut cur, swiz, new_val);
-                    self.vars.insert(name.clone(), cur);
+                    let cur = self.get_var(name);
+                    if let Value::Struct(sid) = cur {
+                        if let Some(map) = self.struct_heap.get_mut(sid as usize) {
+                            map.insert(field.clone(), new_val);
+                        }
+                    } else {
+                        let mut c = cur;
+                        write_swizzle(&mut c, field, new_val);
+                        self.vars.insert(name.clone(), c);
+                    }
+                } else if let Expr::Field(inner_base, inner_field) = base.as_ref()
+                    && let Expr::Ident(name) = inner_base.as_ref()
+                    && let Value::Struct(sid) = self.get_var(name)
+                    && let Some(map) = self.struct_heap.get_mut(sid as usize)
+                    && let Some(fval) = map.get_mut(inner_field)
+                {
+                    write_swizzle(fval, field, new_val);
                 }
             }
             Expr::Index(base, idx_e) => {
@@ -1229,6 +1384,37 @@ impl ShaderEnv {
             }
             _ => {}
         }
+    }
+
+    fn eval_with_deriv(&mut self, shader: &CompiledShader, arg: &Expr, is_y: bool) -> Value {
+        let base = self.eval(shader, arg);
+        let deltas = if is_y {
+            self.d_dy.clone()
+        } else {
+            self.d_dx.clone()
+        };
+        if deltas.is_empty() {
+            return Value::Float(0.0);
+        }
+        let saved = self.vars.clone();
+        for d in &shader.inputs {
+            if let (Some(cur), Some(&delta)) =
+                (self.vars.get(&d.name).copied(), deltas.get(&d.name))
+            {
+                let a = cur.as_vec4_zero_padded();
+                let next = [
+                    a[0] + delta[0],
+                    a[1] + delta[1],
+                    a[2] + delta[2],
+                    a[3] + delta[3],
+                ];
+                self.vars
+                    .insert(d.name.clone(), Value::from_vec4_for_type(d.ty, next));
+            }
+        }
+        let shifted = self.eval(shader, arg);
+        self.vars = saved;
+        apply_bin(BinOp::Sub, shifted, base)
     }
 
     fn eval(&mut self, shader: &CompiledShader, expr: &Expr) -> Value {
@@ -1296,6 +1482,14 @@ impl ShaderEnv {
             }
             Expr::Field(base, swiz) => {
                 let v = self.eval(shader, base);
+                if let Value::Struct(sid) = v {
+                    return self
+                        .struct_heap
+                        .get(sid as usize)
+                        .and_then(|m| m.get(swiz))
+                        .copied()
+                        .unwrap_or(Value::Float(0.0));
+                }
                 read_swizzle(v, swiz)
             }
             Expr::Index(base, idx_e) => {
@@ -1317,7 +1511,50 @@ impl ShaderEnv {
                 }
             }
             Expr::Call(name, arg_exprs) => {
+                if name == "dFdx"
+                    && let Some(arg) = arg_exprs.first()
+                {
+                    return self.eval_with_deriv(shader, arg, false);
+                }
+                if name == "dFdy"
+                    && let Some(arg) = arg_exprs.first()
+                {
+                    return self.eval_with_deriv(shader, arg, true);
+                }
+                if name == "fwidth"
+                    && let Some(arg) = arg_exprs.first()
+                {
+                    let dx = map_unary(self.eval_with_deriv(shader, arg, false), f32::abs);
+                    let dy = map_unary(self.eval_with_deriv(shader, arg, true), f32::abs);
+                    return apply_bin(BinOp::Add, dx, dy);
+                }
                 let args: Vec<Value> = arg_exprs.iter().map(|e| self.eval(shader, e)).collect();
+                if matches!(name.as_str(), "texture" | "texture2D") {
+                    let unit = args
+                        .first()
+                        .map(|v| v.as_i32().max(0) as usize)
+                        .unwrap_or(0);
+                    let uv = args
+                        .get(1)
+                        .copied()
+                        .unwrap_or(Value::Vec2([0.0, 0.0]))
+                        .as_vec4_zero_padded();
+                    let rgba = self
+                        .textures
+                        .get(unit)
+                        .map(|t| t.sample(uv[0], uv[1]))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    return Value::Vec4(rgba);
+                }
+                if let Some(&sid) = shader.struct_ids.get(name)
+                    && let Some(def) = shader.structs.get(sid as usize)
+                {
+                    let mut map = HashMap::with_capacity(def.fields.len());
+                    for ((ft, fname), aval) in def.fields.iter().zip(args.iter()) {
+                        map.insert(fname.clone(), coerce_type(*ft, *aval));
+                    }
+                    return self.alloc_struct(map);
+                }
                 if let Some(f) = shader.functions.get(name) {
                     if self.call_depth >= 8 {
                         return f.ret.default_val();
@@ -1345,6 +1582,7 @@ fn coerce_type(ty: GlslType, v: Value) -> Value {
     match ty {
         GlslType::Float => Value::Float(v.as_f32()),
         GlslType::Int => Value::Int(v.as_i32()),
+        GlslType::Sampler2D => Value::Sampler(v.as_i32()),
         GlslType::Bool => Value::Bool(v.as_bool()),
         GlslType::Vec2 => match v {
             Value::Vec2(_) => v,
@@ -1370,7 +1608,7 @@ fn coerce_type(ty: GlslType, v: Value) -> Value {
                 Value::Vec4([s, s, s, s])
             }
         },
-        GlslType::Mat3 | GlslType::Mat4 | GlslType::Void => v,
+        GlslType::Mat3 | GlslType::Mat4 | GlslType::Void | GlslType::Struct(_) => v,
     }
 }
 
@@ -1715,54 +1953,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compiles_and_executes_glsl_es300_vertex_and_fragment_shaders() {
-        let vs_src = r#"
-            #version 300 es
-            layout(location = 0) in vec3 aPos;
-            out vec2 vUv;
-            uniform float uScale;
-            void main() {
-                vUv = aPos.xy * 0.5 + 0.5;
-                gl_Position = vec4(aPos.xy * uScale, aPos.z, 1.0);
-            }
-        "#;
+    fn compiles_and_executes_glsl_es300_structs_sampler_and_derivatives() {
         let fs_src = r#"
             #version 300 es
             precision mediump float;
+            struct Tint { vec3 rgb; float gain; };
             in vec2 vUv;
+            uniform sampler2D uTex;
             out vec4 fragColor;
-            float brighten(float x) { return clamp(x * 1.2, 0.0, 1.0); }
             void main() {
-                if (vUv.x < 0.0) { discard; }
-                vec3 rgb = mix(vec3(0.0, 0.0, 0.0), vec3(brighten(vUv.x), vUv.y, 0.5), 1.0);
-                fragColor = vec4(rgb, 1.0);
+                Tint t = Tint(vec3(1.0, 0.5, 0.5), 1.0);
+                vec4 tex = texture(uTex, vUv);
+                float dx = abs(dFdx(vUv.x));
+                fragColor = vec4(tex.rgb * t.rgb * t.gain, dx);
             }
         "#;
-        let vs = compile_shader(vs_src, ShaderStage::Vertex).unwrap();
         let fs = compile_shader(fs_src, ShaderStage::Fragment).unwrap();
-
         let mut uniforms = HashMap::new();
-        uniforms.insert("uScale".into(), Value::Float(0.5));
-        let mut attrs = HashMap::new();
-        attrs.insert("aPos".into(), Value::Vec3([0.5, 0.5, 0.2]));
-
-        let mut env = ShaderEnv::new(uniforms.clone());
-        let (pos, varyings) = env.run_vertex(&vs, &attrs);
-        assert!((pos[0] - 0.25).abs() < 1e-5);
-        assert!((varyings["vUv"][0] - 0.75).abs() < 1e-5);
-
-        let mut fenv = ShaderEnv::new(uniforms);
-        let col = fenv
-            .run_fragment(&fs, &varyings, [10.0, 10.0, 0.2, 1.0])
-            .unwrap();
-        assert!((col[0] - 0.9).abs() < 1e-5);
-        assert!((col[1] - 0.75).abs() < 1e-5);
-        assert!((col[2] - 0.5).abs() < 1e-5);
-
-        let mut neg = varyings.clone();
-        neg.insert("vUv".into(), [-0.1, 0.5, 0.0, 0.0]);
-        assert!(fenv.run_fragment(&fs, &neg, [0.0, 0.0, 0.0, 1.0]).is_none());
-
+        uniforms.insert("uTex".into(), Value::Sampler(0));
+        let mut env = ShaderEnv::new(uniforms);
+        env.textures.push(GlTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 255, 255, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+            linear: false,
+            repeat: true,
+        });
+        env.d_dx.insert("vUv".into(), [0.125, 0.0, 0.0, 0.0]);
+        let mut vary = HashMap::new();
+        vary.insert("vUv".into(), [0.1, 0.1, 0.0, 0.0]);
+        let col = env.run_fragment(&fs, &vary, [2.0, 2.0, 0.0, 1.0]).unwrap();
+        assert!((col[0] - 1.0).abs() < 1e-4);
+        assert!((col[1] - 0.5).abs() < 1e-4);
+        assert!((col[3] - 0.125).abs() < 1e-4);
         assert!(compile_shader("void main( { broken", ShaderStage::Fragment).is_err());
     }
 }

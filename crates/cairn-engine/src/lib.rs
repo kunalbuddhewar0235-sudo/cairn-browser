@@ -448,6 +448,13 @@ impl CairnPageEngine {
                         for (nid, gl) in &h.gl_contexts {
                             imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
                         }
+                        for (nid, (did, _tid)) in &h.gpu_canvas_map {
+                            if let Some(dev) = h.gpu_devices.get(did)
+                                && let Some(img) = dev.canvas_decoded_image()
+                            {
+                                imgs.push((format!("cairn-canvas://{nid}"), img));
+                            }
+                        }
                         (
                             if h.dom_dirty {
                                 Some(h.dom.clone())
@@ -723,6 +730,13 @@ impl CairnPageEngine {
                     .collect();
                 for (nid, gl) in &h.gl_contexts {
                     imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
+                }
+                for (nid, (did, _tid)) in &h.gpu_canvas_map {
+                    if let Some(dev) = h.gpu_devices.get(did)
+                        && let Some(img) = dev.canvas_decoded_image()
+                    {
+                        imgs.push((format!("cairn-canvas://{nid}"), img));
+                    }
                 }
                 imgs
             };
