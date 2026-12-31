@@ -1,0 +1,6 @@
+source_commit=39b4286a5aab76d2243a29317e5a93df47fd46fb
+workflow_run=53016679212
+package=dev.cairn.browser
+version=0.19.0
+version_code=22
+abi=arm64-v8a
