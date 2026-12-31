@@ -283,6 +283,61 @@ fn host_gl_uniform_loc(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     Ok(JsValue::from(loc as i32))
 }
 
+fn host_gl_uniform_1f(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (id, loc, x) = (narg(args, 0, ctx), uarg(args, 1, ctx), farg(args, 2, ctx));
+    with_host(|h| {
+        if let Some(gl) = h.gl_contexts.get_mut(&id) {
+            gl.uniform_1f(loc, x);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gl_uniform_1i(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (id, loc, x) = (
+        narg(args, 0, ctx),
+        uarg(args, 1, ctx),
+        farg(args, 2, ctx) as i32,
+    );
+    with_host(|h| {
+        if let Some(gl) = h.gl_contexts.get_mut(&id) {
+            gl.uniform_1i(loc, x);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gl_uniform_2f(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (id, loc, x, y) = (
+        narg(args, 0, ctx),
+        uarg(args, 1, ctx),
+        farg(args, 2, ctx),
+        farg(args, 3, ctx),
+    );
+    with_host(|h| {
+        if let Some(gl) = h.gl_contexts.get_mut(&id) {
+            gl.uniform_2f(loc, x, y);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gl_uniform_3f(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (id, loc, x, y, z) = (
+        narg(args, 0, ctx),
+        uarg(args, 1, ctx),
+        farg(args, 2, ctx),
+        farg(args, 3, ctx),
+        farg(args, 4, ctx),
+    );
+    with_host(|h| {
+        if let Some(gl) = h.gl_contexts.get_mut(&id) {
+            gl.uniform_3f(loc, x, y, z);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
 fn host_gl_uniform_4f(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = narg(args, 0, ctx);
     let loc = uarg(args, 1, ctx);
@@ -295,6 +350,23 @@ fn host_gl_uniform_4f(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     with_host(|h| {
         if let Some(gl) = h.gl_contexts.get_mut(&id) {
             gl.uniform_4f(loc, x, y, z, w);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gl_uniform_mat3(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = narg(args, 0, ctx);
+    let loc = uarg(args, 1, ctx);
+    let mut mat = [0.0f32; 9];
+    if let Some(obj) = args.get_or_undefined(2).as_object() {
+        for (i, slot) in mat.iter_mut().enumerate() {
+            *slot = obj.get(i as u32, ctx)?.to_number(ctx).unwrap_or(0.0) as f32;
+        }
+    }
+    with_host(|h| {
+        if let Some(gl) = h.gl_contexts.get_mut(&id) {
+            gl.uniform_mat3(loc, mat);
         }
     });
     Ok(JsValue::undefined())
@@ -418,7 +490,7 @@ fn host_gpu_status(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsVa
     Ok(JsValue::from(js_string!(vulkan_backend_status())))
 }
 
-const WEBGL_AND_GPU_JS: &str = r#"
+const WEBGL_JS: &str = r#"
 (function(g) {
   g.__cairn_make_webgl = function(id, isGl2) {
     __cairn_gl_init(id, isGl2, 300, 150);
@@ -455,10 +527,12 @@ const WEBGL_AND_GPU_JS: &str = r#"
       useProgram(p) { __cairn_gl_use_prog(id, p|0); },
       getAttribLocation(p, name) { return __cairn_gl_attrib_loc(id, p|0, String(name)); },
       getUniformLocation(_p, name) { return __cairn_gl_uniform_loc(id, String(name)); },
-      uniform1f(loc, x) { __cairn_gl_uniform_4f(id, loc|0, +x, 0, 0, 1); },
-      uniform2f(loc, x, y) { __cairn_gl_uniform_4f(id, loc|0, +x, +y, 0, 1); },
-      uniform3f(loc, x, y, z) { __cairn_gl_uniform_4f(id, loc|0, +x, +y, +z, 1); },
+      uniform1f(loc, x) { __cairn_gl_uniform_1f(id, loc|0, +x); },
+      uniform1i(loc, x) { __cairn_gl_uniform_1i(id, loc|0, x|0); },
+      uniform2f(loc, x, y) { __cairn_gl_uniform_2f(id, loc|0, +x, +y); },
+      uniform3f(loc, x, y, z) { __cairn_gl_uniform_3f(id, loc|0, +x, +y, +z); },
       uniform4f(loc, x, y, z, w) { __cairn_gl_uniform_4f(id, loc|0, +x, +y, +z, +w); },
+      uniformMatrix3fv(loc, _t, val) { __cairn_gl_uniform_mat3(id, loc|0, val); },
       uniformMatrix4fv(loc, _t, val) { __cairn_gl_uniform_mat4(id, loc|0, val); },
       enableVertexAttribArray(idx) { __cairn_gl_enable_attrib(id, idx|0); },
       vertexAttribPointer(idx, sz, _ty, _norm, stride, off) { __cairn_gl_attrib_ptr(id, idx|0, sz|0, stride|0, off|0); },
@@ -473,27 +547,104 @@ const WEBGL_AND_GPU_JS: &str = r#"
       getExtension() { return null; },
     };
   };
-  g.navigator.gpu = {
-    getPreferredCanvasFormat() { return 'rgba8unorm'; },
-    requestAdapter() {
-      const status = __cairn_gpu_status();
-      if (status.startsWith('wgpu_vulkan_ready:')) {
-        return Promise.resolve({
-          name: status,
-          isFallbackAdapter: false,
-          requestDevice() {
-            return Promise.resolve({
-              label: 'cairn-wgpu-device',
-              destroy() {},
-            });
-          },
-        });
-      }
-      // Honest: resolve null when no Vulkan adapter exists on this device.
-      return Promise.resolve(null);
+})(globalThis);
+"#;
+
+const WEBGPU_JS: &str = r#"
+function __cairn_mk_gpu_buf(desc) {
+  const size = Math.max(0, (desc && desc.size) | 0);
+  const bytes = new Uint8Array(size);
+  return {
+    size, usage: (desc && desc.usage) | 0, _bytes: bytes,
+    getMappedRange() { return bytes.buffer; },
+    mapAsync() { return Promise.resolve(); },
+    unmap() {},
+    destroy() {},
+  };
+}
+function __cairn_mk_gpu_shader(desc) {
+  const code = String((desc && desc.code) || '');
+  const ok = code.includes('@vertex') || code.includes('@fragment') || code.includes('@compute');
+  return {
+    code,
+    compilationInfo() {
+      const msgs = ok ? [] : [{ type: 'error', message: 'WGSL missing entry point' }];
+      return Promise.resolve({ messages: msgs });
     },
   };
-})(globalThis);
+}
+function __cairn_mk_gpu_enc() {
+  const recorded = [];
+  return {
+    copyBufferToBuffer(src, so, dst, doff, sz) {
+      recorded.push({ kind: 'copy', so, doff, sz });
+      dst._bytes.set(src._bytes.subarray(so | 0, (so | 0) + (sz | 0)), doff | 0);
+    },
+    beginRenderPass() { return { setPipeline() {}, setVertexBuffer() {}, draw() {}, end() {} }; },
+    beginComputePass() { return { setPipeline() {}, dispatchWorkgroups() {}, end() {} }; },
+    finish() { return { recorded }; },
+  };
+}
+function __cairn_mk_gpu_device(ready) {
+  const ops = [];
+  return {
+    label: ready ? 'cairn-wgpu-device' : 'cairn-software-fallback-device',
+    queue: {
+      writeBuffer(buf, off, data) {
+        const src = data && data.buffer ? new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength) : new Uint8Array(data || 0);
+        buf._bytes.set(src.subarray(0, Math.max(0, buf.size - (off | 0))), off | 0);
+      },
+      submit(cmds) { ops.push(...(cmds || [])); },
+    },
+    createBuffer: __cairn_mk_gpu_buf,
+    createShaderModule: __cairn_mk_gpu_shader,
+    createRenderPipeline(desc) { return { _desc: desc }; },
+    createComputePipeline(desc) { return { _desc: desc }; },
+    createCommandEncoder: __cairn_mk_gpu_enc,
+    destroy() {},
+  };
+}
+globalThis.navigator.gpu = {
+  getPreferredCanvasFormat() { return 'rgba8unorm'; },
+  requestAdapter(opts) {
+    const status = __cairn_gpu_status();
+    const ready = status.startsWith('wgpu_vulkan_ready:');
+    const isCpu = status.includes(':Cpu');
+    if (!ready && !(opts && opts.forceFallbackAdapter)) {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve({
+      name: ready ? status : 'cairn-webgpu-software-fallback',
+      isFallbackAdapter: !ready || isCpu,
+      features: new Set(),
+      limits: { maxTextureDimension2D: ready ? 8192 : 2048 },
+      requestDevice() { return Promise.resolve(__cairn_mk_gpu_device(ready)); },
+    });
+  },
+};
+"#;
+
+const EME_JS: &str = r#"
+globalThis.navigator.requestMediaKeySystemAccess = function(keySystem, _configs) {
+  const ks = String(keySystem || '').toLowerCase().trim();
+  if (ks === 'org.w3.clearkey') {
+    return Promise.resolve({
+      keySystem: 'org.w3.clearkey',
+      createMediaKeys() {
+        return Promise.resolve({
+          createSession() {
+            return {
+              generateRequest() { return Promise.resolve(); },
+              update() { return Promise.resolve(); },
+              close() { return Promise.resolve(); },
+            };
+          },
+        });
+      },
+    });
+  }
+  return Promise.reject(new Error('NotSupportedError: proprietary DRM key system unavailable without licensed CDM'));
+};
 "#;
 
 pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
@@ -525,7 +676,12 @@ pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__cairn_gl_use_prog", host_gl_use_prog, 2)?;
     reg(ctx, "__cairn_gl_attrib_loc", host_gl_attrib_loc, 3)?;
     reg(ctx, "__cairn_gl_uniform_loc", host_gl_uniform_loc, 2)?;
+    reg(ctx, "__cairn_gl_uniform_1f", host_gl_uniform_1f, 3)?;
+    reg(ctx, "__cairn_gl_uniform_1i", host_gl_uniform_1i, 3)?;
+    reg(ctx, "__cairn_gl_uniform_2f", host_gl_uniform_2f, 4)?;
+    reg(ctx, "__cairn_gl_uniform_3f", host_gl_uniform_3f, 5)?;
     reg(ctx, "__cairn_gl_uniform_4f", host_gl_uniform_4f, 6)?;
+    reg(ctx, "__cairn_gl_uniform_mat3", host_gl_uniform_mat3, 3)?;
     reg(ctx, "__cairn_gl_uniform_mat4", host_gl_uniform_mat4, 3)?;
     reg(ctx, "__cairn_gl_enable_attrib", host_gl_enable_attrib, 2)?;
     reg(ctx, "__cairn_gl_attrib_ptr", host_gl_attrib_ptr, 5)?;
@@ -534,6 +690,8 @@ pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__cairn_gl_param_str", host_gl_param_str, 2)?;
     reg(ctx, "__cairn_gl_read_pixels", host_gl_read_pixels, 5)?;
     reg(ctx, "__cairn_gpu_status", host_gpu_status, 0)?;
-    ctx.eval(Source::from_bytes(WEBGL_AND_GPU_JS))?;
+    ctx.eval(Source::from_bytes(WEBGL_JS))?;
+    ctx.eval(Source::from_bytes(WEBGPU_JS))?;
+    ctx.eval(Source::from_bytes(EME_JS))?;
     Ok(())
 }

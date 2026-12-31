@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.11.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.12.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -14,7 +14,7 @@ use cairn_gfx::vulkan_backend_status;
 /// Describe the Android native backend configuration cleanly on both host and ARM64 targets.
 pub fn android_backend_info() -> String {
     format!(
-        "native_activity=android-activity-0.6.2;has_code=false;jni=none;webview=none;engine={ENGINE_NAME}/{BROWSER_VERSION};gfx={};ua={}",
+        "native_activity=android-activity-0.6.2;has_code=false;jni=app_none_transitive_android_activity;webview=none;engine={ENGINE_NAME}/{BROWSER_VERSION};gfx={};ua={}",
         vulkan_backend_status(),
         user_agent(true),
     )

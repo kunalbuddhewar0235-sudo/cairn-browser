@@ -1,17 +1,22 @@
-//! Pure-Rust software WebGL 1/2 subset rasterizer.
+//! Pure-Rust software WebGL 1/2 rasterizer powered by `crate::glsl`
+//! (GLSL ES 1.00 / 3.00 shader compiler and vertex/fragment VM).
 //!
-//! Supports buffers, shader objects (with basic syntax/entry validation), programs,
-//! uniforms, vertex attributes, viewport, clearColor/clear, depth buffer, blend state,
+//! Supports buffers, real compiled GLSL vertex & fragment shaders, programs,
+//! typed uniforms (`1f`/`2f`/`3f`/`4f`/`1i`/`mat3`/`mat4`), vertex attributes
+//! (honoring `layout(location = N)`), perspective-correct varying interpolation,
+//! `gl_FragCoord`, `discard`, viewport, `clearColor`/`clear`, depth buffer,
 //! `drawArrays` (`TRIANGLES`, `TRIANGLE_STRIP`, `LINES`, `POINTS`), `drawElements`,
 //! `readPixels`, and honest `getParameter` / `getExtension` queries.
 //!
-//! Note: Executes a fixed-function/MVP-uniform projection pipeline with vertex-color
-//! or uniform-color interpolation rather than arbitrary fragment-shader bytecode.
-//! Never fakes full GLSL ES 3.00 execution.
+//! Note: Does not claim full Khronos ES 3.00 conformance (e.g. texture cube/shadow
+//! samplers, user structs, derivatives `dFdx`/`dFdy`, and hardware rasterization
+//! remain outside this pure-Rust software VM).
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+
+use crate::glsl::{self, CompiledShader, GlslType, ShaderEnv, ShaderStage, Value};
 
 pub const GL_POINTS: u32 = 0x0000;
 pub const GL_LINES: u32 = 0x0001;
@@ -34,6 +39,7 @@ pub struct GlShader {
     pub source: String,
     pub compiled: bool,
     pub info_log: String,
+    pub ast: Option<CompiledShader>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,8 +47,8 @@ pub struct GlProgram {
     pub vert: Option<u32>,
     pub frag: Option<u32>,
     pub linked: bool,
-    pub uniforms_f4: HashMap<String, [f32; 4]>,
-    pub matrices_4: HashMap<String, [f32; 16]>,
+    pub info_log: String,
+    pub uniforms: HashMap<String, Value>,
     pub attribs: HashMap<String, u32>,
 }
 
@@ -53,6 +59,14 @@ pub struct VertexAttrib {
     pub size: usize,
     pub stride_bytes: usize,
     pub offset_bytes: usize,
+}
+
+struct ShadeVert {
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    inv_w: f32,
+    varyings: HashMap<String, [f32; 4]>,
 }
 
 pub struct WebGlContext {
@@ -171,6 +185,7 @@ impl WebGlContext {
                 source: String::new(),
                 compiled: false,
                 info_log: String::new(),
+                ast: None,
             },
         );
         id
@@ -186,18 +201,22 @@ impl WebGlContext {
         let Some(s) = self.shaders.get_mut(&id) else {
             return false;
         };
-        let has_main = s.source.contains("void main");
-        let balanced = s.source.matches('{').count() == s.source.matches('}').count();
-        if has_main && balanced {
-            s.compiled = true;
-            s.info_log.clear();
+        let stage = if s.kind == GL_FRAGMENT_SHADER {
+            ShaderStage::Fragment
         } else {
-            s.compiled = false;
-            s.info_log = if !has_main {
-                "GLSL missing void main() entry point".to_string()
-            } else {
-                "GLSL unbalanced braces".to_string()
-            };
+            ShaderStage::Vertex
+        };
+        match glsl::compile_shader(&s.source, stage) {
+            Ok(ast) => {
+                s.compiled = true;
+                s.info_log.clear();
+                s.ast = Some(ast);
+            }
+            Err(err) => {
+                s.compiled = false;
+                s.info_log = err;
+                s.ast = None;
+            }
         }
         s.compiled
     }
@@ -240,13 +259,40 @@ impl WebGlContext {
         let Some(p) = self.programs.get(&prog_id) else {
             return false;
         };
-        let ok = p
+        let v_ast = p
             .vert
-            .is_some_and(|v| self.shaders.get(&v).is_some_and(|s| s.compiled))
-            && p.frag
-                .is_some_and(|f| self.shaders.get(&f).is_some_and(|s| s.compiled));
+            .and_then(|v| self.shaders.get(&v))
+            .filter(|s| s.compiled)
+            .and_then(|s| s.ast.clone());
+        let f_ok = p
+            .frag
+            .and_then(|f| self.shaders.get(&f))
+            .is_some_and(|s| s.compiled && s.ast.is_some());
+        let ok = v_ast.is_some() && f_ok;
         if let Some(pm) = self.programs.get_mut(&prog_id) {
             pm.linked = ok;
+            if ok {
+                pm.info_log.clear();
+                if let Some(vs) = v_ast {
+                    for decl in &vs.inputs {
+                        if let Some(loc) = decl.layout_location {
+                            pm.attribs.entry(decl.name.clone()).or_insert(loc);
+                        }
+                    }
+                    let mut next = 0u32;
+                    for decl in &vs.inputs {
+                        if !pm.attribs.contains_key(&decl.name) {
+                            while pm.attribs.values().any(|&v| v == next) {
+                                next += 1;
+                            }
+                            pm.attribs.insert(decl.name.clone(), next);
+                            next += 1;
+                        }
+                    }
+                }
+            } else {
+                pm.info_log = "vertex or fragment shader missing/failed compilation".to_string();
+            }
         }
         ok
     }
@@ -268,11 +314,7 @@ impl WebGlContext {
         if let Some(&loc) = p.attribs.get(name) {
             return loc as i32;
         }
-        let loc = if name.contains("color") || name.eq_ignore_ascii_case("aColor") {
-            1
-        } else {
-            p.attribs.len() as u32
-        };
+        let loc = p.attribs.len() as u32;
         p.attribs.insert(name.to_string(), loc);
         loc as i32
     }
@@ -286,22 +328,41 @@ impl WebGlContext {
         id
     }
 
-    pub fn uniform_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
+    fn set_uniform_val(&mut self, loc: u32, val: Value) {
         let Some(name) = self.uniform_names.get(&loc).cloned() else {
             return;
         };
         if let Some(p) = self.programs.get_mut(&self.active_program) {
-            p.uniforms_f4.insert(name, [x, y, z, w]);
+            p.uniforms.insert(name, val);
         }
     }
 
+    pub fn uniform_1f(&mut self, loc: u32, x: f32) {
+        self.set_uniform_val(loc, Value::Float(x));
+    }
+
+    pub fn uniform_1i(&mut self, loc: u32, x: i32) {
+        self.set_uniform_val(loc, Value::Int(x));
+    }
+
+    pub fn uniform_2f(&mut self, loc: u32, x: f32, y: f32) {
+        self.set_uniform_val(loc, Value::Vec2([x, y]));
+    }
+
+    pub fn uniform_3f(&mut self, loc: u32, x: f32, y: f32, z: f32) {
+        self.set_uniform_val(loc, Value::Vec3([x, y, z]));
+    }
+
+    pub fn uniform_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
+        self.set_uniform_val(loc, Value::Vec4([x, y, z, w]));
+    }
+
+    pub fn uniform_mat3(&mut self, loc: u32, mat: [f32; 9]) {
+        self.set_uniform_val(loc, Value::Mat3(mat));
+    }
+
     pub fn uniform_mat4(&mut self, loc: u32, mat: [f32; 16]) {
-        let Some(name) = self.uniform_names.get(&loc).cloned() else {
-            return;
-        };
-        if let Some(p) = self.programs.get_mut(&self.active_program) {
-            p.matrices_4.insert(name, mat);
-        }
+        self.set_uniform_val(loc, Value::Mat4(mat));
     }
 
     pub fn enable_vertex_attrib_array(&mut self, idx: u32) {
@@ -345,38 +406,18 @@ impl WebGlContext {
         Some(out)
     }
 
-    fn active_color_and_mvp(&self) -> ([f32; 4], Option<[f32; 16]>) {
-        let Some(p) = self.programs.get(&self.active_program) else {
-            return ([1.0, 1.0, 1.0, 1.0], None);
-        };
-        let col = p
-            .uniforms_f4
-            .iter()
-            .find(|(k, _)| k.to_ascii_lowercase().contains("color"))
-            .map(|(_, v)| *v)
-            .unwrap_or([0.2, 0.83, 0.6, 1.0]);
-        let mvp = p.matrices_4.values().next().copied();
-        (col, mvp)
-    }
-
-    fn transform_vertex(&self, v: [f32; 4], mvp: Option<[f32; 16]>) -> (f32, f32, f32) {
-        let [x, y, z, w] = if let Some(m) = mvp {
-            [
-                m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
-                m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
-                m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
-                m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
-            ]
+    fn clip_to_screen(&self, clip: [f32; 4]) -> (f32, f32, f32, f32) {
+        let inv_w = if clip[3].abs() > 1e-6 {
+            1.0 / clip[3]
         } else {
-            v
+            1.0
         };
-        let inv_w = if w.abs() > 1e-6 { 1.0 / w } else { 1.0 };
-        let (ndc_x, ndc_y, ndc_z) = (x * inv_w, y * inv_w, z * inv_w);
+        let (ndc_x, ndc_y, ndc_z) = (clip[0] * inv_w, clip[1] * inv_w, clip[2] * inv_w);
         let (vx, vy, vw, vh) = self.viewport;
         let sx = vx as f32 + (ndc_x * 0.5 + 0.5) * vw as f32;
         let sy = vy as f32 + (0.5 - ndc_y * 0.5) * vh as f32;
         let sz = ndc_z * 0.5 + 0.5;
-        (sx, sy, sz)
+        (sx, sy, sz, inv_w)
     }
 
     fn plot(&mut self, x: i32, y: i32, z: f32, rgba: [f32; 4]) {
@@ -401,89 +442,200 @@ impl WebGlContext {
 
     fn raster_triangle(
         &mut self,
-        p0: (f32, f32, f32),
-        p1: (f32, f32, f32),
-        p2: (f32, f32, f32),
-        c0: [f32; 4],
-        c1: [f32; 4],
-        c2: [f32; 4],
+        v0: &ShadeVert,
+        v1: &ShadeVert,
+        v2: &ShadeVert,
+        fs: &CompiledShader,
+        fenv: &mut ShaderEnv,
     ) {
-        let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
-        let max_x = p0.0.max(p1.0).max(p2.0).ceil().min((self.width - 1) as f32) as i32;
-        let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
-        let max_y =
-            p0.1.max(p1.1)
-                .max(p2.1)
-                .ceil()
-                .min((self.height - 1) as f32) as i32;
-        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+        let min_x = v0.sx.min(v1.sx).min(v2.sx).floor().max(0.0) as i32;
+        let max_x = v0
+            .sx
+            .max(v1.sx)
+            .max(v2.sx)
+            .ceil()
+            .min((self.width - 1) as f32) as i32;
+        let min_y = v0.sy.min(v1.sy).min(v2.sy).floor().max(0.0) as i32;
+        let max_y = v0
+            .sy
+            .max(v1.sy)
+            .max(v2.sy)
+            .ceil()
+            .min((self.height - 1) as f32) as i32;
+        let area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
         if area.abs() < 1e-4 {
             return;
         }
         let inv_area = 1.0 / area;
+        let keys: Vec<String> = fs.inputs.iter().map(|d| d.name.clone()).collect();
+        let mut interp = HashMap::with_capacity(keys.len());
+
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
             for x in min_x..=max_x {
                 let px = x as f32 + 0.5;
-                let w0 = ((p1.0 - px) * (p2.1 - py) - (p2.0 - px) * (p1.1 - py)) * inv_area;
-                let w1 = ((p2.0 - px) * (p0.1 - py) - (p0.0 - px) * (p2.1 - py)) * inv_area;
+                let w0 = ((v1.sx - px) * (v2.sy - py) - (v2.sx - px) * (v1.sy - py)) * inv_area;
+                let w1 = ((v2.sx - px) * (v0.sy - py) - (v0.sx - px) * (v2.sy - py)) * inv_area;
                 let w2 = 1.0 - w0 - w1;
-                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                    let z = w0 * p0.2 + w1 * p1.2 + w2 * p2.2;
-                    let col = [
-                        w0 * c0[0] + w1 * c1[0] + w2 * c2[0],
-                        w0 * c0[1] + w1 * c1[1] + w2 * c2[1],
-                        w0 * c0[2] + w1 * c1[2] + w2 * c2[2],
-                        w0 * c0[3] + w1 * c1[3] + w2 * c2[3],
-                    ];
-                    self.plot(x, y, z, col);
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+                if self.depth_test {
+                    let idx = (y as usize) * (self.width as usize) + (x as usize);
+                    if z > self.depth[idx] {
+                        continue;
+                    }
+                }
+                let inv_w_sum = w0 * v0.inv_w + w1 * v1.inv_w + w2 * v2.inv_w;
+                let (c0, c1, c2) = if inv_w_sum.abs() > 1e-8 {
+                    (
+                        (w0 * v0.inv_w) / inv_w_sum,
+                        (w1 * v1.inv_w) / inv_w_sum,
+                        (w2 * v2.inv_w) / inv_w_sum,
+                    )
+                } else {
+                    (w0, w1, w2)
+                };
+                interp.clear();
+                for k in &keys {
+                    let a = v0.varyings.get(k).copied().unwrap_or([0.0; 4]);
+                    let b = v1.varyings.get(k).copied().unwrap_or([0.0; 4]);
+                    let c = v2.varyings.get(k).copied().unwrap_or([0.0; 4]);
+                    interp.insert(
+                        k.clone(),
+                        [
+                            c0 * a[0] + c1 * b[0] + c2 * c[0],
+                            c0 * a[1] + c1 * b[1] + c2 * c[1],
+                            c0 * a[2] + c1 * b[2] + c2 * c[2],
+                            c0 * a[3] + c1 * b[3] + c2 * c[3],
+                        ],
+                    );
+                }
+                let frag_coord = [px, self.height as f32 - py, z, inv_w_sum];
+                if let Some(rgba) = fenv.run_fragment(fs, &interp, frag_coord) {
+                    self.plot(x, y, z, rgba);
                 }
             }
         }
     }
 
-    fn raster_line(&mut self, p0: (f32, f32, f32), p1: (f32, f32, f32), col: [f32; 4]) {
-        let steps = (p1.0 - p0.0).abs().max((p1.1 - p0.1).abs()).ceil().max(1.0) as i32;
+    fn raster_line(
+        &mut self,
+        v0: &ShadeVert,
+        v1: &ShadeVert,
+        fs: &CompiledShader,
+        fenv: &mut ShaderEnv,
+    ) {
+        let steps = (v1.sx - v0.sx)
+            .abs()
+            .max((v1.sy - v0.sy).abs())
+            .ceil()
+            .max(1.0) as i32;
+        let keys: Vec<String> = fs.inputs.iter().map(|d| d.name.clone()).collect();
+        let mut interp = HashMap::with_capacity(keys.len());
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
-            let x = (p0.0 + (p1.0 - p0.0) * t).round() as i32;
-            let y = (p0.1 + (p1.1 - p0.1) * t).round() as i32;
-            let z = p0.2 + (p1.2 - p0.2) * t;
-            self.plot(x, y, z, col);
+            let x = (v0.sx + (v1.sx - v0.sx) * t).round() as i32;
+            let y = (v0.sy + (v1.sy - v0.sy) * t).round() as i32;
+            let z = v0.sz + (v1.sz - v0.sz) * t;
+            interp.clear();
+            for k in &keys {
+                let a = v0.varyings.get(k).copied().unwrap_or([0.0; 4]);
+                let b = v1.varyings.get(k).copied().unwrap_or([0.0; 4]);
+                interp.insert(
+                    k.clone(),
+                    [
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                        a[3] + (b[3] - a[3]) * t,
+                    ],
+                );
+            }
+            if let Some(rgba) =
+                fenv.run_fragment(fs, &interp, [x as f32 + 0.5, y as f32 + 0.5, z, 1.0])
+            {
+                self.plot(x, y, z, rgba);
+            }
         }
     }
 
     pub fn draw_indices(&mut self, mode: u32, indices: &[usize]) {
-        let (u_col, mvp) = self.active_color_and_mvp();
-        let verts: Vec<((f32, f32, f32), [f32; 4])> = indices
+        let Some(prog) = self.programs.get(&self.active_program) else {
+            return;
+        };
+        if !prog.linked {
+            return;
+        }
+        let (Some(vs_id), Some(fs_id)) = (prog.vert, prog.frag) else {
+            return;
+        };
+        let (Some(vs_ast), Some(fs_ast)) = (
+            self.shaders.get(&vs_id).and_then(|s| s.ast.clone()),
+            self.shaders.get(&fs_id).and_then(|s| s.ast.clone()),
+        ) else {
+            return;
+        };
+        let uniforms = prog.uniforms.clone();
+        let attrib_map = prog.attribs.clone();
+
+        // Execute vertex shader per vertex in the pure-Rust GLSL VM.
+        let mut venv = ShaderEnv::new(uniforms.clone());
+        let mut attrs_buf: HashMap<String, Value> = HashMap::with_capacity(vs_ast.inputs.len());
+        let verts: Vec<ShadeVert> = indices
             .iter()
             .map(|&i| {
-                let pos = self.read_vert(0, i).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                let col = self.read_vert(1, i).unwrap_or(u_col);
-                (self.transform_vertex(pos, mvp), col)
+                attrs_buf.clear();
+                for decl in &vs_ast.inputs {
+                    let loc = attrib_map
+                        .get(&decl.name)
+                        .copied()
+                        .or(decl.layout_location)
+                        .unwrap_or(0);
+                    let raw = self.read_vert(loc, i).unwrap_or(match decl.ty {
+                        GlslType::Vec4 => [0.0, 0.0, 0.0, 1.0],
+                        _ => [0.0; 4],
+                    });
+                    attrs_buf.insert(decl.name.clone(), Value::from_vec4_for_type(decl.ty, raw));
+                }
+                let (clip, varyings) = venv.run_vertex(&vs_ast, &attrs_buf);
+                let (sx, sy, sz, inv_w) = self.clip_to_screen(clip);
+                ShadeVert {
+                    sx,
+                    sy,
+                    sz,
+                    inv_w,
+                    varyings,
+                }
             })
             .collect();
+
+        // Execute fragment shader per rasterized pixel in the pure-Rust GLSL VM.
+        let mut fenv = ShaderEnv::new(uniforms);
         match mode {
             GL_POINTS => {
-                for (p, c) in verts {
-                    self.plot(p.0.round() as i32, p.1.round() as i32, p.2, c);
+                for v in &verts {
+                    if let Some(rgba) =
+                        fenv.run_fragment(&fs_ast, &v.varyings, [v.sx, v.sy, v.sz, v.inv_w])
+                    {
+                        self.plot(v.sx.round() as i32, v.sy.round() as i32, v.sz, rgba);
+                    }
                 }
             }
             GL_LINES => {
                 for pair in verts.as_chunks::<2>().0 {
-                    self.raster_line(pair[0].0, pair[1].0, pair[0].1);
+                    self.raster_line(&pair[0], &pair[1], &fs_ast, &mut fenv);
                 }
             }
             GL_TRIANGLES => {
                 for tri in verts.as_chunks::<3>().0 {
-                    self.raster_triangle(
-                        tri[0].0, tri[1].0, tri[2].0, tri[0].1, tri[1].1, tri[2].1,
-                    );
+                    self.raster_triangle(&tri[0], &tri[1], &tri[2], &fs_ast, &mut fenv);
                 }
             }
             GL_TRIANGLE_STRIP => {
                 for w in verts.windows(3) {
-                    self.raster_triangle(w[0].0, w[1].0, w[2].0, w[0].1, w[1].1, w[2].1);
+                    self.raster_triangle(&w[0], &w[1], &w[2], &fs_ast, &mut fenv);
                 }
             }
             _ => {}
@@ -524,9 +676,9 @@ impl WebGlContext {
     pub fn get_parameter_string(&self, pname: u32) -> &'static str {
         match pname {
             GL_VENDOR => "Cairn Browser",
-            GL_RENDERER => "CairnEngine WebGL-Subset (pure-Rust software rasterizer)",
-            GL_VERSION if self.is_webgl2 => "WebGL 2.0 (Cairn Subset)",
-            GL_VERSION => "WebGL 1.0 (Cairn Subset)",
+            GL_RENDERER => "CairnEngine WebGL-GLSL-VM (pure-Rust software shader VM & rasterizer)",
+            GL_VERSION if self.is_webgl2 => "WebGL 2.0 (Cairn GLSL-VM)",
+            GL_VERSION => "WebGL 1.0 (Cairn GLSL-VM)",
             _ => "",
         }
     }
@@ -558,15 +710,15 @@ mod tests {
         let vs = gl.create_shader(GL_VERTEX_SHADER);
         gl.shader_source(
             vs,
-            "attribute vec3 pos; void main() { gl_Position = vec4(pos, 1.0); }".into(),
+            "attribute vec3 pos; varying vec2 vUv; void main() { vUv = pos.xy * 0.5 + 0.5; gl_Position = vec4(pos, 1.0); }".into(),
         );
-        assert!(gl.compile_shader(vs));
+        assert!(gl.compile_shader(vs), "{}", gl.get_shader_info_log(vs));
         let fs = gl.create_shader(GL_FRAGMENT_SHADER);
         gl.shader_source(
             fs,
-            "uniform vec4 uColor; void main() { gl_FragColor = uColor; }".into(),
+            "uniform vec4 uColor; varying vec2 vUv; void main() { gl_FragColor = vec4(uColor.r, uColor.g * max(vUv.y, 0.8), uColor.b, 1.0); }".into(),
         );
-        assert!(gl.compile_shader(fs));
+        assert!(gl.compile_shader(fs), "{}", gl.get_shader_info_log(fs));
         let prog = gl.create_program();
         gl.attach_shader(prog, vs);
         gl.attach_shader(prog, fs);
@@ -588,7 +740,51 @@ mod tests {
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
 
         let center_idx = (32 * 64 + 32) * 4;
-        assert!(gl.rgba_bytes()[center_idx + 1] > 180);
+        assert!(gl.rgba_bytes()[center_idx + 1] > 150);
         assert!(gl.rgba_bytes()[center_idx + 2] > 120);
+    }
+
+    #[test]
+    fn webgl_executes_real_fragment_shader_discard_and_custom_math() {
+        let mut gl = WebGlContext::new(32, 32, true);
+        gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        gl.clear(GL_COLOR_BUFFER_BIT);
+
+        let vs = gl.create_shader(GL_VERTEX_SHADER);
+        gl.shader_source(
+            vs,
+            "#version 300 es\nlayout(location=0) in vec2 aPos; out vec2 vP; void main() { vP = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }".into(),
+        );
+        assert!(gl.compile_shader(vs), "{}", gl.get_shader_info_log(vs));
+        let fs = gl.create_shader(GL_FRAGMENT_SHADER);
+        gl.shader_source(
+            fs,
+            "#version 300 es\nin vec2 vP; out vec4 frag; void main() { if (vP.x < 0.0) { discard; } frag = vec4(1.0, 0.0, 0.0, 1.0); }".into(),
+        );
+        assert!(gl.compile_shader(fs), "{}", gl.get_shader_info_log(fs));
+        let prog = gl.create_program();
+        gl.attach_shader(prog, vs);
+        gl.attach_shader(prog, fs);
+        assert!(gl.link_program(prog));
+        gl.use_program(prog);
+
+        let buf = gl.create_buffer();
+        gl.bind_buffer(0x8892, buf);
+        let quad: [f32; 12] = [
+            -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+        ];
+        let mut bytes = Vec::new();
+        for v in quad {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        gl.buffer_data_bytes(0x8892, bytes);
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer(0, 2, 8, 0);
+        gl.draw_arrays(GL_TRIANGLES, 0, 6);
+
+        let left_px = (16 * 32 + 4) * 4;
+        let right_px = (16 * 32 + 28) * 4;
+        assert_eq!(gl.rgba_bytes()[left_px], 0, "left half should be discarded");
+        assert_eq!(gl.rgba_bytes()[right_px], 255, "right half should be red");
     }
 }

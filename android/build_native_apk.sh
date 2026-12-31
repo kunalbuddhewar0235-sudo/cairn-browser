@@ -11,7 +11,7 @@ PLATFORM_JAR="$SDK_DIR/platforms/android-35/android.jar"
 NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/29.0.14206865}"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
 KEYSTORE="$ANDROID_DIR/cairn-release.keystore"
-OUT_APK="$BUILD_DIR/CairnBrowser-v0.11.0-native-arm64.apk"
+OUT_APK="$BUILD_DIR/CairnBrowser-v0.12.0-native-arm64.apk"
 
 echo "==> 1. Building pure-Rust ARM64 NativeActivity binary (libcairn_browser.so)"
 export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"

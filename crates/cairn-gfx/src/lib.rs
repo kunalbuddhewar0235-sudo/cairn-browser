@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod glsl;
 #[cfg(feature = "gpu-vulkan")]
 pub mod vulkan;
 pub mod webgl;

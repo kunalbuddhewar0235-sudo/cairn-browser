@@ -7,3 +7,9 @@ license.workspace = true
 
 [dependencies]
 symphonia.workspace = true
+filmcraft-vp8.workspace = true
+filmcraft-vp9.workspace = true
+filmcraft-av1.workspace = true
+rusty_h264-decoder.workspace = true
+aes.workspace = true
+ctr.workspace = true

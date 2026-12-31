@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clearkey;
+pub mod video;
+
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,8 +294,10 @@ impl SourceBuffer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecSupport {
-    /// Pure-Rust software PCM decoder available (RIFF/WAVE 8/16-bit).
+    /// Pure-Rust software PCM decoder available (symphonia 0.6.1 multi-codec audio).
     SupportedSoftwarePcm,
+    /// Pure-Rust software video decoder linked (VP8, VP9, AV1, H.264/AVC).
+    SupportedPureRustVideo,
     /// No in-tree decoder linked yet (native Android MediaCodec / AAudio integration pending).
     PendingNativeDecoder,
     /// Proprietary/DRM protected streaming is NOT supported without licensed platform CDM.
@@ -385,7 +390,7 @@ pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Decode
     })
 }
 
-/// Honest media MIME support query (never claims DRM or unlinked video codec playback works).
+/// Honest media MIME support query (never claims proprietary DRM playback works).
 pub fn can_play_type(mime: &str) -> CodecSupport {
     let low = mime.to_ascii_lowercase();
     if low.contains("widevine")
@@ -408,6 +413,17 @@ pub fn can_play_type(mime: &str) -> CodecSupport {
         || low.contains("audio/alac")
     {
         return CodecSupport::SupportedSoftwarePcm;
+    }
+    if low.contains("vp8")
+        || low.contains("vp09")
+        || low.contains("vp9")
+        || low.contains("av01")
+        || low.contains("av1")
+        || low.contains("avc1")
+        || low.contains("h264")
+        || low.contains("h.264")
+    {
+        return CodecSupport::SupportedPureRustVideo;
     }
     CodecSupport::PendingNativeDecoder
 }

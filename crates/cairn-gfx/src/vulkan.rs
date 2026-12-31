@@ -300,3 +300,37 @@ impl VulkanCompositor {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_compositor_roundtrips_rgba_when_icd_available() {
+        let status = probe_vulkan_status();
+        println!("VULKAN_PROBE={status}");
+        if !status.starts_with("wgpu_vulkan_ready:") {
+            // Honest skip when host truly has no Vulkan ICD at all.
+            return;
+        }
+        let comp = VulkanCompositor::try_new().expect("adapter advertised ready");
+        println!("VULKAN_ADAPTER={}", comp.adapter_name);
+        let (w, h) = (16u32, 16u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                src[i] = (x * 16) as u8;
+                src[i + 1] = (y * 16) as u8;
+                src[i + 2] = 180;
+                src[i + 3] = 255;
+            }
+        }
+        let out = comp.composite_rgba(&src, w, h).expect("vulkan composite");
+        assert_eq!(out.len(), src.len());
+        let mid = ((8 * w + 8) * 4) as usize;
+        assert!((out[mid] as i32 - src[mid] as i32).abs() <= 2);
+        assert!((out[mid + 1] as i32 - src[mid + 1] as i32).abs() <= 2);
+        assert!((out[mid + 2] as i32 - src[mid + 2] as i32).abs() <= 2);
+    }
+}

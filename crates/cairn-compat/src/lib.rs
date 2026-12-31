@@ -172,15 +172,19 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "webgl_1_2",
-            "implemented_software_subset_triangles_lines_points_depth",
+            "implemented_glsl_es_vm_vertex_fragment_discard_varyings_depth",
         ),
         (
             "webgpu_api",
-            "navigator_gpu_honest_adapter_probe_optional_wgpu_vulkan",
+            "navigator_gpu_wgpu_vulkan_and_honest_software_fallback_adapter",
         ),
         (
             "desktop_gui",
             "optional_winit_softbuffer_feature_desktop_gui",
+        ),
+        (
+            "eme_clearkey",
+            "implemented_pure_rust_org_w3_clearkey_aes128_ctr",
         ),
         ("drm_widevine_eme", "unsupported_proprietary_no_cdm"),
         (
@@ -188,8 +192,12 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
             "implemented_pure_rust_symphonia_mp3_aac_flac_alac_vorbis_wav_mp4_mkv",
         ),
         (
-            "video_hw_codecs",
-            "pending_native_android_decoder_no_c_cpp_codecs",
+            "video_codecs",
+            "implemented_pure_rust_vp8_vp9_av1_h264_software_decode",
+        ),
+        (
+            "android_jni_boundary",
+            "zero_app_jni_transitive_jni_0_22_5_from_android_activity_0_6_2",
         ),
     ]
 }

@@ -640,7 +640,7 @@ impl CairnPageEngine {
                 let kind = el.get_attr("type").unwrap_or("video/mp4").to_string();
                 let support = can_play_type(&kind);
                 match support {
-                    CodecSupport::SupportedSoftwarePcm => {}
+                    CodecSupport::SupportedSoftwarePcm | CodecSupport::SupportedPureRustVideo => {}
                     CodecSupport::UnsupportedDrm => {
                         self.diagnostics.record(
                             host,
@@ -667,7 +667,7 @@ impl CairnPageEngine {
                 host,
                 CompatCategory::GraphicsApiLimitation,
                 "canvas_webgl_check",
-                "Canvas 2D DOM rendering implemented; WebGL 1/2 not yet implemented",
+                "Canvas 2D and WebGL 1/2 GLSL-VM software rasterizer implemented; hardware GPU requires Vulkan ICD",
             );
         }
     }

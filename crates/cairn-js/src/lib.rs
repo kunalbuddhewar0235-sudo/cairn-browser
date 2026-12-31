@@ -1127,7 +1127,7 @@ mod tests {
         assert!(
             h.console_logs
                 .iter()
-                .any(|l| l.contains("CairnEngine WebGL-Subset"))
+                .any(|l| l.contains("CairnEngine WebGL-GLSL-VM"))
         );
         assert!(h.console_logs.iter().any(|l| l == "gpuFmt=rgba8unorm"));
         assert!(h.console_logs.iter().any(|l| l == "key=w"));
