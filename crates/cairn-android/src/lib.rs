@@ -83,8 +83,11 @@ mod android_entry {
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
     use cairn_engine::{CairnPageEngine, LoadedPageData, extract_host};
+    use cairn_net::SharedNetworkState;
     use cairn_search::instant::compute_instant_answer;
-    use cairn_search::live::{LiveSearchResult, live_keyword_search_cancellable};
+    use cairn_search::live::{
+        LiveProviderKeys, LiveSearchResult, live_keyword_search_bundle_cancellable,
+    };
     use cairn_search::{CairnEngine, SearchResponse};
     use cairn_shield::{EncryptedStore, KeyDomain, PermissionStore, inspect_phishing_risk};
     use ndk::hardware_buffer_format::HardwareBufferFormat;
@@ -115,6 +118,8 @@ mod android_entry {
         SetGameLogo(u64),
         AddEngine,
         SearchTabs,
+        FindInPage,
+        SetSearchKeys,
     }
 
     impl InputMode {
@@ -127,6 +132,8 @@ mod android_entry {
                 Self::SetGameLogo(_) => "Manual logo HTTPS URL",
                 Self::AddEngine => "Name|https://site/search?q={query}",
                 Self::SearchTabs => "Filter open tabs",
+                Self::FindInPage => "Find in page",
+                Self::SetSearchKeys => "brave:KEY or google:KEY|CX or clear",
             }
         }
     }
@@ -142,11 +149,13 @@ mod android_entry {
             query_id: u64,
             query: String,
             hits: Vec<LiveSearchResult>,
+            suggestions: Vec<String>,
         },
         PageLoaded {
             tab_id: u64,
             seq: u64,
             url: String,
+            started: Instant,
             result: Result<Box<LoadedPageData>, String>,
         },
     }
@@ -241,6 +250,7 @@ mod android_entry {
         search_loading: bool,
         last_search_response: Option<SearchResponse>,
         last_search_query: String,
+        shared_net: Arc<SharedNetworkState>,
         adblock: Arc<RwLock<AdBlockEngine>>,
         bookmarks: BookmarkStore,
         downloads: DownloadManagerState,
@@ -458,6 +468,7 @@ mod android_entry {
                 search_loading: false,
                 last_search_response: None,
                 last_search_query: String::new(),
+                shared_net: Arc::new(SharedNetworkState::new()),
                 adblock,
                 bookmarks,
                 downloads,
@@ -634,14 +645,24 @@ mod android_entry {
 
             if needs_live {
                 let tx = self.bg_tx.clone();
+                let mut keys = LiveProviderKeys::from_env();
+                if !self.prefs.brave_api_key.is_empty() {
+                    keys.brave_api_key = Some(self.prefs.brave_api_key.clone());
+                }
+                if !self.prefs.google_api_key.is_empty() && !self.prefs.google_cx.is_empty() {
+                    keys.google_api_key = Some(self.prefs.google_api_key.clone());
+                    keys.google_cx = Some(self.prefs.google_cx.clone());
+                }
                 std::thread::spawn(move || {
-                    let hits = live_keyword_search_cancellable(&trimmed, 12, &cancel);
+                    let bundle =
+                        live_keyword_search_bundle_cancellable(&trimmed, 12, &cancel, &keys);
                     if !cancel.load(Ordering::Acquire) {
                         let _ = tx.send(BgJobResult::SearchLiveReady {
                             seq,
                             query_id,
                             query: trimmed,
-                            hits,
+                            hits: bundle.results,
+                            suggestions: bundle.suggestions,
                         });
                     }
                 });
@@ -1166,12 +1187,19 @@ mod android_entry {
                     return;
                 }
                 "cairn://clear-caches" => {
+                    self.shared_net.clear_all();
                     for t in &mut self.tabs {
                         t.engine.rasterizer.clear_caches();
-                        t.engine.network.clear_ephemeral_caches();
+                        t.engine.network.clear_all_caches();
                     }
-                    self.status_banner = Some("Cleared page and image caches".into());
+                    self.status_banner = Some("Cleared page, DNS, socket, and image caches".into());
                     self.render_internal_page("cairn://settings");
+                    return;
+                }
+                "cairn://share" => {
+                    let u = self.tabs[self.active_idx()].url.clone();
+                    self.status_banner = Some(format!("Share / Copy URL: {u}"));
+                    self.render_internal_page("cairn://menu");
                     return;
                 }
                 "cairn://dl-clear-done" => {
@@ -1284,6 +1312,7 @@ mod android_entry {
             if target == "cairn://clear-all-data" {
                 self.prefs.clear_browsing_history();
                 self.permissions.clear_all();
+                self.shared_net.clear_all();
                 self.save_prefs();
                 self.status_banner = Some("Cleared history and site permissions".into());
                 self.render_internal_page("cairn://security");
@@ -1712,12 +1741,23 @@ mod android_entry {
             let url_c = safe_url.clone();
             let reject_cookies = self.prefs.reject_cookies;
             let https_only = self.prefs.https_only;
+            let net_pool = if is_private {
+                Arc::new(SharedNetworkState::new())
+            } else {
+                Arc::clone(&self.shared_net)
+            };
+            let load_started = t0;
             let spawn_res = std::thread::Builder::new()
                 .name("cairn-loader".to_string())
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut worker = CairnPageEngine::new(true, reject_cookies, is_private);
+                        let mut worker = CairnPageEngine::new_with_shared(
+                            true,
+                            reject_cookies,
+                            is_private,
+                            net_pool,
+                        );
                         worker.network.https_only = https_only;
                         let allow_fn = |req_url: &str, page_host: &str| -> bool {
                             let h = extract_host(req_url);
@@ -1763,6 +1803,7 @@ mod android_entry {
                         tab_id,
                         seq,
                         url: url_c,
+                        started: load_started,
                         result,
                     });
                 });
@@ -1812,30 +1853,50 @@ mod android_entry {
                     is_private,
                     &self.games,
                     &self.engines.active().name,
+                    self.prefs.closed_tabs.len(),
                     self.status_banner.as_deref(),
                 )
             } else if page == "cairn://tabs" {
-                let tabs_snapshot: Vec<(usize, &str, &str, bool, bool)> = self
+                let tabs_snapshot: Vec<(usize, &str, &str, bool, bool, bool, bool)> = self
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| (i, t.title.as_str(), t.url.as_str(), t.is_private, t.is_game))
+                    .map(|(i, t)| {
+                        (
+                            i,
+                            t.title.as_str(),
+                            t.url.as_str(),
+                            t.is_private,
+                            t.is_game,
+                            t.pinned,
+                            t.locked,
+                        )
+                    })
                     .collect();
                 render_tabs_html(
                     dark,
+                    is_private,
                     safe,
                     &tabs_snapshot,
                     active_idx,
                     self.prefs.closed_tabs.len(),
                 )
             } else if page == "cairn://menu" {
-                ui::render_page_menu(
-                    &p,
+                let has_brave = !self.prefs.brave_api_key.is_empty();
+                let has_google =
+                    !self.prefs.google_api_key.is_empty() && !self.prefs.google_cx.is_empty();
+                render_chrome_menu_html(
+                    dark,
+                    is_private,
+                    safe,
                     &active_host,
+                    &active_url,
                     active_url.starts_with("https://"),
                     self.prefs.page_zoom_pct,
-                    &self.prefs.menu_pins,
-                    &ALL_MENU_ACTIONS,
+                    self.prefs.closed_tabs.len(),
+                    has_brave,
+                    has_google,
+                    self.status_banner.as_deref(),
                 )
             } else if page == "cairn://menu-edit" {
                 ui::render_menu_editor(&p, &self.prefs.menu_pins, &ALL_MENU_ACTIONS)
@@ -1880,12 +1941,35 @@ mod android_entry {
                     .iter()
                     .map(|e| (e.id.clone(), e.name.clone(), e.bang.clone(), e.builtin))
                     .collect();
-                ui::render_search_engines_html(
+                let key_status = format!(
+                    "Brave API: {} • Google CSE: {}",
+                    if self.prefs.brave_api_key.is_empty() {
+                        "not set (optional)"
+                    } else {
+                        "configured"
+                    },
+                    if !self.prefs.google_api_key.is_empty() && !self.prefs.google_cx.is_empty() {
+                        "configured"
+                    } else {
+                        "not set (optional)"
+                    },
+                );
+                let mut eh = ui::render_search_engines_html(
                     &p,
                     &self.engines.default_id,
                     &list,
                     self.status_banner.as_deref(),
-                )
+                );
+                let keys_card = format!(
+                    r#"<div style="padding:12px 14px;background:{};border:1px solid {};border-radius:14px;margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+                        <div style="font-weight:bold;color:{};">Optional Live API Keys (Encrypted)</div>
+                        <div style="font-size:11px;color:{};">{key_status}</div>
+                        <a href="cairn://search-keys" style="padding:10px 12px;background:{};color:{};border-radius:10px;font-weight:bold;">Configure Brave / Google API Keys</a>
+                    </div>"#,
+                    p.surface, p.border, p.fg, p.muted, p.accent, p.accent_fg,
+                );
+                eh = eh.replace("</body>", &format!("{keys_card}</body>"));
+                eh
             } else if page == "cairn://history" {
                 let rows: Vec<(&str, &str, u32)> = self
                     .prefs
@@ -2009,6 +2093,7 @@ mod android_entry {
                     is_private,
                     &self.games,
                     &self.engines.active().name,
+                    self.prefs.closed_tabs.len(),
                     self.status_banner.as_deref(),
                 )
             };
@@ -2182,21 +2267,35 @@ mod android_entry {
             let (hud_html, pad_html) = {
                 let p = self.ui_palette();
                 let style = ui::reset_style(&p);
+                let idx = self.active_idx();
+                let cur_url = self.tabs[idx].url.as_str();
+                let is_priv = self.tabs[idx].is_private;
+                let loading = self.tabs[idx].loading;
+                let (bg_c, card_c, fg_c, acc_c, _, _) = chrome_colors(dark, is_priv);
                 let bar = if self.input_mode != InputMode::None {
                     format!(
-                        r#"<div style="padding-top:{}px;background:#0d1f18;display:flex;flex-direction:column;">
-                            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 14px;">
-                                <div style="flex-grow:1;color:#ecfdf5;font-size:14px;font-weight:bold;">{}: {}|</div>
-                                <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;font-weight:bold;">Cancel</a>
+                        r#"<div style="padding-top:{}px;background:{bg_c};display:flex;flex-direction:column;">
+                            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:8px 12px;">
+                                <div style="flex-grow:1;background:{card_c};color:{fg_c};padding:8px 14px;border-radius:20px;font-size:13px;font-weight:bold;">{}: {}|</div>
+                                <a href="cairn://cancel-input" style="color:#f28b82;padding:6px 8px;font-weight:bold;">Cancel</a>
                             </div>
-                            <div style="height:2px;background:#34d399;"></div>
+                            <div style="height:2px;background:{acc_c};"></div>
                         </div>"#,
                         safe.top_dp,
                         self.input_mode.label(),
                         esc_html(&self.omnibox_buf),
                     )
                 } else {
-                    top_nav_html(dark, tab_count, safe, self.fullscreen, self.gamepad_open)
+                    chrome_top_bar_html(
+                        dark,
+                        is_priv,
+                        tab_count,
+                        safe,
+                        cur_url,
+                        loading,
+                        self.fullscreen,
+                        self.gamepad_open,
+                    )
                 };
                 let top_html = format!(
                     r#"<!doctype html><html><head>{style}</head><body>{bar}</body></html>"#
@@ -2379,6 +2478,21 @@ mod android_entry {
                         self.render_internal_page(&self.last_internal_page.clone());
                         app.show_soft_input(true);
                     }
+                    "cairn://find" => {
+                        self.input_mode = InputMode::FindInPage;
+                        self.omnibox_buf.clear();
+                        self.hud_dirty = true;
+                        if !self.is_active_external() {
+                            self.render_internal_page(&self.last_internal_page.clone());
+                        }
+                        app.show_soft_input(true);
+                    }
+                    "cairn://search-keys" => {
+                        self.input_mode = InputMode::SetSearchKeys;
+                        self.omnibox_buf.clear();
+                        self.render_internal_page(&self.last_internal_page.clone());
+                        app.show_soft_input(true);
+                    }
                     other if other.starts_with("cairn://set-game-logo/") => {
                         if let Ok(gid) = other
                             .trim_start_matches("cairn://set-game-logo/")
@@ -2453,14 +2567,16 @@ mod android_entry {
                         query_id,
                         query,
                         hits,
+                        suggestions,
                     } => {
                         if seq != self.search_seq {
                             continue;
                         }
-                        let resp = self.search_engine.apply_live_results_for_query(
+                        let resp = self.search_engine.apply_live_bundle_for_query(
                             Some(query_id),
                             &query,
                             &hits,
+                            &suggestions,
                             12,
                             true,
                         );
@@ -2480,6 +2596,7 @@ mod android_entry {
                         tab_id,
                         seq,
                         url,
+                        started,
                         result,
                     } => {
                         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
@@ -2489,6 +2606,8 @@ mod android_entry {
                             continue;
                         }
                         self.tabs[idx].loading = false;
+                        self.perf
+                            .record_load_ms(started.elapsed().as_secs_f64() * 1000.0);
                         match result {
                             Ok(data) => {
                                 let final_url = data.url.clone();
@@ -2584,6 +2703,42 @@ mod android_entry {
                 InputMode::SearchTabs => {
                     self.tab_search_query = raw;
                     self.render_internal_page("cairn://tabs");
+                }
+                InputMode::FindInPage if !raw.is_empty() => {
+                    let count = self.tabs[self.active_idx()]
+                        .engine
+                        .find_text_occurrences(&raw);
+                    self.status_banner = Some(format!("Find '{raw}': {count} match(es) on page"));
+                    self.hud_dirty = true;
+                    if !self.is_active_external() {
+                        let page = self.last_internal_page.clone();
+                        self.render_internal_page(&page);
+                    }
+                    self.dirty = true;
+                }
+                InputMode::SetSearchKeys if !raw.is_empty() => {
+                    if raw.eq_ignore_ascii_case("clear") {
+                        self.prefs.brave_api_key.clear();
+                        self.prefs.google_api_key.clear();
+                        self.prefs.google_cx.clear();
+                        self.save_prefs();
+                        self.status_banner = Some("Cleared optional Brave/Google API keys".into());
+                    } else if let Some(key) = raw.strip_prefix("brave:") {
+                        self.prefs.brave_api_key = key.trim().to_string();
+                        self.save_prefs();
+                        self.status_banner = Some("Saved encrypted Brave Search API key".into());
+                    } else if let Some(rest) = raw.strip_prefix("google:")
+                        && let Some((k, cx)) = rest.split_once('|')
+                    {
+                        self.prefs.google_api_key = k.trim().to_string();
+                        self.prefs.google_cx = cx.trim().to_string();
+                        self.save_prefs();
+                        self.status_banner = Some("Saved encrypted Google CSE key & CX".into());
+                    } else {
+                        self.status_banner =
+                            Some("Use: brave:KEY or google:KEY|CX or clear".into());
+                    }
+                    self.render_internal_page("cairn://engines");
                 }
                 InputMode::AddGameUrl if !raw.is_empty() => {
                     match normalize_safe_game_url(&raw) {
@@ -2752,9 +2907,36 @@ mod android_entry {
 
     fn palette(dark: bool) -> (&'static str, &'static str, &'static str, &'static str) {
         if dark {
-            ("#000000", "#11161d", "#f5f7fa", "#34d399")
+            ("#202124", "#303134", "#e8eaed", "#8ab4f8")
         } else {
-            ("#ffffff", "#f1f5f9", "#0f172a", "#059669")
+            ("#ffffff", "#f1f3f4", "#202124", "#1a73e8")
+        }
+    }
+
+    /// Chrome Android Material You palette: `(bg, surface, fg, accent, border, muted)`.
+    fn chrome_colors(
+        dark: bool,
+        is_private: bool,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) {
+        if is_private {
+            (
+                "#1f2023", "#2d2e31", "#e8eaed", "#c58af9", "#3c4043", "#9aa0a6",
+            )
+        } else if dark {
+            (
+                "#202124", "#303134", "#e8eaed", "#8ab4f8", "#3c4043", "#9aa0a6",
+            )
+        } else {
+            (
+                "#ffffff", "#f1f3f4", "#202124", "#1a73e8", "#dadce0", "#5f6368",
+            )
         }
     }
 
@@ -2765,40 +2947,86 @@ mod android_entry {
         fullscreen: bool,
         gamepad_open: bool,
     ) -> String {
+        chrome_top_bar_html(
+            dark,
+            false,
+            tab_count,
+            safe,
+            "cairn://home",
+            false,
+            fullscreen,
+            gamepad_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chrome_top_bar_html(
+        dark: bool,
+        is_private: bool,
+        tab_count: usize,
+        safe: SafeArea,
+        active_url: &str,
+        loading: bool,
+        fullscreen: bool,
+        gamepad_open: bool,
+    ) -> String {
         let pt = safe.top_dp.saturating_add(8);
         if fullscreen {
             let pad_lbl = if gamepad_open { "Hide Pad" } else { "Pad" };
             return format!(
-                r#"<div style="display:flex;flex-direction:row;gap:8px;padding-top:{pt}px;padding-right:10px;padding-bottom:8px;padding-left:10px;background:#090b0f;">
-                    <a href="cairn://back" style="color:#34d399;padding:6px 10px;">&lt; Exit</a>
-                    <a href="cairn://home" style="color:#f5f6f8;padding:6px 10px;">Home</a>
-                    <a href="cairn://toggle-gamepad" style="color:#fbbf24;padding:6px 10px;">{pad_lbl}</a>
-                    <a href="cairn://toggle-perf" style="color:#94a3b8;padding:6px 10px;">Perf</a>
+                r#"<div style="display:flex;flex-direction:row;gap:8px;padding-top:{pt}px;padding-right:10px;padding-bottom:8px;padding-left:10px;background:#202124;">
+                    <a href="cairn://back" style="color:#8ab4f8;padding:6px 10px;background:#303134;border-radius:16px;">&lt; Exit</a>
+                    <a href="cairn://home" style="color:#e8eaed;padding:6px 10px;background:#303134;border-radius:16px;">Home</a>
+                    <a href="cairn://toggle-gamepad" style="color:#fdd663;padding:6px 10px;background:#303134;border-radius:16px;">{pad_lbl}</a>
+                    <a href="cairn://toggle-perf" style="color:#9aa0a6;padding:6px 10px;background:#303134;border-radius:16px;">Perf</a>
                 </div>"#
             );
         }
-        let (_, card, fg, accent) = palette(dark);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, is_private);
+        let pill_label = if active_url == HOME_URL || active_url.is_empty() {
+            "Search or type URL".to_string()
+        } else if active_url.starts_with("cairn://search") {
+            "Cairn Search".to_string()
+        } else if active_url.starts_with("cairn://") {
+            active_url.to_string()
+        } else {
+            let h = extract_host(active_url);
+            let lock = if active_url.starts_with("https://") {
+                "HTTPS "
+            } else {
+                ""
+            };
+            format!("{lock}{h}")
+        };
+        let prog = if loading {
+            format!(r#"<div style="height:3px;width:72%;background:{accent};"></div>"#)
+        } else {
+            format!(r#"<div style="height:1px;background:{border};"></div>"#)
+        };
         format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding-top:{pt}px;padding-right:12px;padding-bottom:10px;padding-left:12px;background:{card};">
-                <a href="cairn://back" style="color:{fg};padding:8px 10px;">&lt;</a>
-                <a href="cairn://home" style="color:{accent};padding:8px 10px;">Home</a>
-                <a href="cairn://omnibox" style="flex-grow:1;color:#94a3b8;padding:8px 10px;">Search / URL...</a>
-                <a href="cairn://games" style="color:{fg};padding:8px 10px;">Games</a>
-                <a href="cairn://tabs" style="color:{fg};padding:8px 10px;">[{tab_count}]</a>
-            </div>"#
+            r#"<div style="display:flex;flex-direction:column;background:{bg};">
+                <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding-top:{pt}px;padding-right:10px;padding-bottom:8px;padding-left:10px;">
+                    <a href="cairn://home" style="color:{fg};padding:8px;font-weight:bold;font-size:14px;">H</a>
+                    <a href="cairn://omnibox" style="flex-grow:1;background:{card};border:1px solid {border};color:{muted};padding:9px 14px;border-radius:24px;font-size:13px;">{}</a>
+                    <a href="cairn://new-tab" style="color:{fg};padding:6px 8px;font-size:16px;font-weight:bold;">+</a>
+                    <a href="cairn://tabs" style="color:{fg};border:1px solid {fg};border-radius:6px;padding:3px 7px;font-size:11px;font-weight:bold;">{tab_count}</a>
+                    <a href="cairn://menu" style="color:{fg};padding:6px 8px;font-size:16px;font-weight:bold;">:</a>
+                </div>{prog}
+            </div>"#,
+            esc_html(&pill_label)
         )
     }
 
     fn thumb_dock_html(dark: bool, tab_count: usize, safe: SafeArea) -> String {
-        let (_, card, fg, accent) = palette(dark);
+        let (bg, _card, fg, accent, border, _muted) = chrome_colors(dark, false);
         let pb = safe.bottom_dp.max(8);
         format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding-top:10px;padding-right:12px;padding-bottom:{pb}px;padding-left:12px;background:{card};margin-top:16px;">
-                <a href="cairn://back" style="flex-grow:1;color:{fg};padding:10px;">&lt; Back</a>
-                <a href="cairn://home" style="flex-grow:1;color:{accent};padding:10px;">Home</a>
-                <a href="cairn://games" style="flex-grow:1;color:{fg};padding:10px;">Games</a>
-                <a href="cairn://shield" style="flex-grow:1;color:{fg};padding:10px;">Shield</a>
-                <a href="cairn://tabs" style="flex-grow:1;color:{fg};padding:10px;">Tabs ({tab_count})</a>
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:4px;padding-top:8px;padding-right:10px;padding-bottom:{pb}px;padding-left:10px;background:{bg};border-top:1px solid {border};margin-top:14px;">
+                <a href="cairn://back" style="flex-grow:1;color:{fg};padding:8px;font-size:12px;">&lt; Back</a>
+                <a href="cairn://forward" style="flex-grow:1;color:{fg};padding:8px;font-size:12px;">Fwd &gt;</a>
+                <a href="cairn://home" style="flex-grow:1;color:{accent};padding:8px;font-size:12px;font-weight:bold;">Home</a>
+                <a href="cairn://tabs" style="flex-grow:1;color:{fg};padding:8px;font-size:12px;">Tabs ({tab_count})</a>
+                <a href="cairn://menu" style="flex-grow:1;color:{fg};padding:8px;font-size:12px;">Menu</a>
             </div>"#
         )
     }
@@ -2806,7 +3034,7 @@ mod android_entry {
     fn banner_html(banner: Option<&str>) -> String {
         match banner {
             Some(msg) => format!(
-                r#"<div style="padding:10px 14px;background:#0b261c;color:#34d399;border-radius:10px;margin-bottom:8px;">{}</div>"#,
+                r#"<div style="padding:10px 14px;background:#303134;border:1px solid #8ab4f8;color:#e8eaed;border-radius:12px;margin-bottom:8px;font-size:12px;">{}</div>"#,
                 esc_html(msg)
             ),
             None => String::new(),
@@ -2814,22 +3042,22 @@ mod android_entry {
     }
 
     fn render_loading_html(dark: bool, safe: SafeArea, url: &str) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let pt = safe.top_dp.saturating_add(24);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, false);
+        let pt = safe.top_dp.saturating_add(16);
         let host = extract_host(url);
         format!(
             r#"<!doctype html><html><head><title>Loading {}</title>
             <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
             </head>
-            <body style="margin:0;padding-top:{pt}px;padding-right:24px;padding-bottom:24px;padding-left:24px;background:{bg};color:{fg};">
-            <h1 style="color:{accent};margin:0 0 12px 0;">Loading...</h1>
-            <div style="padding:14px;background:{card};border-radius:12px;display:flex;flex-direction:column;gap:8px;">
-                <div style="font-size:15px;font-weight:bold;color:{fg};">{}</div>
-                <div style="font-size:12px;color:#94a3b8;">{}</div>
+            <body style="margin:0;padding-top:{pt}px;padding-right:18px;padding-bottom:24px;padding-left:18px;background:{bg};color:{fg};">
+            <div style="height:3px;width:65%;background:{accent};border-radius:2px;margin-bottom:16px;"></div>
+            <div style="padding:16px;background:{card};border:1px solid {border};border-radius:16px;display:flex;flex-direction:column;gap:8px;">
+                <div style="font-size:16px;font-weight:bold;color:{fg};">Loading {}...</div>
+                <div style="font-size:12px;color:{muted};">{}</div>
             </div>
-            <div style="display:flex;flex-direction:row;gap:10px;margin-top:16px;">
-                <a href="cairn://stop" style="padding:12px 16px;background:{card};color:#f87171;border-radius:10px;font-weight:bold;">Stop</a>
-                <a href="cairn://home" style="padding:12px 16px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Home</a>
+            <div style="display:flex;flex-direction:row;gap:10px;margin-top:14px;">
+                <a href="cairn://stop" style="padding:10px 16px;background:{card};border:1px solid {border};color:#f28b82;border-radius:20px;font-weight:bold;">Stop</a>
+                <a href="cairn://home" style="padding:10px 16px;background:{accent};color:#202124;border-radius:20px;font-weight:bold;">Home</a>
             </div>
             </body></html>"#,
             esc_html(&host),
@@ -2838,6 +3066,7 @@ mod android_entry {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_home_html(
         dark: bool,
         tab_count: usize,
@@ -2845,47 +3074,103 @@ mod android_entry {
         is_private: bool,
         lib: &GameLibrary,
         active_engine_name: &str,
+        closed_count: usize,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, is_private);
+        let bar = chrome_top_bar_html(
+            dark, is_private, tab_count, safe, HOME_URL, false, false, false,
+        );
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
-        let mode_badge = if is_private { " • Private" } else { "" };
+        let accent_fg = if dark || is_private {
+            "#202124"
+        } else {
+            "#ffffff"
+        };
+
+        if is_private {
+            return format!(
+                r#"<!doctype html><html><head><title>New Incognito Tab</title>
+                <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
+                </head><body style="margin:0;background:{bg};color:{fg};">{bar}
+                <div style="padding:20px;display:flex;flex-direction:column;gap:14px;">{notice}
+                    <div style="font-size:26px;font-weight:bold;color:{accent};">You've gone Incognito</div>
+                    <div style="font-size:13px;color:{fg};line-height:1.45;">Now you can browse privately on this device. Cairn won't save:</div>
+                    <div style="padding:14px;background:{card};border:1px solid {border};border-radius:14px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:{muted};">
+                        <div>- Your browsing history and recent searches</div>
+                        <div>- Cookies, site data, DNS cache, or keep-alive sockets</div>
+                        <div>- Reading list entries or closed-tab history</div>
+                    </div>
+                    <a href="cairn://omnibox" style="padding:14px 18px;background:{card};border:1px solid {accent};border-radius:28px;color:{fg};font-size:14px;">Search privately or type URL</a>
+                    <div style="display:flex;flex-direction:row;gap:8px;">
+                        <a href="cairn://new-tab" style="flex-grow:1;padding:12px;background:{accent};color:{accent_fg};border-radius:20px;font-weight:bold;">Normal Tab</a>
+                        <a href="cairn://close-private-tabs" style="flex-grow:1;padding:12px;background:{card};border:1px solid {border};color:#f28b82;border-radius:20px;">Close Incognito</a>
+                    </div>
+                </div>{dock}</body></html>"#
+            );
+        }
+
+        let shortcuts = [
+            ("G", "cairn://games", "Games", "#34a853"),
+            ("B", "cairn://bookmarks", "Bookmarks", "#1a73e8"),
+            ("D", "cairn://downloads", "Downloads", "#fbbc04"),
+            ("H", "cairn://history", "History", "#ea4335"),
+            ("R", "cairn://reading-list", "Reading", "#9334e6"),
+            ("S", "cairn://shield", "Shield", "#00acc1"),
+            ("E", "cairn://engines", "Search", "#1a73e8"),
+            ("*", "cairn://settings", "Settings", "#5f6368"),
+        ];
+        let mut sc_html = String::new();
+        for (glyph, href, label, color) in shortcuts {
+            sc_html.push_str(&format!(
+                r#"<a href="{href}" style="display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 4px;color:{fg};">
+                    <div style="padding:12px 16px;background:{card};border:1px solid {border};border-radius:22px;color:{color};font-weight:bold;font-size:15px;">{glyph}</div>
+                    <div style="font-size:11px;color:{muted};">{label}</div>
+                </a>"#
+            ));
+        }
         let mut quick_games = String::new();
         for g in lib.games.iter().take(4) {
             quick_games.push_str(&format!(
-                r#"<a href="cairn://play-game/{}" style="padding:12px;background:{card};border-radius:10px;color:{fg};">[{}] {}</a>"#,
+                r#"<a href="cairn://play-game/{}" style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 12px;background:{card};border:1px solid {border};border-radius:14px;color:{fg};">
+                    <div style="padding:6px 8px;background:{};color:#ffffff;border-radius:8px;font-weight:bold;font-size:11px;">{}</div>
+                    <div style="font-size:12px;font-weight:bold;">{}</div>
+                </a>"#,
                 g.id,
+                g.accent_primary,
                 esc_html(&g.monogram),
                 esc_html(&g.title)
             ));
         }
+        let reopen_card = if closed_count > 0 {
+            format!(
+                r#"<a href="cairn://restore-closed" style="padding:10px 14px;background:{card};border:1px solid {border};border-radius:14px;color:{accent};font-size:12px;font-weight:bold;">Continue: Reopen closed tab ({closed_count})</a>"#
+            )
+        } else {
+            String::new()
+        };
         format!(
-            r#"<!doctype html><html><head><title>Cairn Home</title>
+            r#"<!doctype html><html><head><title>New Tab</title>
             <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
-            </head><body>{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">{notice}
-                <div style="display:flex;flex-direction:row;gap:8px;">
-                    <h1 style="flex-grow:1;color:{accent};margin:0;">Cairn{mode_badge}</h1>
-                    <a href="cairn://toggle-theme" style="padding:8px 12px;background:{card};color:{fg};border-radius:8px;">Theme</a>
+            </head><body style="margin:0;background:{bg};color:{fg};">{bar}
+            <div style="padding:18px;display:flex;flex-direction:column;gap:14px;">{notice}
+                <div style="display:flex;flex-direction:column;align-items:center;gap:4px;margin-top:8px;">
+                    <div style="font-size:32px;font-weight:bold;color:{accent};">Cairn</div>
+                    <div style="font-size:11px;color:{muted};">{ENGINE_NAME} v{BROWSER_VERSION} • {} • DDG + Google + Brave • {} lists</div>
                 </div>
-                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} v{BROWSER_VERSION} • Android • Search: {} • {} ad/tracker lists</div>
-                <a href="cairn://omnibox" style="padding:16px;background:{card};border-radius:12px;color:{fg};">Tap to search or enter website URL...</a>
-                <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
-                    <a href="cairn://games" style="padding:14px;background:{accent};color:#000000;border-radius:12px;font-weight:bold;">Gaming Hub ({})</a>
-                    <a href="cairn://tabs" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Tabs ({tab_count})</a>
-                    <a href="cairn://shield" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Ad Shield</a>
-                    <a href="cairn://bookmarks" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Bookmarks</a>
-                    <a href="cairn://downloads" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Downloads</a>
-                    <a href="cairn://new-private-tab" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Private Tab</a>
+                <a href="cairn://omnibox" style="padding:14px 18px;background:{card};border:1px solid {border};border-radius:28px;color:{muted};font-size:14px;">Search or type URL</a>
+                <div style="display:grid;grid-template-columns:repeat(4, 1fr);gap:6px;">{sc_html}</div>
+                {reopen_card}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                    <div style="flex-grow:1;font-size:13px;font-weight:bold;color:{fg};">Quick Play</div>
+                    <a href="cairn://games" style="font-size:12px;color:{accent};font-weight:bold;">All ({}) &gt;</a>
                 </div>
-                <div style="font-size:13px;color:#94a3b8;">Quick Play</div>
                 <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{quick_games}</div>
                 <div style="display:flex;flex-direction:row;gap:8px;">
-                    <a href="cairn://toggle-perf" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Perf HUD</a>
-                    <a href="cairn://compat" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Diagnostics</a>
-                    <a href="cairn://settings" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Settings</a>
+                    <a href="cairn://new-private-tab" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Incognito</a>
+                    <a href="cairn://toggle-theme" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Theme</a>
+                    <a href="cairn://toggle-perf" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Perf</a>
                 </div>
             </div>{dock}</body></html>"#,
             esc_html(active_engine_name),
@@ -2896,37 +3181,77 @@ mod android_entry {
 
     fn render_tabs_html(
         dark: bool,
+        is_private: bool,
         safe: SafeArea,
-        tabs: &[(usize, &str, &str, bool, bool)],
+        tabs: &[(usize, &str, &str, bool, bool, bool, bool)],
         active_idx: usize,
         closed_count: usize,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let pt = safe.top_dp.saturating_add(18);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, is_private);
+        let accent_fg = if dark || is_private {
+            "#202124"
+        } else {
+            "#ffffff"
+        };
+        let pt = safe.top_dp.saturating_add(12);
         let pb = safe.bottom_dp.saturating_add(24);
-        let mut items = String::new();
-        for (i, title, url, is_priv, is_game) in tabs {
-            let tag = if *is_priv {
-                "[Private] "
-            } else if *is_game {
-                "[Game] "
+        let mut cards = String::new();
+        for (i, title, url, t_priv, is_game, pinned, locked) in tabs {
+            let hdr_bg = if *t_priv {
+                "#4a2d6b"
             } else if *i == active_idx {
-                "[Active] "
+                accent
+            } else {
+                card
+            };
+            let hdr_fg = if *t_priv {
+                "#f3e8ff"
+            } else if *i == active_idx {
+                accent_fg
+            } else {
+                fg
+            };
+            let ring = if *i == active_idx { accent } else { border };
+            let badge = if *t_priv {
+                "Incognito"
+            } else if *is_game {
+                "Game"
+            } else if *pinned {
+                "Pinned"
+            } else if *locked {
+                "Locked"
             } else {
                 ""
             };
-            items.push_str(&format!(
-                r#"<div style="display:flex;flex-direction:row;gap:8px;padding:14px;background:{card};border-radius:12px;">
-                    <a href="cairn://switch-tab/{i}" style="flex-grow:1;color:{fg};">{tag}{} — {}</a>
-                    <a href="cairn://close-tab/{i}" style="color:#f87171;padding:0 8px;">X</a>
+            let host = if url.starts_with("cairn://") {
+                url.to_string()
+            } else {
+                extract_host(url)
+            };
+            let pin_lbl = if *pinned { "Unpin" } else { "Pin" };
+            let lock_lbl = if *locked { "Unlock" } else { "Lock" };
+            cards.push_str(&format!(
+                r#"<div style="display:flex;flex-direction:column;background:{card};border:1px solid {ring};border-radius:16px;overflow:hidden;">
+                    <div style="display:flex;flex-direction:row;align-items:center;gap:6px;padding:8px 10px;background:{hdr_bg};">
+                        <a href="cairn://switch-tab/{i}" style="flex-grow:1;color:{hdr_fg};font-size:12px;font-weight:bold;">{}</a>
+                        <a href="cairn://close-tab/{i}" style="color:{hdr_fg};padding:0 4px;font-weight:bold;">X</a>
+                    </div>
+                    <a href="cairn://switch-tab/{i}" style="padding:14px 10px;display:flex;flex-direction:column;gap:4px;color:{fg};">
+                        <div style="font-size:11px;color:{accent};font-weight:bold;">{badge}</div>
+                        <div style="font-size:11px;color:{muted};">{}</div>
+                    </a>
+                    <div style="display:flex;flex-direction:row;gap:8px;padding:0 10px 8px 10px;font-size:10px;">
+                        <a href="cairn://pin-tab/{i}" style="color:{muted};">{pin_lbl}</a>
+                        <a href="cairn://lock-tab/{i}" style="color:{muted};">{lock_lbl}</a>
+                    </div>
                 </div>"#,
                 esc_html(title),
-                esc_html(url)
+                esc_html(&host)
             ));
         }
         let reopen = if closed_count > 0 {
             format!(
-                r#"<a href="cairn://restore-closed" style="padding:12px;background:{card};color:{accent};border-radius:10px;">Reopen Closed Tab ({closed_count})</a>"#
+                r#"<a href="cairn://restore-closed" style="padding:10px 14px;background:{card};border:1px solid {border};color:{accent};border-radius:20px;font-size:12px;">Reopen closed ({closed_count})</a>"#
             )
         } else {
             String::new()
@@ -2935,16 +3260,125 @@ mod android_entry {
             r#"<!doctype html><html><head><title>Tabs</title>
             <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
             </head>
-            <body style="margin:0;padding-top:{pt}px;padding-right:18px;padding-bottom:{pb}px;padding-left:18px;background:{bg};color:{fg};">
-            <h1 style="color:{accent};margin:0 0 12px 0;">Open Tabs ({})</h1>
-            <div style="display:flex;flex-direction:column;gap:10px;">{items}
-                <a href="cairn://new-tab" style="padding:14px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">+ New Tab</a>
-                <a href="cairn://new-private-tab" style="padding:12px;background:{card};color:{fg};border-radius:10px;">+ Private Tab</a>
+            <body style="margin:0;padding-top:{pt}px;padding-right:14px;padding-bottom:{pb}px;padding-left:14px;background:{bg};color:{fg};">
+            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;">
+                <a href="cairn://new-tab" style="padding:9px 14px;background:{accent};color:{accent_fg};border-radius:20px;font-size:12px;font-weight:bold;">+ New tab</a>
+                <a href="cairn://new-private-tab" style="padding:9px 12px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Incognito</a>
+                <a href="cairn://search-tabs" style="padding:9px 12px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Search</a>
+                <a href="cairn://back" style="margin-left:auto;color:{accent};font-weight:bold;padding:8px;">Done</a>
+            </div>
+            <div style="font-size:12px;color:{muted};margin-bottom:8px;">{} open tab(s)</div>
+            <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">{cards}</div>
+            <div style="display:flex;flex-direction:row;flex-wrap:wrap;gap:8px;margin-top:14px;">
                 {reopen}
-                <a href="cairn://close-private-tabs" style="padding:10px;background:{card};color:#f87171;border-radius:10px;">Close Private Tabs</a>
-                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Done</a>
+                <a href="cairn://close-other-tabs" style="padding:10px 14px;background:{card};border:1px solid {border};color:{fg};border-radius:20px;font-size:12px;">Close others</a>
+                <a href="cairn://close-private-tabs" style="padding:10px 14px;background:{card};border:1px solid {border};color:#f28b82;border-radius:20px;font-size:12px;">Close Incognito</a>
             </div></body></html>"#,
             tabs.len()
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chrome_menu_html(
+        dark: bool,
+        is_private: bool,
+        safe: SafeArea,
+        active_host: &str,
+        _active_url: &str,
+        is_https: bool,
+        zoom_pct: u16,
+        closed_count: usize,
+        has_brave: bool,
+        has_google: bool,
+        banner: Option<&str>,
+    ) -> String {
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, is_private);
+        let pt = safe.top_dp.saturating_add(14);
+        let pb = safe.bottom_dp.saturating_add(24);
+        let notice = banner_html(banner);
+        let sec = if is_https { "HTTPS" } else { "HTTP / Local" };
+        let api_tag = match (has_brave, has_google) {
+            (true, true) => "Brave + Google APIs active",
+            (true, false) => "Brave API active",
+            (false, true) => "Google CSE active",
+            (false, false) => "Keyless mode (DDG/Bing/Google News)",
+        };
+        let row = |href: &str, label: &str, sub: &str| {
+            format!(
+                r#"<a href="{href}" style="display:flex;flex-direction:row;align-items:center;padding:12px 14px;background:{card};border-radius:12px;color:{fg};">
+                    <div style="flex-grow:1;font-size:14px;">{label}</div>
+                    <div style="font-size:11px;color:{muted};">{sub}</div>
+                </a>"#
+            )
+        };
+        format!(
+            r#"<!doctype html><html><head><title>Menu</title>
+            <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
+            </head>
+            <body style="margin:0;padding-top:{pt}px;padding-right:16px;padding-bottom:{pb}px;padding-left:16px;background:{bg};color:{fg};">
+            <div style="display:flex;flex-direction:row;align-items:center;margin-bottom:10px;">
+                <div style="flex-grow:1;font-size:18px;font-weight:bold;color:{fg};">Menu</div>
+                <a href="cairn://back" style="color:{accent};font-weight:bold;padding:6px 10px;">Done</a>
+            </div>
+            {notice}
+            <div style="display:flex;flex-direction:row;gap:6px;padding:10px;background:{card};border:1px solid {border};border-radius:16px;margin-bottom:12px;">
+                <a href="cairn://forward" style="flex-grow:1;padding:8px;color:{fg};font-size:12px;font-weight:bold;">Fwd &gt;</a>
+                <a href="cairn://bookmark-current" style="flex-grow:1;padding:8px;color:{fg};font-size:12px;font-weight:bold;">Save *</a>
+                <a href="cairn://downloads" style="flex-grow:1;padding:8px;color:{fg};font-size:12px;font-weight:bold;">Down</a>
+                <a href="cairn://shield" style="flex-grow:1;padding:8px;color:{accent};font-size:12px;font-weight:bold;">Info</a>
+                <a href="cairn://reload" style="flex-grow:1;padding:8px;color:{fg};font-size:12px;font-weight:bold;">Reload</a>
+            </div>
+            <div style="font-size:11px;color:{muted};margin-bottom:10px;">{} • {sec} • Zoom {zoom_pct}%</div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                <div style="display:flex;flex-direction:row;gap:6px;">
+                    <a href="cairn://zoom/out" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{fg};border-radius:12px;font-size:12px;">Zoom -</a>
+                    <a href="cairn://zoom/reset" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{accent};border-radius:12px;font-size:12px;">{zoom_pct}%</a>
+                    <a href="cairn://zoom/in" style="flex-grow:1;padding:10px;background:{card};border:1px solid {border};color:{fg};border-radius:12px;font-size:12px;">Zoom +</a>
+                </div>
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+                {}
+            </div></body></html>"#,
+            esc_html(active_host),
+            row("cairn://new-tab", "New tab", ""),
+            row("cairn://new-private-tab", "New Incognito tab", "Private"),
+            row("cairn://find", "Find in page", "Search DOM"),
+            row("cairn://share", "Share / Copy URL", ""),
+            row("cairn://history", "History", ""),
+            row("cairn://downloads", "Downloads", ""),
+            row("cairn://bookmarks", "Bookmarks", ""),
+            row("cairn://reading-list", "Reading list", ""),
+            row(
+                "cairn://restore-closed",
+                "Recent tabs (reopen closed)",
+                &format!("{closed_count}")
+            ),
+            row("cairn://dup-active-tab", "Duplicate tab", ""),
+            row("cairn://games", "Gaming Hub", "Play"),
+            row("cairn://engines", "Search engines & API keys", api_tag),
+            row("cairn://reader", "Reader mode", "Clean text"),
+            row("cairn://video-assistant", "Video assistant", "Media"),
+            row("cairn://shield", "Ad & Tracker Shield", "Privacy"),
+            row("cairn://settings", "Settings", "Chrome UI"),
+            row(
+                "cairn://compat",
+                "Site diagnostics",
+                &format!("v{BROWSER_VERSION}")
+            ),
         )
     }
 
@@ -2955,20 +3389,21 @@ mod android_entry {
         dl: &DownloadManagerState,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, false);
         let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let mut rows = String::new();
         for item in &dl.items {
             rows.push_str(&format!(
-                r#"<div style="padding:12px;background:{card};border-radius:10px;display:flex;flex-direction:column;gap:6px;">
-                    <div style="font-weight:bold;color:{fg};">{} ({})</div>
-                    <div style="display:flex;flex-direction:row;gap:8px;font-size:12px;">
-                        <a href="cairn://dl-pause/{}" style="color:#94a3b8;">Pause</a>
-                        <a href="cairn://dl-resume/{}" style="color:{accent};">Resume</a>
-                        <a href="cairn://dl-cancel/{}" style="color:#fbbf24;">Cancel</a>
-                        <a href="cairn://dl-del/{}" style="color:#f87171;">Delete</a>
+                r#"<div style="padding:12px 14px;background:{card};border:1px solid {border};border-radius:14px;display:flex;flex-direction:column;gap:6px;">
+                    <div style="font-weight:bold;color:{fg};font-size:14px;">{}</div>
+                    <div style="font-size:11px;color:{muted};">Status: {}</div>
+                    <div style="display:flex;flex-direction:row;gap:12px;font-size:12px;">
+                        <a href="cairn://dl-pause/{}" style="color:{muted};">Pause</a>
+                        <a href="cairn://dl-resume/{}" style="color:{accent};font-weight:bold;">Resume</a>
+                        <a href="cairn://dl-cancel/{}" style="color:#fdd663;">Cancel</a>
+                        <a href="cairn://dl-del/{}" style="color:#f28b82;">Delete</a>
                     </div>
                 </div>"#,
                 esc_html(&item.filename),
@@ -2981,7 +3416,7 @@ mod android_entry {
         }
         if rows.is_empty() {
             rows = format!(
-                r#"<div style="padding:14px;background:{card};border-radius:10px;color:#94a3b8;">No downloads yet.</div>"#
+                r#"<div style="padding:18px;background:{card};border:1px solid {border};border-radius:14px;color:{muted};font-size:13px;">Files you download appear here.</div>"#
             );
         }
         format!(
@@ -2990,9 +3425,11 @@ mod android_entry {
             </head>
             <body style="margin:0;background:{bg};color:{fg};">{bar}
             <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">{notice}
-                <h1 style="color:{accent};margin:0;">Downloads ({})</h1>{rows}
-                <a href="cairn://dl-clear-done" style="padding:12px;background:{card};color:#94a3b8;border-radius:10px;">Clear Finished</a>
-                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Back</a>
+                <h1 style="color:{fg};margin:0;font-size:22px;">Downloads ({})</h1>{rows}
+                <div style="display:flex;flex-direction:row;gap:8px;margin-top:6px;">
+                    <a href="cairn://dl-clear-done" style="flex-grow:1;padding:10px 14px;background:{card};border:1px solid {border};color:{muted};border-radius:20px;font-size:12px;">Clear finished</a>
+                    <a href="cairn://back" style="flex-grow:1;padding:10px 14px;background:{accent};color:#202124;border-radius:20px;font-size:12px;font-weight:bold;">Done</a>
+                </div>
             </div>{dock}</body></html>"#,
             dl.items.len()
         )
@@ -3391,8 +3828,18 @@ mod android_entry {
         loading: bool,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false);
+        let (bg, card, fg, accent, border, muted) = chrome_colors(dark, false);
+        let accent_fg = if dark { "#202124" } else { "#ffffff" };
+        let bar = chrome_top_bar_html(
+            dark,
+            false,
+            tab_count,
+            safe,
+            "cairn://search",
+            loading,
+            false,
+            false,
+        );
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let instant_owned = if resp.is_some() {
@@ -3405,9 +3852,9 @@ mod android_entry {
             .or(instant_owned.as_ref())
             .map(|a| {
                 format!(
-                    r#"<div style="padding:14px;background:{card};border:1px solid {accent};border-radius:12px;">
+                    r#"<div style="padding:14px 16px;background:{card};border:1px solid {accent};border-radius:16px;">
                         <div style="font-size:11px;color:{accent};font-weight:bold;">{}</div>
-                        <div style="font-size:16px;color:{fg};font-weight:bold;">{} = {}</div>
+                        <div style="font-size:18px;color:{fg};font-weight:bold;">{} = {}</div>
                     </div>"#,
                     esc_html(a.kind),
                     esc_html(&a.expression),
@@ -3417,12 +3864,11 @@ mod android_entry {
             .unwrap_or_default();
 
         let status_text = if loading {
-            "Searching live with Cairn Search...".to_string()
+            "Fusing DDG, Bing, Google News & Brave via RRF...".to_string()
         } else if let Some(r) = resp {
             format!(
-                "{} result(s) from Cairn Search (total matches: {})",
-                r.hits.len(),
-                r.total_matches
+                "{} result(s) • Cairn Search v0.8 (RRF + Dory learned)",
+                r.hits.len()
             )
         } else {
             "Preparing Cairn Search...".to_string()
@@ -3435,14 +3881,14 @@ mod android_entry {
             let mut chips = String::new();
             for (_, sugg) in r.spell_suggestions.iter().take(4) {
                 chips.push_str(&format!(
-                    r#"<a href="cairn://search?q={}" style="padding:6px 10px;background:{card};color:{accent};border-radius:8px;font-size:12px;">{}</a>"#,
+                    r#"<a href="cairn://search?q={}" style="padding:6px 12px;background:{card};border:1px solid {border};color:{accent};border-radius:18px;font-size:12px;">{}</a>"#,
                     encode_query(sugg),
                     esc_html(sugg)
                 ));
             }
             spell_html = format!(
                 r#"<div style="display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;">
-                    <span style="font-size:12px;color:#94a3b8;">Did you mean:</span>{chips}
+                    <span style="font-size:12px;color:{muted};">Did you mean:</span>{chips}
                 </div>"#
             );
         }
@@ -3451,50 +3897,59 @@ mod android_entry {
         if let Some(r) = resp {
             let qid = r.query_id;
             for hit in &r.hits {
+                let host = extract_host(&hit.url);
+                let monogram = host
+                    .chars()
+                    .find(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .unwrap_or('C');
                 let badge = if hit.is_live {
                     if hit.source.is_empty() {
                         "Live".to_string()
                     } else {
-                        format!("Live • {}", hit.source)
+                        hit.source.to_ascii_uppercase()
                     }
                 } else if hit.learned {
-                    "Indexed • Learned".to_string()
+                    "LEARNED".to_string()
                 } else {
-                    "Indexed".to_string()
+                    "INDEXED".to_string()
                 };
                 let snippet = if hit.snippet.is_empty() {
                     String::new()
                 } else {
                     format!(
-                        r#"<div style="font-size:12px;color:{fg};line-height:1.4;">{}</div>"#,
+                        r#"<div style="font-size:12px;color:{fg};line-height:1.45;">{}</div>"#,
                         esc_html(&hit.snippet)
                     )
                 };
                 results_html.push_str(&format!(
-                    r#"<a href="cairn://search-open/{qid}/{}" style="display:flex;flex-direction:column;gap:4px;padding:12px 14px;background:{card};border-radius:12px;color:{fg};">
-                        <div style="font-size:11px;color:{accent};font-weight:bold;">{}</div>
-                        <div style="font-size:15px;color:{fg};font-weight:bold;">{}</div>
-                        <div style="font-size:11px;color:#94a3b8;">{}</div>
+                    r#"<a href="cairn://search-open/{qid}/{}" style="display:flex;flex-direction:column;gap:5px;padding:12px 14px;background:{card};border:1px solid {border};border-radius:16px;color:{fg};">
+                        <div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                            <div style="padding:3px 7px;background:{bg};border:1px solid {border};border-radius:12px;font-size:10px;font-weight:bold;color:{accent};">{monogram}</div>
+                            <div style="flex-grow:1;font-size:11px;color:{muted};">{}</div>
+                            <div style="font-size:10px;color:{accent};font-weight:bold;">{}</div>
+                        </div>
+                        <div style="font-size:15px;color:{accent};font-weight:bold;">{}</div>
                         {snippet}
                     </a>"#,
                     hit.doc_id,
+                    esc_html(&host),
                     esc_html(&badge),
                     esc_html(&hit.title),
-                    esc_html(&hit.url),
                 ));
             }
         }
         if results_html.is_empty() {
             if loading {
                 results_html = format!(
-                    r#"<div style="padding:16px;background:{card};border-radius:12px;color:#94a3b8;">Fetching ranked web results via Cairn Search...</div>"#
+                    r#"<div style="padding:18px;background:{card};border:1px solid {border};border-radius:16px;color:{muted};font-size:13px;">Gathering ranked results from DuckDuckGo, Google, Brave, Bing &amp; Wiki...</div>"#
                 );
             } else {
                 results_html = format!(
-                    r#"<div style="padding:16px;background:{card};border-radius:12px;display:flex;flex-direction:column;gap:10px;">
+                    r#"<div style="padding:18px;background:{card};border:1px solid {border};border-radius:16px;display:flex;flex-direction:column;gap:10px;">
                         <div style="color:{fg};font-weight:bold;">No live Cairn Search results yet</div>
-                        <div style="font-size:12px;color:#94a3b8;">Check your internet connection and tap Retry.</div>
-                        <a href="cairn://search-retry" style="padding:10px 14px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Retry Search</a>
+                        <div style="font-size:12px;color:{muted};">Check internet connectivity and tap Retry.</div>
+                        <a href="cairn://search-retry" style="padding:10px 14px;background:{accent};color:{accent_fg};border-radius:20px;font-weight:bold;">Retry Search</a>
                     </div>"#
                 );
             }
@@ -3505,15 +3960,15 @@ mod android_entry {
             && !r.related_queries.is_empty()
         {
             let mut chips = String::new();
-            for rq in r.related_queries.iter().take(5) {
+            for rq in r.related_queries.iter().take(6) {
                 chips.push_str(&format!(
-                    r#"<a href="cairn://search?q={}" style="padding:8px 12px;background:{card};color:{fg};border-radius:10px;font-size:12px;">{}</a>"#,
+                    r#"<a href="cairn://search?q={}" style="padding:8px 12px;background:{card};border:1px solid {border};color:{fg};border-radius:18px;font-size:12px;">{}</a>"#,
                     encode_query(rq),
                     esc_html(rq)
                 ));
             }
             related_html = format!(
-                r#"<div style="font-size:12px;color:#94a3b8;">Related searches</div>
+                r#"<div style="font-size:12px;color:{muted};margin-top:4px;">People also searched for</div>
                 <div style="display:flex;flex-direction:row;flex-wrap:wrap;gap:6px;">{chips}</div>"#
             );
         }
@@ -3523,13 +3978,12 @@ mod android_entry {
             <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
             </head>
             <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:16px;display:flex;flex-direction:column;gap:10px;">{notice}
+            <div style="padding:14px;display:flex;flex-direction:column;gap:10px;">{notice}
                 <div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
-                    <h1 style="flex-grow:1;color:{accent};margin:0;font-size:20px;">Cairn Search</h1>
-                    <a href="cairn://search-retry" style="padding:8px 12px;background:{card};color:{accent};border-radius:10px;font-size:12px;font-weight:bold;">Retry</a>
+                    <a href="cairn://omnibox" style="flex-grow:1;padding:12px 16px;background:{card};border:1px solid {accent};border-radius:26px;color:{fg};font-size:14px;">{}</a>
+                    <a href="cairn://search-retry" style="padding:10px 14px;background:{card};border:1px solid {border};color:{accent};border-radius:20px;font-size:12px;font-weight:bold;">Retry</a>
                 </div>
-                <a href="cairn://omnibox" style="padding:12px 14px;background:{card};border:1px solid {accent};border-radius:14px;color:{fg};font-size:14px;">{}</a>
-                <div style="font-size:12px;color:#94a3b8;">{status_text}</div>
+                <div style="font-size:11px;color:{muted};">{status_text}</div>
                 {instant_html}
                 {spell_html}
                 <div style="display:flex;flex-direction:column;gap:8px;">{results_html}</div>

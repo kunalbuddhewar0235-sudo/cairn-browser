@@ -12,7 +12,12 @@ use cairn_gfx::{DisplayList, Rasterizer, build_display_list_full, decode_image_b
 use cairn_js::{HostState, JsRuntime};
 use cairn_layout::{LayoutTree, compute_layout};
 use cairn_media::{CodecSupport, MediaElementState, can_play_type};
-use cairn_net::{BrowserNetworkClient, CspPolicy, NetworkRequest};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cairn_net::{
+    BrowserNetworkClient, CspPolicy, NetworkRequest, NetworkResponse, SharedNetworkState,
+};
 use cairn_search::inspect_url_safety;
 use cairn_search::url::ParsedUrl;
 
@@ -87,8 +92,27 @@ pub struct CairnPageEngine {
 
 impl CairnPageEngine {
     pub fn new(is_mobile: bool, reject_third_party_cookies: bool, ephemeral: bool) -> Self {
+        Self::new_with_shared(
+            is_mobile,
+            reject_third_party_cookies,
+            ephemeral,
+            Arc::new(SharedNetworkState::new()),
+        )
+    }
+
+    pub fn new_with_shared(
+        is_mobile: bool,
+        reject_third_party_cookies: bool,
+        ephemeral: bool,
+        shared: Arc<SharedNetworkState>,
+    ) -> Self {
         let ua = user_agent(is_mobile);
-        let mut network = BrowserNetworkClient::new(ua, reject_third_party_cookies, ephemeral);
+        let mut network = BrowserNetworkClient::new_with_shared(
+            ua,
+            reject_third_party_cookies,
+            ephemeral,
+            shared,
+        );
         network.set_client_hints(client_hints(true));
         Self {
             url: "about:blank".to_string(),
@@ -293,6 +317,7 @@ impl CairnPageEngine {
         // Stage 3: Parse stylesheets (external <link> + inline <style>).
         self.stylesheets.clear();
         if allow_network {
+            let mut css_urls = Vec::new();
             for href in &parsed.stylesheets {
                 if let Some(full_css_url) = resolve_relative(url, href) {
                     if !adblock_allow(&full_css_url, &host) {
@@ -312,31 +337,31 @@ impl CairnPageEngine {
                         );
                         continue;
                     }
-                    let mut req = NetworkRequest::get(&full_css_url);
-                    req.referrer = Some(url.to_string());
-                    req.is_top_level_nav = false;
-                    req.with_credentials = false;
-                    match self.network.fetch(&req) {
-                        Ok(r) if (200..300).contains(&r.status) => {
-                            self.stylesheets.push(parse_stylesheet(&r.text_lossy()));
-                            self.last_external_css += 1;
-                        }
-                        Ok(r) => {
-                            self.diagnostics.record(
-                                &host,
-                                CompatCategory::NetworkFailure,
-                                "stylesheet_http",
-                                format!("HTTP {} for {full_css_url}", r.status),
-                            );
-                        }
-                        Err(e) => {
-                            self.diagnostics.record(
-                                &host,
-                                CompatCategory::NetworkFailure,
-                                "stylesheet_fetch",
-                                e,
-                            );
-                        }
+                    css_urls.push(full_css_url);
+                }
+            }
+            let css_results = fetch_batch_parallel(&self.network, &css_urls, url);
+            for (full_css_url, fetch_res) in css_urls.into_iter().zip(css_results) {
+                match fetch_res {
+                    Ok(r) if (200..300).contains(&r.status) => {
+                        self.stylesheets.push(parse_stylesheet(&r.text_lossy()));
+                        self.last_external_css += 1;
+                    }
+                    Ok(r) => {
+                        self.diagnostics.record(
+                            &host,
+                            CompatCategory::NetworkFailure,
+                            "stylesheet_http",
+                            format!("HTTP {} for {full_css_url}", r.status),
+                        );
+                    }
+                    Err(e) => {
+                        self.diagnostics.record(
+                            &host,
+                            CompatCategory::NetworkFailure,
+                            "stylesheet_fetch",
+                            e,
+                        );
                     }
                 }
             }
@@ -372,13 +397,46 @@ impl CairnPageEngine {
         let mut layout_ready = !has_scripts;
         self.js = None;
         if allow_scripts && has_scripts {
+            // Pre-filter and fetch all external scripts in parallel while preserving DOM order.
+            let mut ext_script_urls: Vec<(usize, String)> = Vec::new();
+            if allow_network {
+                for (idx, st) in parsed.scripts.iter().enumerate() {
+                    if let Some(ref src) = st.src
+                        && let Some(full_js_url) = resolve_relative(url, src)
+                        && adblock_allow(&full_js_url, &host)
+                        && csp.is_none_or(|pol| {
+                            parsed_page_url.as_ref().is_none_or(|pg| {
+                                ParsedUrl::parse(&full_js_url)
+                                    .is_ok_and(|ru| pol.allows_resource("script-src", pg, &ru))
+                            })
+                        })
+                    {
+                        ext_script_urls.push((idx, full_js_url));
+                    }
+                }
+            }
+            let raw_urls: Vec<String> = ext_script_urls.iter().map(|(_, u)| u.clone()).collect();
+            let prefetched_js_vec = fetch_batch_parallel(&self.network, &raw_urls, url);
+            let mut prefetched_js: std::collections::HashMap<
+                usize,
+                (String, Result<NetworkResponse, String>),
+            > = ext_script_urls
+                .into_iter()
+                .zip(prefetched_js_vec)
+                .map(|((idx, u), r)| (idx, (u, r)))
+                .collect();
+
             let js_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let ua = user_agent(self.is_mobile);
                 let mut js_host = HostState::new(self.dom.clone(), url, ua);
                 js_host.csp = csp.cloned();
                 if allow_network {
-                    let mut fallback_net =
-                        BrowserNetworkClient::new(user_agent(self.is_mobile), true, false);
+                    let mut fallback_net = BrowserNetworkClient::new_with_shared(
+                        user_agent(self.is_mobile),
+                        true,
+                        false,
+                        self.network.shared_state(),
+                    );
                     fallback_net.set_client_hints(client_hints(true));
                     let temp_net = std::mem::replace(&mut self.network, fallback_net);
                     js_host.network = Some(temp_net);
@@ -387,29 +445,12 @@ impl CairnPageEngine {
                     Ok(mut rt) => {
                         let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
                         for (idx, st) in parsed.scripts.iter().enumerate() {
-                            if let Some(ref src) = st.src {
+                            if st.src.is_some() {
                                 if !allow_network {
                                     continue;
                                 }
-                                if let Some(full_js_url) = resolve_relative(url, src)
-                                    && adblock_allow(&full_js_url, &host)
-                                    && csp.is_none_or(|pol| {
-                                        parsed_page_url.as_ref().is_none_or(|pg| {
-                                            ParsedUrl::parse(&full_js_url).is_ok_and(|ru| {
-                                                pol.allows_resource("script-src", pg, &ru)
-                                            })
-                                        })
-                                    })
-                                {
-                                    let mut req = NetworkRequest::get(&full_js_url);
-                                    req.referrer = Some(url.to_string());
-                                    req.is_top_level_nav = false;
-                                    req.with_credentials = false;
-                                    let fetch_res = {
-                                        let mut h = rt.host.borrow_mut();
-                                        h.network.as_mut().map(|n| n.fetch(&req))
-                                    };
-                                    match fetch_res {
+                                if let Some((full_js_url, fetch_res)) = prefetched_js.remove(&idx) {
+                                    match Some(fetch_res) {
                                         Some(Ok(r)) if (200..300).contains(&r.status) => {
                                             let code = r.text_lossy();
                                             let eval_res = if st.is_module {
@@ -567,6 +608,7 @@ impl CairnPageEngine {
         // Stage 6: Fetch and decode images within memory budget (optional).
         if allow_network {
             let img_srcs = self.collect_image_srcs();
+            let mut img_jobs: Vec<(String, String)> = Vec::new();
             for src in img_srcs.into_iter().take(12) {
                 if self.rasterizer.image_cache.contains_key(&src) {
                     continue;
@@ -583,14 +625,12 @@ impl CairnPageEngine {
                 {
                     continue;
                 }
-                let mut req = NetworkRequest::get(&full_url);
-                req.referrer = Some(url.to_string());
-                req.is_top_level_nav = false;
-                req.with_credentials = false;
-                if let Ok(r) = self.network.fetch(&req)
-                    && (200..300).contains(&r.status)
-                    && let Ok(decoded) = decode_image_bytes(&r.body)
-                {
+                img_jobs.push((src, full_url));
+            }
+            let img_urls: Vec<String> = img_jobs.iter().map(|(_, u)| u.clone()).collect();
+            let fetched_imgs = fetch_and_decode_images_parallel(&self.network, &img_urls, url);
+            for ((src, _), maybe_img) in img_jobs.into_iter().zip(fetched_imgs) {
+                if let Some(decoded) = maybe_img {
                     self.rasterizer.insert_image(src, decoded);
                     self.last_images_loaded += 1;
                 }
@@ -744,6 +784,16 @@ impl CairnPageEngine {
                 "Canvas 2D and WebGL 1/2 GLSL-VM software rasterizer implemented; hardware GPU requires Vulkan ICD",
             );
         }
+    }
+
+    /// Case-insensitive Find-in-Page occurrence count across document text nodes.
+    pub fn find_text_occurrences(&self, needle: &str) -> usize {
+        let q = needle.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return 0;
+        }
+        let body_text = self.dom.text_content(self.dom.root).to_ascii_lowercase();
+        body_text.matches(&q).count()
     }
 
     fn collect_image_srcs(&self) -> Vec<String> {
@@ -1118,6 +1168,125 @@ pub fn resolve_relative(base: &str, href: &str) -> Option<String> {
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+const SUBRESOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PARALLEL_FETCHES: usize = 6;
+
+fn fetch_batch_parallel(
+    base: &BrowserNetworkClient,
+    urls: &[String],
+    page_url: &str,
+) -> Vec<Result<NetworkResponse, String>> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    if urls.len() == 1 {
+        let mut req = NetworkRequest::get(&urls[0]);
+        req.referrer = Some(page_url.to_string());
+        req.is_top_level_nav = false;
+        req.with_credentials = false;
+        let mut worker = base.subresource_worker(SUBRESOURCE_TIMEOUT);
+        return vec![worker.fetch(&req)];
+    }
+    let slots: Vec<std::sync::Mutex<Option<Result<NetworkResponse, String>>>> = (0..urls.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = urls.len().min(MAX_PARALLEL_FETCHES);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let slots_ref = &slots;
+            let idx_ref = &next_idx;
+            s.spawn(move || {
+                let mut client = base.subresource_worker(SUBRESOURCE_TIMEOUT);
+                loop {
+                    let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= urls.len() {
+                        break;
+                    }
+                    let mut req = NetworkRequest::get(&urls[i]);
+                    req.referrer = Some(page_url.to_string());
+                    req.is_top_level_nav = false;
+                    req.with_credentials = false;
+                    let res = client.fetch(&req);
+                    if let Ok(mut slot) = slots_ref[i].lock() {
+                        *slot = Some(res);
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err("subresource fetch aborted".to_string()))
+        })
+        .collect()
+}
+
+fn fetch_and_decode_images_parallel(
+    base: &BrowserNetworkClient,
+    urls: &[String],
+    page_url: &str,
+) -> Vec<Option<cairn_gfx::DecodedImage>> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    if urls.len() == 1 {
+        let mut req = NetworkRequest::get(&urls[0]);
+        req.referrer = Some(page_url.to_string());
+        req.is_top_level_nav = false;
+        req.with_credentials = false;
+        let mut worker = base.subresource_worker(SUBRESOURCE_TIMEOUT);
+        let decoded = worker
+            .fetch(&req)
+            .ok()
+            .filter(|r| (200..300).contains(&r.status))
+            .and_then(|r| decode_image_bytes(&r.body).ok());
+        return vec![decoded];
+    }
+    let slots: Vec<std::sync::Mutex<Option<cairn_gfx::DecodedImage>>> = (0..urls.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = urls.len().min(MAX_PARALLEL_FETCHES);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let slots_ref = &slots;
+            let idx_ref = &next_idx;
+            s.spawn(move || {
+                let mut client = base.subresource_worker(SUBRESOURCE_TIMEOUT);
+                loop {
+                    let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= urls.len() {
+                        break;
+                    }
+                    let mut req = NetworkRequest::get(&urls[i]);
+                    req.referrer = Some(page_url.to_string());
+                    req.is_top_level_nav = false;
+                    req.with_credentials = false;
+                    let decoded = client
+                        .fetch(&req)
+                        .ok()
+                        .filter(|r| (200..300).contains(&r.status))
+                        .and_then(|r| decode_image_bytes(&r.body).ok());
+                    if let Some(img) = decoded
+                        && let Ok(mut slot) = slots_ref[i].lock()
+                    {
+                        *slot = Some(img);
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().ok().flatten())
+        .collect()
 }
 
 #[cfg(test)]

@@ -32,11 +32,11 @@ The GitHub Actions workflow in `.github/workflows/android.yml` installs the Andr
 ## Architecture
 
 - Android ARM64 mobile-only target (`desktop-gui`, `winit`, `softbuffer`, `src/gui.rs`, and Desktop viewport toggles removed).
-- Honest `Mozilla/5.0 (Linux; Android 15; Mobile) CairnEngine/0.20.0 CairnBrowser/0.20.0` User-Agent plus `Sec-CH-UA*` Client Hints (`Platform-Version: "15.0.0"`) and `Accept-Language` (never spoofs Chrome, Blink, Gecko, Firefox, Safari, or WebKit).
-- Custom Rust DOM/CSS/layout engine with UTF-8-safe HTML5/CSS parsing, image OOM limits, DPR-scaled display lists, anti-aliased rounded borders, and safe-area edge-to-edge insets.
+- Honest `Mozilla/5.0 (Linux; Android 15; Mobile) CairnEngine/0.21.0 CairnBrowser/0.21.0` User-Agent plus `Sec-CH-UA*` Client Hints (`Platform-Version: "15.0.0"`) and `Accept-Language` (never spoofs Chrome, Blink, Gecko, Firefox, Safari, or WebKit).
+- Chrome-inspired Material You mobile UI across Home/NTP (4×2 shortcuts & Incognito NTP), rounded pill top omnibox with square tab counter & 3-dot overflow menu, 2-column tab switcher grid, Chrome-style menu with Find in Page & Share/Copy URL, clean SERP cards, Downloads, and Settings palette.
+- Faster page loading via cross-tab `SharedNetworkState` (isolated per Incognito tab), `TCP_NODELAY`, HTTP/1.1 keep-alive connection pooling with exact `Content-Length`/chunked framing, 5 s subresource timeout, and bounded parallel fetching (`std::thread::scope`) for external CSS, JS (executed in DOM order), and decoded images.
 - Background 8 MiB stack website loader (`cairn-loader`) with `catch_unwind` isolation around both page loading and Boa JS evaluation to prevent Android main-thread stack overflows and ANRs.
-- Unified v0.13.0-style pure-Rust OLED dark/light mobile UI across Home, Top Nav, Bottom Dock, Tabs, Downloads, Games, Bookmarks, Shield, Search, Diagnostics, and Settings palette.
-- Integrated asynchronous Cairn Search as default (`cairn-search` with query-keyed live result caching, instant answers, spell suggestions, related queries, and WAL-persisted click learning).
+- Integrated asynchronous Cairn Search v0.8.0 (`cairn-search` with weighted RRF fusion, tracking-parameter stripping, keyless DuckDuckGo/Bing/Mojeek/Google News RSS/Google & DDG Suggest + optional encrypted Brave Search & Google CSE API keys, query-keyed live cache, instant answers, spell suggestions, and WAL-persisted Dory-inspired click learning).
 - Boa-based JavaScript runtime (lazily skipped on scriptless internal pages).
 - rustls TLS with strict certificate validation, origin-partitioned cache, CORS preflight, and CSP enforcement.
 - Naga/wgpu Vulkan rendering.

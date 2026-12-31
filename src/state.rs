@@ -343,7 +343,9 @@ pub const DEFAULT_MENU_PINS: [&str; 6] = [
     "video_assistant",
 ];
 
-pub const ALL_MENU_ACTIONS: [(&str, &str, &str); 11] = [
+pub const ALL_MENU_ACTIONS: [(&str, &str, &str); 13] = [
+    ("find", "Find in Page", "cairn://find"),
+    ("share", "Share / Copy URL", "cairn://share"),
     ("reader", "Reader Mode", "cairn://reader"),
     ("zoom_out", "Zoom Out -", "cairn://zoom/out"),
     ("zoom_in", "Zoom In +", "cairn://zoom/in"),
@@ -661,6 +663,12 @@ pub struct BrowserState {
     pub favorites: Vec<FavoriteSite>,
     pub closed_tabs: Vec<ClosedTabRecord>,
     pub tab_groups: Vec<String>,
+    /// Optional user-supplied Brave Search API key (encrypted via Cairn Shield in prefs.cairn.enc).
+    pub brave_api_key: String,
+    /// Optional user-supplied Google Programmable Search API key (encrypted in prefs.cairn.enc).
+    pub google_api_key: String,
+    /// Optional user-supplied Google Programmable Search Engine CX ID (encrypted in prefs.cairn.enc).
+    pub google_cx: String,
 }
 
 impl BrowserState {
@@ -703,6 +711,9 @@ impl BrowserState {
                 "Work".to_string(),
                 "Reading".to_string(),
             ],
+            brave_api_key: String::new(),
+            google_api_key: String::new(),
+            google_cx: String::new(),
         }
     }
 
@@ -1112,6 +1123,9 @@ impl BrowserState {
         o.insert("anti_fingerprint", Json::Bool(self.anti_fingerprint));
         o.insert("reject_cookies", Json::Bool(self.reject_cookies));
         o.insert("hide_newsletters", Json::Bool(self.hide_newsletters));
+        o.insert("brave_api_key", Json::String(self.brave_api_key.clone()));
+        o.insert("google_api_key", Json::String(self.google_api_key.clone()));
+        o.insert("google_cx", Json::String(self.google_cx.clone()));
         o.insert(
             "recent_searches",
             Json::Array(
@@ -1360,6 +1374,15 @@ impl BrowserState {
             if !loaded.is_empty() {
                 self.favorites = loaded;
             }
+        }
+        if let Some(v) = json.get("brave_api_key").and_then(Json::as_str) {
+            self.brave_api_key = v.trim().to_string();
+        }
+        if let Some(v) = json.get("google_api_key").and_then(Json::as_str) {
+            self.google_api_key = v.trim().to_string();
+        }
+        if let Some(v) = json.get("google_cx").and_then(Json::as_str) {
+            self.google_cx = v.trim().to_string();
         }
         if let Some(arr) = json.get("tab_groups").and_then(Json::as_array) {
             for g in arr.iter().filter_map(Json::as_str) {

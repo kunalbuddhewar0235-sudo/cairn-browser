@@ -11,9 +11,9 @@ pub mod security;
 pub mod ws;
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cairn_search::inspect_url_safety;
@@ -30,8 +30,121 @@ pub use security::{
 };
 pub use ws::{WsFrame, WsOpcode, build_handshake_request, decode_frame, encode_client_frame};
 
-const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
-const DNS_CACHE_MAX: usize = 256;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_CACHE_MAX: usize = 512;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(25);
+const POOL_MAX_PER_ORIGIN: usize = 4;
+const POOL_MAX_TOTAL: usize = 32;
+const HTTP_CACHE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+enum PooledStream {
+    Http(TcpStream),
+    Https(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl PooledStream {
+    fn set_timeouts(&self, timeout: Duration) {
+        let tcp = match self {
+            Self::Http(s) => s,
+            Self::Https(tls) => &tls.sock,
+        };
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let _ = tcp.set_write_timeout(Some(timeout));
+    }
+}
+
+/// Cross-tab, cross-load shared DNS cache, HTTP cache, HSTS table, and HTTP/1.1 keep-alive pool.
+///
+/// Strictly partitioned: private/incognito tabs MUST construct their own isolated instance via
+/// `SharedNetworkState::new()` so zero DNS/cache/socket state leaks across privacy boundaries.
+pub struct SharedNetworkState {
+    dns_cache: Mutex<HashMap<String, (SocketAddr, Instant)>>,
+    http_cache: Mutex<HttpCache>,
+    hsts: Mutex<HashMap<String, (Instant, bool)>>,
+    idle_pool: Mutex<HashMap<String, Vec<(PooledStream, Instant)>>>,
+}
+
+impl Default for SharedNetworkState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedNetworkState {
+    pub fn new() -> Self {
+        Self {
+            dns_cache: Mutex::new(HashMap::new()),
+            http_cache: Mutex::new(HttpCache::new(HTTP_CACHE_BUDGET_BYTES)),
+            hsts: Mutex::new(HashMap::new()),
+            idle_pool: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn clear_ephemeral(&self) {
+        if let Ok(mut d) = self.dns_cache.lock() {
+            d.clear();
+        }
+        if let Ok(mut c) = self.http_cache.lock() {
+            c.prune_expired();
+        }
+        if let Ok(mut pool) = self.idle_pool.lock() {
+            pool.retain(|_, v| {
+                v.retain(|(_, ts)| ts.elapsed() < POOL_IDLE_TTL);
+                !v.is_empty()
+            });
+        }
+    }
+
+    pub fn clear_all(&self) {
+        if let Ok(mut d) = self.dns_cache.lock() {
+            d.clear();
+        }
+        if let Ok(mut c) = self.http_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut pool) = self.idle_pool.lock() {
+            pool.clear();
+        }
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.http_cache.lock().map(|c| c.total_bytes()).unwrap_or(0)
+    }
+
+    fn take_idle(&self, key: &str) -> Option<PooledStream> {
+        let mut pool = self.idle_pool.lock().ok()?;
+        let list = pool.get_mut(key)?;
+        while let Some((stream, ts)) = list.pop() {
+            if ts.elapsed() < POOL_IDLE_TTL {
+                return Some(stream);
+            }
+        }
+        pool.remove(key);
+        None
+    }
+
+    fn return_idle(&self, key: String, stream: PooledStream) {
+        let Ok(mut pool) = self.idle_pool.lock() else {
+            return;
+        };
+        let total: usize = pool.values().map(Vec::len).sum();
+        if total >= POOL_MAX_TOTAL {
+            pool.retain(|_, v| {
+                v.retain(|(_, ts)| ts.elapsed() < POOL_IDLE_TTL);
+                !v.is_empty()
+            });
+            let total2: usize = pool.values().map(Vec::len).sum();
+            if total2 >= POOL_MAX_TOTAL {
+                return;
+            }
+        }
+        let list = pool.entry(key).or_default();
+        if list.len() < POOL_MAX_PER_ORIGIN {
+            list.push((stream, Instant::now()));
+        }
+    }
+}
 
 pub type RawHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
@@ -108,10 +221,7 @@ fn shared_tls_config() -> Arc<ClientConfig> {
 
 pub struct BrowserNetworkClient {
     pub cookies: CookieJar,
-    pub cache: HttpCache,
-    dns_cache: HashMap<String, (SocketAddr, Instant)>,
-    /// Bounded HSTS cache: `host -> (expires_at, include_subdomains)`.
-    hsts: HashMap<String, (Instant, bool)>,
+    shared: Arc<SharedNetworkState>,
     pub hsts_upgrades: usize,
     pub user_agent: String,
     pub client_hints: Vec<(String, String)>,
@@ -129,21 +239,55 @@ impl BrowserNetworkClient {
         reject_third_party_cookies: bool,
         ephemeral: bool,
     ) -> Self {
+        Self::new_with_shared(
+            user_agent,
+            reject_third_party_cookies,
+            ephemeral,
+            Arc::new(SharedNetworkState::new()),
+        )
+    }
+
+    pub fn new_with_shared(
+        user_agent: impl Into<String>,
+        reject_third_party_cookies: bool,
+        ephemeral: bool,
+        shared: Arc<SharedNetworkState>,
+    ) -> Self {
         Self {
             cookies: CookieJar::new(reject_third_party_cookies, ephemeral),
-            cache: HttpCache::new(16 * 1024 * 1024),
-            dns_cache: HashMap::new(),
-            hsts: HashMap::new(),
+            shared,
             hsts_upgrades: 0,
             user_agent: user_agent.into(),
             client_hints: Vec::new(),
             referrer_policy: ReferrerPolicy::StrictOriginWhenCrossOrigin,
             https_only: false,
             send_gpc_dnt: true,
-            timeout: Duration::from_secs(12),
+            timeout: Duration::from_secs(10),
             max_body_bytes: 8 * 1024 * 1024,
             max_redirects: 8,
         }
+    }
+
+    /// Lightweight worker sharing DNS/HTTP/HSTS/keep-alive pool with an isolated empty CookieJar
+    /// for parallel credential-less subresource fetching (CSS, JS, images).
+    pub fn subresource_worker(&self, timeout: Duration) -> Self {
+        Self {
+            cookies: CookieJar::new(true, true),
+            shared: Arc::clone(&self.shared),
+            hsts_upgrades: 0,
+            user_agent: self.user_agent.clone(),
+            client_hints: self.client_hints.clone(),
+            referrer_policy: self.referrer_policy,
+            https_only: self.https_only,
+            send_gpc_dnt: self.send_gpc_dnt,
+            timeout,
+            max_body_bytes: self.max_body_bytes,
+            max_redirects: self.max_redirects,
+        }
+    }
+
+    pub fn shared_state(&self) -> Arc<SharedNetworkState> {
+        Arc::clone(&self.shared)
     }
 
     pub fn set_client_hints(&mut self, hints: Vec<(&str, String)>) {
@@ -166,32 +310,37 @@ impl BrowserNetworkClient {
         }
         let h = host.to_ascii_lowercase();
         let Some(secs) = max_age else { return };
+        let Ok(mut hsts) = self.shared.hsts.lock() else {
+            return;
+        };
         if secs == 0 {
-            self.hsts.remove(&h);
+            hsts.remove(&h);
             return;
         }
-        if self.hsts.len() >= 1024 {
+        if hsts.len() >= 1024 {
             let now = Instant::now();
-            self.hsts.retain(|_, (exp, _)| *exp > now);
-            if self.hsts.len() >= 1024 {
-                self.hsts.clear();
+            hsts.retain(|_, (exp, _)| *exp > now);
+            if hsts.len() >= 1024 {
+                hsts.clear();
             }
         }
-        self.hsts
-            .insert(h, (Instant::now() + Duration::from_secs(secs), include_sub));
+        hsts.insert(h, (Instant::now() + Duration::from_secs(secs), include_sub));
     }
 
     pub fn should_upgrade_hsts(&self, host: &str) -> bool {
         let h = host.to_ascii_lowercase();
         let now = Instant::now();
-        if let Some((exp, _)) = self.hsts.get(&h)
+        let Ok(hsts) = self.shared.hsts.lock() else {
+            return false;
+        };
+        if let Some((exp, _)) = hsts.get(&h)
             && *exp > now
         {
             return true;
         }
         let mut rest = h.as_str();
         while let Some((_first, parent)) = rest.split_once('.') {
-            if let Some((exp, true)) = self.hsts.get(parent)
+            if let Some((exp, true)) = hsts.get(parent)
                 && *exp > now
             {
                 return true;
@@ -203,17 +352,23 @@ impl BrowserNetworkClient {
 
     pub fn clear_for_origin(&mut self, host: &str) {
         self.cookies.clear_for_origin(host);
-        self.hsts.remove(&host.to_ascii_lowercase());
+        if let Ok(mut hsts) = self.shared.hsts.lock() {
+            hsts.remove(&host.to_ascii_lowercase());
+        }
     }
 
     pub fn clear_ephemeral_caches(&mut self) {
-        self.dns_cache.clear();
-        self.cache.prune_expired();
+        self.shared.clear_ephemeral();
     }
 
-    fn resolve_cached(&mut self, host: &str, port: u16) -> Result<SocketAddr, String> {
+    pub fn clear_all_caches(&mut self) {
+        self.shared.clear_all();
+    }
+
+    fn resolve_cached(&self, host: &str, port: u16) -> Result<SocketAddr, String> {
         let key = format!("{host}:{port}");
-        if let Some(&(addr, ts)) = self.dns_cache.get(&key)
+        if let Ok(cache) = self.shared.dns_cache.lock()
+            && let Some(&(addr, ts)) = cache.get(&key)
             && ts.elapsed() < DNS_CACHE_TTL
         {
             return Ok(addr);
@@ -223,14 +378,15 @@ impl BrowserNetworkClient {
             .map_err(|e| format!("dns failed for {host}: {e}"))?
             .next()
             .ok_or_else(|| format!("no address for {host}"))?;
-        if self.dns_cache.len() >= DNS_CACHE_MAX {
-            self.dns_cache
-                .retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
-            if self.dns_cache.len() >= DNS_CACHE_MAX {
-                self.dns_cache.clear();
+        if let Ok(mut cache) = self.shared.dns_cache.lock() {
+            if cache.len() >= DNS_CACHE_MAX {
+                cache.retain(|_, (_, ts)| ts.elapsed() < DNS_CACHE_TTL);
+                if cache.len() >= DNS_CACHE_MAX {
+                    cache.clear();
+                }
             }
+            cache.insert(key, (sock_addr, Instant::now()));
         }
-        self.dns_cache.insert(key, (sock_addr, Instant::now()));
         Ok(sock_addr)
     }
 
@@ -288,7 +444,8 @@ impl BrowserNetworkClient {
                     ),
                 ];
                 preflight_headers.push(("User-Agent".to_string(), self.user_agent.clone()));
-                let (status, headers, _) = send_http1(
+                let (status, headers, _) = send_http1_pooled(
+                    &self.shared,
                     &parsed,
                     sock_addr,
                     "OPTIONS",
@@ -314,10 +471,16 @@ impl BrowserNetworkClient {
             };
 
             // Serve fresh cache entry on GET requests without Range override (LRU updated).
-            if cur_method == "GET"
-                && req.range.is_none()
-                && let Some(cached) = self.cache.get_fresh_lru(&cache_key)
-            {
+            let fresh_cached = if cur_method == "GET" && req.range.is_none() {
+                self.shared
+                    .http_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get_fresh_lru(&cache_key).cloned())
+            } else {
+                None
+            };
+            if let Some(cached) = fresh_cached {
                 if is_cross_origin {
                     let origin = request_origin
                         .as_deref()
@@ -359,7 +522,7 @@ impl BrowserNetworkClient {
                 "Accept-Encoding".to_string(),
                 "gzip, deflate, br".to_string(),
             ));
-            hdrs.push(("Connection".to_string(), "close".to_string()));
+            hdrs.push(("Connection".to_string(), "keep-alive".to_string()));
             if self.send_gpc_dnt {
                 hdrs.push(("DNT".to_string(), "1".to_string()));
                 hdrs.push(("Sec-GPC".to_string(), "1".to_string()));
@@ -384,7 +547,8 @@ impl BrowserNetworkClient {
             }
             if cur_method == "GET"
                 && req.range.is_none()
-                && let Some(stale) = self.cache.get_any(&cache_key)
+                && let Ok(cache) = self.shared.http_cache.lock()
+                && let Some(stale) = cache.get_any(&cache_key)
             {
                 if let Some(etag) = &stale.etag {
                     hdrs.push(("If-None-Match".to_string(), etag.clone()));
@@ -401,7 +565,8 @@ impl BrowserNetworkClient {
                     sock_addr.ip()
                 ));
             }
-            let (status, resp_headers, raw_body) = send_http1(
+            let (status, resp_headers, raw_body) = send_http1_pooled(
+                &self.shared,
                 &parsed,
                 sock_addr,
                 &cur_method,
@@ -424,10 +589,16 @@ impl BrowserNetworkClient {
             }
 
             // Conditional 304 revalidation
-            if status == 304
-                && cur_method == "GET"
-                && let Some(prev) = self.cache.get_any(&cache_key)
-            {
+            let prev_304 = if status == 304 && cur_method == "GET" {
+                self.shared
+                    .http_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get_any(&cache_key).cloned())
+            } else {
+                None
+            };
+            if let Some(prev) = prev_304 {
                 if is_cross_origin {
                     let origin = request_origin
                         .as_deref()
@@ -492,7 +663,9 @@ impl BrowserNetworkClient {
             }
 
             if cur_method == "GET" && req.range.is_none() {
-                self.cache.store(&cache_key, status, &resp_headers, &body);
+                if let Ok(mut cache) = self.shared.http_cache.lock() {
+                    cache.store(&cache_key, status, &resp_headers, &body);
+                }
             }
             let csp = find_hdr(&resp_headers, "content-security-policy").map(CspPolicy::parse);
             return Ok(NetworkResponse {
@@ -589,7 +762,29 @@ pub fn decompress_body(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<V
     Ok(out)
 }
 
-fn send_http1(
+fn open_stream(
+    url: &ParsedUrl,
+    sock_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<PooledStream, String> {
+    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("connect failed: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    if url.scheme.eq_ignore_ascii_case("https") {
+        let sni = ServerName::try_from(url.host.clone())
+            .map_err(|_| format!("invalid TLS server name: {}", url.host))?;
+        let conn = ClientConnection::new(shared_tls_config(), sni)
+            .map_err(|e| format!("tls init failed: {e}"))?;
+        Ok(PooledStream::Https(Box::new(StreamOwned::new(conn, tcp))))
+    } else {
+        Ok(PooledStream::Http(tcp))
+    }
+}
+
+fn send_http1_pooled(
+    shared: &SharedNetworkState,
     url: &ParsedUrl,
     sock_addr: SocketAddr,
     method: &str,
@@ -598,11 +793,6 @@ fn send_http1(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<RawHttpResponse, String> {
-    let stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
     let path_q = match &url.query {
         Some(q) if !q.is_empty() => format!("{}?{q}", url.path),
         _ => url.path.clone(),
@@ -630,37 +820,190 @@ fn send_http1(
     }
     req_buf.push_str("\r\n");
 
-    let mut raw = Vec::new();
-    if url.scheme.eq_ignore_ascii_case("https") {
-        let sni = ServerName::try_from(url.host.clone())
-            .map_err(|_| format!("invalid TLS server name: {}", url.host))?;
-        let conn = ClientConnection::new(shared_tls_config(), sni)
-            .map_err(|e| format!("tls init failed: {e}"))?;
-        let mut tls = StreamOwned::new(conn, stream);
-        tls.write_all(req_buf.as_bytes())
-            .map_err(|e| format!("tls write: {e}"))?;
-        if let Some(b) = body {
-            tls.write_all(b)
-                .map_err(|e| format!("tls write body: {e}"))?;
+    let origin_key = format!("{}://{}:{}", url.scheme, url.host, url.port);
+    let idempotent = matches!(method, "GET" | "HEAD");
+    let max_attempts = if idempotent { 2 } else { 1 };
+
+    for attempt in 0..max_attempts {
+        let pooled = if attempt == 0 {
+            shared.take_idle(&origin_key)
+        } else {
+            None
+        };
+        let reused = pooled.is_some();
+        let mut stream = match pooled {
+            Some(s) => {
+                s.set_timeouts(timeout);
+                s
+            }
+            None => open_stream(url, sock_addr, timeout)?,
+        };
+
+        let exchange = (|| -> Result<(RawHttpResponse, bool), String> {
+            match &mut stream {
+                PooledStream::Http(s) => {
+                    s.write_all(req_buf.as_bytes())
+                        .map_err(|e| format!("write: {e}"))?;
+                    if let Some(b) = body {
+                        s.write_all(b).map_err(|e| format!("write body: {e}"))?;
+                    }
+                    let _ = s.flush();
+                    read_http1_response(s, method == "HEAD", max_bytes)
+                }
+                PooledStream::Https(tls) => {
+                    tls.write_all(req_buf.as_bytes())
+                        .map_err(|e| format!("tls write: {e}"))?;
+                    if let Some(b) = body {
+                        tls.write_all(b)
+                            .map_err(|e| format!("tls write body: {e}"))?;
+                    }
+                    let _ = tls.flush();
+                    read_http1_response(tls.as_mut(), method == "HEAD", max_bytes)
+                }
+            }
+        })();
+
+        match exchange {
+            Ok((resp, can_reuse)) => {
+                if can_reuse {
+                    shared.return_idle(origin_key, stream);
+                }
+                return Ok(resp);
+            }
+            Err(_e) if reused && idempotent && attempt == 0 => {
+                // Stale keep-alive socket closed by peer; retry once on a fresh socket.
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        let _ = tls.flush();
-        let _ = tls
-            .take(max_bytes.saturating_add(65536) as u64)
-            .read_to_end(&mut raw);
-    } else {
-        let mut s = stream;
-        s.write_all(req_buf.as_bytes())
-            .map_err(|e| format!("write: {e}"))?;
-        if let Some(b) = body {
-            s.write_all(b).map_err(|e| format!("write body: {e}"))?;
+    }
+    Err("HTTP request failed after retry".to_string())
+}
+
+/// Incremental HTTP/1.1 framing reader supporting `Content-Length`, `Transfer-Encoding: chunked`,
+/// header-only statuses (`HEAD`/`204`/`304`/`1xx`), and EOF fallback for `Connection: close`.
+pub fn read_http1_response<R: Read>(
+    reader: &mut R,
+    is_head: bool,
+    max_bytes: usize,
+) -> Result<(RawHttpResponse, bool), String> {
+    let mut br = BufReader::with_capacity(8192, reader);
+    let mut line = String::new();
+    let n = br
+        .read_line(&mut line)
+        .map_err(|e| format!("read status line: {e}"))?;
+    if n == 0 {
+        return Err("empty HTTP response (EOF)".to_string());
+    }
+    let status_line = line.trim_end_matches(['\r', '\n']);
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("invalid HTTP status line: {status_line}"))?;
+
+    let mut headers = Vec::new();
+    let mut header_bytes = n;
+    loop {
+        line.clear();
+        let m = br
+            .read_line(&mut line)
+            .map_err(|e| format!("read header: {e}"))?;
+        if m == 0 {
+            return Err("unexpected EOF while reading HTTP headers".to_string());
         }
-        let _ = s.flush();
-        let _ = s
-            .take(max_bytes.saturating_add(65536) as u64)
-            .read_to_end(&mut raw);
+        header_bytes = header_bytes.saturating_add(m);
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err("HTTP headers exceeded limit".to_string());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
     }
 
-    parse_http_response(&raw, max_bytes)
+    let peer_close =
+        find_hdr(&headers, "connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let is_http10 = status_line.starts_with("HTTP/1.0");
+    let no_body = is_head || matches!(status, 204 | 304) || (100..200).contains(&status);
+
+    let (body, framed_clean) = if no_body {
+        (Vec::new(), true)
+    } else if find_hdr(&headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        read_chunked_stream(&mut br, max_bytes)?
+    } else if let Some(cl_s) = find_hdr(&headers, "content-length")
+        && let Ok(cl) = cl_s.trim().parse::<usize>()
+    {
+        let to_read = cl.min(max_bytes);
+        let mut buf = vec![0u8; to_read];
+        br.read_exact(&mut buf)
+            .map_err(|e| format!("read body ({cl} bytes): {e}"))?;
+        (buf, cl <= max_bytes)
+    } else {
+        let mut buf = Vec::new();
+        let _ = br
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+        }
+        (buf, false)
+    };
+
+    let can_reuse = framed_clean && !peer_close && !is_http10;
+    Ok(((status, headers, body), can_reuse))
+}
+
+fn read_chunked_stream<R: BufRead>(
+    br: &mut R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = br
+            .read_line(&mut line)
+            .map_err(|e| format!("read chunk size: {e}"))?;
+        if n == 0 {
+            return Ok((out, false));
+        }
+        let size_hex = line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+        if size == 0 {
+            // Drain trailing CRLF / optional trailer lines until empty line.
+            loop {
+                line.clear();
+                let m = br.read_line(&mut line).unwrap_or(0);
+                if m == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            return Ok((out, true));
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err("chunked body exceeded max_bytes".to_string());
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        br.read_exact(&mut out[start..start + size])
+            .map_err(|e| format!("read chunk payload: {e}"))?;
+        // Consume trailing CRLF after chunk payload.
+        let mut crlf = [0u8; 2];
+        br.read_exact(&mut crlf)
+            .map_err(|e| format!("read chunk CRLF: {e}"))?;
+    }
 }
 
 pub fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<RawHttpResponse, String> {
@@ -889,5 +1232,49 @@ mod tests {
         assert!(is_non_public_ip("::1"));
         assert!(is_non_public_ip("localhost"));
         assert!(!is_non_public_ip("93.184.216.34"));
+    }
+
+    #[test]
+    fn http1_framing_handles_keepalive_chunked_and_shared_pool_isolation() {
+        let raw_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let ((status, _, body), reuse) =
+            read_http1_response(&mut Cursor::new(&raw_cl[..]), false, 1024).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+        assert!(reuse);
+
+        let raw_close = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (_, reuse_close) =
+            read_http1_response(&mut Cursor::new(&raw_close[..]), false, 1024).unwrap();
+        assert!(!reuse_close);
+
+        let raw_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let ((st, _, cb), reuse_ch) =
+            read_http1_response(&mut Cursor::new(&raw_chunked[..]), false, 1024).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(cb, b"hello world");
+        assert!(reuse_ch);
+
+        let raw_204 = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let ((st204, _, b204), reuse_204) =
+            read_http1_response(&mut Cursor::new(&raw_204[..]), false, 1024).unwrap();
+        assert_eq!(st204, 204);
+        assert!(b204.is_empty());
+        assert!(reuse_204);
+
+        let shared_normal = Arc::new(SharedNetworkState::new());
+        let private_isolated = Arc::new(SharedNetworkState::new());
+        assert!(!Arc::ptr_eq(&shared_normal, &private_isolated));
+        let mut c1 = BrowserNetworkClient::new_with_shared(
+            "Cairn/0.21",
+            true,
+            false,
+            Arc::clone(&shared_normal),
+        );
+        c1.record_hsts_header("site.example", "max-age=3600");
+        let c2 = c1.subresource_worker(Duration::from_secs(5));
+        assert!(c2.should_upgrade_hsts("site.example"));
+        let p1 = BrowserNetworkClient::new_with_shared("Cairn/0.21", true, true, private_isolated);
+        assert!(!p1.should_upgrade_hsts("site.example"));
     }
 }

@@ -53,31 +53,59 @@ impl<'a> UiPalette<'a> {
         if dark {
             Self {
                 dark,
-                bg: bg_override,
-                surface: "#11161d",
-                border: "#1e293b",
-                fg: "#f5f7fa",
-                muted: "#94a3b8",
-                accent,
-                accent_fg: "#000000",
-                danger: "#f87171",
-                warn: "#fbbf24",
+                bg: if bg_override == "#000000" {
+                    "#202124"
+                } else {
+                    bg_override
+                },
+                surface: "#303134",
+                border: "#3c4043",
+                fg: "#e8eaed",
+                muted: "#9aa0a6",
+                accent: if accent == "#34d399" {
+                    "#8ab4f8"
+                } else {
+                    accent
+                },
+                accent_fg: "#202124",
+                danger: "#f28b82",
+                warn: "#fdd663",
                 safe: SafeArea::default(),
             }
         } else {
             Self {
                 dark,
                 bg: bg_override,
-                surface: "#f1f5f9",
-                border: "#d1d5db",
-                fg: "#0f172a",
-                muted: "#475569",
-                accent,
+                surface: "#f1f3f4",
+                border: "#dadce0",
+                fg: "#202124",
+                muted: "#5f6368",
+                accent: if accent == "#059669" {
+                    "#1a73e8"
+                } else {
+                    accent
+                },
                 accent_fg: "#ffffff",
-                danger: "#dc2626",
-                warn: "#b45309",
+                danger: "#d93025",
+                warn: "#ea8600",
                 safe: SafeArea::default(),
             }
+        }
+    }
+
+    pub fn incognito() -> Self {
+        Self {
+            dark: true,
+            bg: "#1f2023",
+            surface: "#2d2e31",
+            border: "#3c4043",
+            fg: "#e8eaed",
+            muted: "#9aa0a6",
+            accent: "#c58af9",
+            accent_fg: "#202124",
+            danger: "#f28b82",
+            warn: "#fdd663",
+            safe: SafeArea::default(),
         }
     }
 

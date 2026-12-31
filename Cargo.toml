@@ -16,12 +16,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "353f81b0bddd8a88452d30638eda2a83c4d056c6", features = ["rustls-tls"] }
+cairn-search = { git = "https://github.com/kunalbuddhewar0235-sudo/cairn-search.git", rev = "c0b3d851baee55d3c5b0561ef4a8d6490304ee21", features = ["rustls-tls"] }
 cairn-dom = { path = "crates/cairn-dom" }
 cairn-css = { path = "crates/cairn-css" }
 cairn-layout = { path = "crates/cairn-layout" }
