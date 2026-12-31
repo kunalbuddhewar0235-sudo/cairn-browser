@@ -219,9 +219,10 @@ pub fn compute_layout(
                 .map(|l| measure_text_width(l, c.font_size, font))
                 .fold(0.0_f32, f32::max);
             let line_px = (c.font_size * c.line_height).max(c.font_size + 3.0);
+            let safe_w = (measured_w.min(max_w)).ceil() + 0.5;
             return LayoutOutput {
                 size: Size {
-                    width: known_dims.width.unwrap_or(measured_w.min(max_w)),
+                    width: known_dims.width.unwrap_or(safe_w),
                     height: known_dims
                         .height
                         .unwrap_or((lines.len().max(1) as f32) * line_px),
@@ -377,13 +378,9 @@ fn build_taffy_node(
                     continue;
                 }
                 if child_display == Display::Inline {
-                    // Fold simple inline elements into flowing text runs so paragraphs wrap cleanly.
-                    let txt = dom.text_content(cid);
-                    if !txt.trim().is_empty() {
-                        inline_buf.push_str(&txt);
-                    }
-                    // Also keep interactive anchor box if element has href and standalone children are empty.
                     if ce.tag == "a" && ce.has_attr("href") {
+                        // Do NOT copy anchor text into `inline_buf` — `build_taffy_node` emits
+                        // the interactive box and its text once (fixing double-rendered links).
                         flush_text(&mut inline_buf, taffy, &mut child_tids);
                         if let Some(tid) = build_taffy_node(
                             dom,
@@ -397,6 +394,12 @@ fn build_taffy_node(
                             dom_to_taffy,
                         ) {
                             child_tids.push(tid);
+                        }
+                    } else {
+                        // Fold simple inline elements into flowing text runs so paragraphs wrap cleanly.
+                        let txt = dom.text_content(cid);
+                        if !txt.trim().is_empty() {
+                            inline_buf.push_str(&txt);
                         }
                     }
                 } else {
@@ -519,7 +522,7 @@ fn materialize_box(
                 let lx = x + cl.location.x;
                 let mut ly = y + cl.location.y;
                 let line_px = (ctx.font_size * ctx.line_height).max(ctx.font_size + 3.0);
-                for line in wrap_text(txt, cl.size.width.max(24.0), ctx.font_size, font) {
+                for line in wrap_text(txt, cl.size.width.max(24.0) + 1.0, ctx.font_size, font) {
                     let w = measure_text_width(&line, ctx.font_size, font);
                     text_runs.push(TextRun {
                         text: line,
@@ -801,5 +804,61 @@ mod tests {
         let g1 = tree.boxes_by_node[&parsed.dom.get_element_by_id("g1").unwrap()];
         let g2 = tree.boxes_by_node[&parsed.dom.get_element_by_id("g2").unwrap()];
         assert!((g1.width - 200.0).abs() < 1.0 && (g2.width - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn inline_anchor_renders_text_once() {
+        let html = r#"<div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
+            <a href="cairn://games">Gaming Hub (9)</a>
+            <a href="cairn://tabs">Tabs (1)</a>
+        </div>"#;
+        let parsed = parse_html(html);
+        let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 540.0, 960.0, true);
+        let tree = compute_layout(&parsed.dom, &styles, 540.0, 960.0, 2.0, None);
+        fn count_label(bx: &LayoutBox, needle: &str) -> usize {
+            let own = bx
+                .text_runs
+                .iter()
+                .filter(|r| r.text.contains(needle))
+                .count();
+            own + bx
+                .children
+                .iter()
+                .map(|c| count_label(c, needle))
+                .sum::<usize>()
+        }
+        let root = tree.root.as_ref().expect("root box");
+        assert_eq!(count_label(root, "Gaming Hub (9)"), 1);
+        assert_eq!(count_label(root, "Tabs (1)"), 1);
+    }
+
+    #[test]
+    fn taffy_rounding_does_not_phantom_wrap_single_line_labels() {
+        let html = r#"<div style="display:flex;flex-direction:column;gap:8px;padding:16px;width:540px;">
+            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <span style="flex-grow:1;font-size:12px;">QUICK PLAY</span>
+                <a href="cairn://games" style="font-size:12px;">All 9 &gt;</a>
+            </div>
+            <a href="cairn://permissions" style="flex-grow:1;display:flex;flex-direction:row;align-items:center;justify-content:center;padding:10px 12px;border:1px solid #363e4f;font-size:13px;">Manage Website Permissions</a>
+        </div>"#;
+        let parsed = parse_html(html);
+        let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 540.0, 960.0, true);
+        let tree = compute_layout(&parsed.dom, &styles, 540.0, 960.0, 2.0, None);
+        fn count_runs_containing(bx: &LayoutBox, word: &str) -> usize {
+            let own = bx
+                .text_runs
+                .iter()
+                .filter(|r| r.text.contains(word))
+                .count();
+            own + bx
+                .children
+                .iter()
+                .map(|c| count_runs_containing(c, word))
+                .sum::<usize>()
+        }
+        let root = tree.root.as_ref().expect("root box");
+        assert_eq!(count_runs_containing(root, "QUICK PLAY"), 1);
+        assert_eq!(count_runs_containing(root, "All 9 >"), 1);
+        assert_eq!(count_runs_containing(root, "Manage Website Permissions"), 1);
     }
 }

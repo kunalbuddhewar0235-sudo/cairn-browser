@@ -1,10 +1,10 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.2.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.17.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
 //! directly as single sources of truth with Cairn Shield AES-256-GCM encrypted persistence,
-//! phishing/homograph checks, permission dashboard, OLED dark/light Safari-inspired UI,
-//! Steam-like Web Gaming Hub, and immersive Game Mode HUD.
+//! phishing/homograph checks, permission dashboard, Rune-inspired obsidian dark / paper light UI
+//! (`rune_design.rs`), Steam-like Web Gaming Hub, and immersive Game Mode HUD.
 
 #![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 
@@ -38,6 +38,7 @@ pub fn rgba_to_rgb565_row(src_rgba: &[u8], dst_rgb565: &mut [u8], pixel_count: u
     }
 }
 
+pub mod rune_design;
 pub mod ui;
 
 #[cfg(target_os = "android")]
@@ -93,6 +94,7 @@ mod android_entry {
     use super::games::{
         GameLibrary, GamePreview, PerfMonitor, PerfProfile, normalize_safe_game_url,
     };
+    use super::rune_design::{self as rd, ButtonVariant, RunePalette, SafeArea, Tone};
     use super::state::{
         ALL_MENU_ACTIONS, AccentColor, BrowserState, ClosedTabRecord, HOME_URL, HomeBgPreset,
         HomeSection, OmniboxAction, ThemeMode, ToolbarLayout, apply_navigation_safety,
@@ -237,6 +239,7 @@ mod android_entry {
         window: Option<NativeWindow>,
         width: u32,
         height: u32,
+        safe_area: SafeArea,
         dirty: bool,
         hud_dirty: bool,
         composed_buf: Vec<u8>,
@@ -391,7 +394,8 @@ mod android_entry {
                 last_internal_page: HOME_URL.to_string(),
                 window: None,
                 width: 1080,
-                height: 2200,
+                height: 2392,
+                safe_area: SafeArea::default(),
                 dirty: true,
                 hud_dirty: true,
                 composed_buf: Vec::new(),
@@ -515,6 +519,55 @@ mod android_entry {
             let bg = self.prefs.home_bg.bg_hex(self.dark_mode);
             let accent = self.prefs.accent.hex(self.dark_mode);
             UiPalette::build(self.dark_mode, bg, accent, self.prefs.translucent_chrome)
+                .with_safe_area(self.safe_area)
+        }
+
+        fn rune_palette(&self) -> RunePalette<'_> {
+            let bg = self.prefs.home_bg.bg_hex(self.dark_mode);
+            let accent = self.prefs.accent.hex(self.dark_mode);
+            RunePalette::build(
+                self.dark_mode,
+                bg,
+                accent,
+                self.prefs.translucent_chrome,
+                self.safe_area,
+            )
+        }
+
+        fn update_safe_area(&mut self, app: &AndroidApp, w: u32, h: u32) {
+            let rect = app.content_rect();
+            let top_px = if rect.top > 0 { rect.top as u32 } else { 0 };
+            let bot_px = if rect.bottom > 0 && (h as i32) > rect.bottom {
+                ((h as i32) - rect.bottom) as u32
+            } else {
+                0
+            };
+            let next = if top_px > 0 || bot_px > 0 {
+                SafeArea {
+                    top_dp: (top_px / 2).clamp(16, 64) as u16,
+                    bottom_dp: (bot_px / 2).clamp(12, 48) as u16,
+                }
+            } else if h > w {
+                // Android 15 edge-to-edge fallback for portrait phones when content_rect is full-screen.
+                SafeArea {
+                    top_dp: 44,
+                    bottom_dp: 24,
+                }
+            } else {
+                SafeArea {
+                    top_dp: 12,
+                    bottom_dp: 12,
+                }
+            };
+            if next != self.safe_area {
+                self.safe_area = next;
+                self.hud_dirty = true;
+                if !self.is_active_external() {
+                    let page = self.last_internal_page.clone();
+                    self.render_internal_page(&page);
+                }
+                self.dirty = true;
+            }
         }
 
         fn toolbar_spec<'a>(&'a self, url: &'a str, host: &'a str) -> ToolbarSpec<'a> {
@@ -1607,6 +1660,7 @@ mod android_entry {
             };
 
             let p = self.ui_palette();
+            let rp = p.to_rune();
             let spec = self.toolbar_spec(&active_url, &active_host);
             let top_bar = ui::render_top_hud(&p, &spec);
             let bottom_dock = ui::render_bottom_dock(&p, &spec);
@@ -1667,7 +1721,11 @@ mod android_entry {
                 };
                 ui::render_home_v15(
                     &p,
-                    &top_bar,
+                    if self.fullscreen {
+                        top_bar.as_str()
+                    } else {
+                        ""
+                    },
                     &bottom_dock,
                     self.status_banner.as_deref(),
                     &hdata,
@@ -1777,7 +1835,7 @@ mod android_entry {
                 ui::render_reading_list_html(&p, &rows, self.status_banner.as_deref())
             } else if page == "cairn://games" {
                 render_games_html(
-                    dark,
+                    &rp,
                     tab_count,
                     &self.games,
                     &self.game_search_query,
@@ -1787,15 +1845,15 @@ mod android_entry {
                     self.status_banner.as_deref(),
                 )
             } else if page == "cairn://game-preview" {
-                render_game_preview_html(dark, tab_count, self.pending_preview.as_ref())
+                render_game_preview_html(&rp, tab_count, self.pending_preview.as_ref())
             } else if let Some(id_s) = page.strip_prefix("cairn://remove-game/")
                 && let Ok(gid) = id_s.parse::<u64>()
             {
-                render_remove_game_confirm_html(dark, tab_count, &self.games, gid)
+                render_remove_game_confirm_html(&rp, tab_count, &self.games, gid)
             } else if let Some(id_s) = page.strip_prefix("cairn://game-settings/")
                 && let Ok(gid) = id_s.parse::<u64>()
             {
-                render_game_settings_html(dark, tab_count, &self.games, gid)
+                render_game_settings_html(&rp, tab_count, &self.games, gid)
             } else if page == "cairn://security" {
                 let (lvl, kid, fp, active) = match &self.shield_store {
                     Some(st) => (
@@ -1828,7 +1886,7 @@ mod android_entry {
                     .adblock
                     .stats_json_for_site(Some(&active_host), active_tab_id);
                 render_shield_html(
-                    dark,
+                    &rp,
                     tab_count,
                     &active_host,
                     &stats.to_pretty_string(),
@@ -1838,7 +1896,7 @@ mod android_entry {
                 )
             } else if page == "cairn://bookmarks" {
                 render_bookmarks_html(
-                    dark,
+                    &rp,
                     tab_count,
                     &self.bookmarks,
                     self.status_banner.as_deref(),
@@ -1859,12 +1917,12 @@ mod android_entry {
                     .collect();
                 ui::render_downloads_enhanced(&p, &items, self.status_banner.as_deref())
             } else if page == "cairn://compat" {
-                render_compat_html(dark, tab_count)
+                render_compat_html(&rp, tab_count)
             } else if let Some(q) = page.strip_prefix("cairn://search?q=") {
-                render_search_html(dark, tab_count, &q.replace('+', " "))
+                render_search_html(&rp, tab_count, &q.replace('+', " "))
             } else {
                 render_home_html(
-                    dark,
+                    &rp,
                     tab_count,
                     is_private,
                     &self.games,
@@ -1908,26 +1966,39 @@ mod android_entry {
                     }
                 }
                 let sug_html = ui::render_omnibox_suggestions(&p, &self.omnibox_buf, &sugs);
+                let pt = rp.safe.top_dp;
                 let input_bar = format!(
-                    r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;border-bottom:2px solid {};">
-                        <div style="flex-grow:1;color:#ecfdf5;font-size:14px;">{}: {}|</div>
-                        <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;">Cancel</a>
+                    r#"<div style="padding-top:{pt}px;background:{};display:flex;flex-direction:column;">
+                        <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:12px 14px;">
+                            <div style="flex-grow:1;color:{};font-size:14px;font-weight:600;">{}: {}|</div>
+                            {}
+                        </div>
+                        <div style="height:2px;background:{};"></div>
                     </div>{sug_html}"#,
-                    self.prefs.accent.hex(true),
+                    rp.accent_soft,
+                    rp.fg,
                     self.input_mode.label(),
-                    esc_html(&self.omnibox_buf)
+                    esc_html(&self.omnibox_buf),
+                    rd::button(
+                        &rp,
+                        "cairn://cancel-input",
+                        "Cancel",
+                        ButtonVariant::Danger,
+                        false
+                    ),
+                    rp.accent,
                 );
                 html = html.replace("<body>", &format!("<body>{input_bar}"));
             }
 
             if self.gamepad_open && self.fullscreen {
-                let pad = r#"<div style="display:flex;flex-direction:row;gap:12px;padding:10px;background:#090b0f;">
-                    <a href="cairn://vkey/left" style="padding:12px 16px;background:#1f2937;color:#f8fafc;border-radius:8px;">&lt;</a>
-                    <a href="cairn://vkey/up" style="padding:12px 16px;background:#1f2937;color:#f8fafc;border-radius:8px;">^</a>
-                    <a href="cairn://vkey/down" style="padding:12px 16px;background:#1f2937;color:#f8fafc;border-radius:8px;">v</a>
-                    <a href="cairn://vkey/right" style="padding:12px 16px;background:#1f2937;color:#f8fafc;border-radius:8px;">&gt;</a>
-                    <a href="cairn://vkey/space" style="padding:12px 16px;background:#34d399;color:#000000;border-radius:8px;">Jump</a>
-                    <a href="cairn://vkey/enter" style="padding:12px 16px;background:#1e40af;color:#ffffff;border-radius:8px;">OK</a>
+                let pad = r#"<div style="display:flex;flex-direction:row;gap:8px;padding:10px;background:#0a0b0d;">
+                    <a href="cairn://vkey/left" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:12px;background:#1a1e26;color:#f4f5f7;border-radius:10px;text-decoration:none;font-weight:700;">&lt;</a>
+                    <a href="cairn://vkey/up" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:12px;background:#1a1e26;color:#f4f5f7;border-radius:10px;text-decoration:none;font-weight:700;">^</a>
+                    <a href="cairn://vkey/down" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:12px;background:#1a1e26;color:#f4f5f7;border-radius:10px;text-decoration:none;font-weight:700;">v</a>
+                    <a href="cairn://vkey/right" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:12px;background:#1a1e26;color:#f4f5f7;border-radius:10px;text-decoration:none;font-weight:700;">&gt;</a>
+                    <a href="cairn://vkey/space" style="padding:12px 16px;background:#34d399;color:#07110d;border-radius:10px;text-decoration:none;font-weight:700;">Jump</a>
+                    <a href="cairn://vkey/enter" style="padding:12px 16px;background:#38bdf8;color:#07110d;border-radius:10px;text-decoration:none;font-weight:700;">OK</a>
                 </div>"#;
                 html = html.replace("</body>", &format!("{pad}</body>"));
             }
@@ -1935,7 +2006,9 @@ mod android_entry {
             if self.perf.enabled {
                 let snap = self.perf.snapshot();
                 let overlay = format!(
-                    r#"<div style="padding:8px 12px;background:#061a14;color:#34d399;font-size:11px;">PERF | {:.1} FPS (avg {:.1}, 1% low {:.1}) | {:.2} ms | drop {} | load {} | RSS {} | {}</div>"#,
+                    r#"<div style="padding:8px 14px;background:{};color:{};font-size:11px;font-weight:600;">PERF • {:.1} FPS (avg {:.1}, 1% low {:.1}) • {:.2} ms • drop {} • load {} • RSS {} • {}</div>"#,
+                    rp.panel,
+                    rp.accent,
                     snap.current_fps,
                     snap.average_fps,
                     snap.one_percent_low_fps,
@@ -1967,27 +2040,39 @@ mod android_entry {
         }
 
         fn render_error_html(&self, url: &str, err: &str) -> String {
-            let (bg, card, fg, accent) = palette(self.dark_mode);
-            let bar = top_nav_html(
-                self.dark_mode,
-                self.tabs.len(),
-                self.fullscreen,
-                self.desktop_viewport,
-                self.gamepad_open,
+            let rp = self.rune_palette();
+            let err_card = rd::card(
+                &rp,
+                &format!(
+                    r#"<div style="font-size:14px;font-weight:600;color:{};">{}</div>
+                    <div style="font-size:12px;color:{};">{}</div>"#,
+                    rp.fg,
+                    esc_html(url),
+                    rp.muted,
+                    esc_html(err),
+                ),
+                false,
             );
-            format!(
-                r#"<!doctype html><html><head><title>Load Error</title></head>
-                <body style="margin:0;background:{bg};color:{fg};">{bar}
-                <div style="padding:20px;display:flex;flex-direction:column;gap:12px;">
-                    <h1 style="color:#f87171;">Unable to load page</h1>
-                    <div style="padding:14px;background:{card};border-radius:12px;">
-                        <p>{}</p><p style="color:#94a3b8;">{}</p>
-                    </div>
-                    <a href="cairn://home" style="padding:12px;background:{accent};color:#000000;border-radius:10px;">Return Home</a>
-                </div></body></html>"#,
-                esc_html(url),
-                esc_html(err)
-            )
+            let inner = format!(
+                r#"{}
+                {err_card}
+                {}"#,
+                rd::header_bar(
+                    &rp,
+                    "Unable to load page",
+                    Some("Check connection or address"),
+                    None,
+                    "",
+                ),
+                rd::button(
+                    &rp,
+                    "cairn://home",
+                    "Return Home",
+                    ButtonVariant::Primary,
+                    true,
+                ),
+            );
+            rd::page_shell(&rp, "Load Error", &rd::content_column(&rp, &inner, 0))
         }
 
         fn suspend_background_tabs(&mut self) {
@@ -2010,12 +2095,14 @@ mod android_entry {
             if !self.is_active_external() || h < 320 {
                 return (0, 0);
             }
+            let safe_top_px = (self.safe_area.top_dp as u32) * 2;
+            let safe_bot_px = (self.safe_area.bottom_dp as u32) * 2;
             if self.fullscreen {
-                let top = 104u32.min(h / 4);
+                let top = (safe_top_px + 96).min(h / 4);
                 let bot = if self.gamepad_open {
-                    148
+                    safe_bot_px + 132
                 } else if self.perf.enabled {
-                    64
+                    safe_bot_px + 56
                 } else {
                     0
                 }
@@ -2023,17 +2110,21 @@ mod android_entry {
                 return (top, bot);
             }
             if self.toolbar_collapsed {
-                let top = 48u32.min(h / 6);
-                let bot = if self.perf.enabled { 56 } else { 0 };
+                let top = (safe_top_px + 52).min(h / 5);
+                let bot = if self.perf.enabled {
+                    safe_bot_px + 52
+                } else {
+                    0
+                };
                 return (top, bot);
             }
             let (base_top, base_bot) = match self.prefs.toolbar_layout {
-                ToolbarLayout::Compact => (10, 108),
-                ToolbarLayout::Top => (124, 96),
-                ToolbarLayout::Bottom => (52, 168),
+                ToolbarLayout::Compact => (safe_top_px + 10, safe_bot_px + 104),
+                ToolbarLayout::Top => (safe_top_px + 108, safe_bot_px + 92),
+                ToolbarLayout::Bottom => (safe_top_px + 56, safe_bot_px + 168),
             };
             let bot_perf = if self.perf.enabled { 56 } else { 0 };
-            (base_top.min(h / 4), (base_bot + bot_perf).min(h / 3))
+            (base_top.min(h / 3), (base_bot + bot_perf).min(h / 3))
         }
 
         fn refresh_external_hud(&mut self, w: u32, top_h: u32, bot_h: u32) {
@@ -2043,34 +2134,51 @@ mod android_entry {
             let host = extract_host(&url);
             let (hud_html, pad_html) = {
                 let p = self.ui_palette();
+                let rp = p.to_rune();
+                let style = rd::base_style(&rp);
                 let spec = self.toolbar_spec(&url, &host);
                 let bar = if self.input_mode != InputMode::None {
                     format!(
-                        r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;">
-                            <div style="flex-grow:1;color:#ecfdf5;font-size:14px;">{}: {}|</div>
-                            <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;">Cancel</a>
+                        r#"<div style="padding-top:{}px;background:{};display:flex;flex-direction:column;">
+                            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 14px;">
+                                <div style="flex-grow:1;color:{};font-size:14px;font-weight:600;">{}: {}|</div>
+                                {}
+                            </div>
+                            <div style="height:2px;background:{};"></div>
                         </div>"#,
+                        rp.safe.top_dp,
+                        rp.accent_soft,
+                        rp.fg,
                         self.input_mode.label(),
-                        esc_html(&self.omnibox_buf)
+                        esc_html(&self.omnibox_buf),
+                        rd::button(
+                            &rp,
+                            "cairn://cancel-input",
+                            "Cancel",
+                            ButtonVariant::Danger,
+                            false
+                        ),
+                        rp.accent,
                     )
                 } else {
                     ui::render_top_hud(&p, &spec)
                 };
                 let top_html = format!(
-                    r#"<!doctype html><html><body style="margin:0;background:{};">{bar}</body></html>"#,
-                    p.bg
+                    r#"<!doctype html><html><head>{style}</head><body>{bar}</body></html>"#
                 );
                 let bot_html = if bot_h > 0 {
                     let mut bot_body = if self.fullscreen && self.gamepad_open {
-                        r#"<div style="display:flex;flex-direction:row;gap:10px;padding:8px 10px;background:#090b0f;">
-                            <a href="cairn://vkey/left" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&lt;</a>
-                            <a href="cairn://vkey/up" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">^</a>
-                            <a href="cairn://vkey/down" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">v</a>
-                            <a href="cairn://vkey/right" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&gt;</a>
-                            <a href="cairn://vkey/space" style="padding:10px 14px;background:#34d399;color:#000000;border-radius:8px;">Jump</a>
-                            <a href="cairn://vkey/enter" style="padding:10px 14px;background:#1e40af;color:#ffffff;border-radius:8px;">OK</a>
-                        </div>"#
-                            .to_string()
+                        format!(
+                            r#"<div style="display:flex;flex-direction:row;gap:8px;padding:8px 10px;padding-bottom:{}px;background:#0a0b0d;">
+                                <a href="cairn://vkey/left" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">&lt;</a>
+                                <a href="cairn://vkey/up" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">^</a>
+                                <a href="cairn://vkey/down" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">v</a>
+                                <a href="cairn://vkey/right" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">&gt;</a>
+                                <a href="cairn://vkey/space" style="padding:10px 14px;background:#34d399;color:#07110d;border-radius:8px;text-decoration:none;font-weight:700;">Jump</a>
+                                <a href="cairn://vkey/enter" style="padding:10px 14px;background:#38bdf8;color:#07110d;border-radius:8px;text-decoration:none;font-weight:700;">OK</a>
+                            </div>"#,
+                            rp.safe.bottom_dp.max(8)
+                        )
                     } else if !self.fullscreen {
                         ui::render_bottom_dock(&p, &spec)
                     } else {
@@ -2079,13 +2187,12 @@ mod android_entry {
                     if self.perf.enabled {
                         let snap = self.perf.snapshot();
                         bot_body.push_str(&format!(
-                            r#"<div style="padding:4px 10px;background:#061a14;color:#34d399;font-size:11px;">PERF | {:.1} FPS | {:.2} ms | drop {} | {}</div>"#,
-                            snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
+                            r#"<div style="padding:4px 12px;background:{};color:{};font-size:11px;font-weight:600;">PERF • {:.1} FPS • {:.2} ms • drop {} • {}</div>"#,
+                            rp.panel, rp.accent, snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
                         ));
                     }
                     Some(format!(
-                        r#"<!doctype html><html><body style="margin:0;background:{};">{bot_body}</body></html>"#,
-                        p.bg
+                        r#"<!doctype html><html><head>{style}</head><body>{bot_body}</body></html>"#
                     ))
                 } else {
                     None
@@ -2495,162 +2602,104 @@ mod android_entry {
         ui::esc_html(s)
     }
 
-    fn palette(dark: bool) -> (&'static str, &'static str, &'static str, &'static str) {
-        if dark {
-            ("#000000", "#11161d", "#f5f7fa", "#34d399")
-        } else {
-            ("#ffffff", "#f1f5f9", "#0f172a", "#059669")
-        }
-    }
-
-    fn top_nav_html(
-        dark: bool,
-        tab_count: usize,
-        fullscreen: bool,
-        desktop_vp: bool,
-        gamepad_open: bool,
-    ) -> String {
-        if fullscreen {
-            let vp_lbl = if desktop_vp { "Mobile" } else { "Desktop" };
-            let pad_lbl = if gamepad_open { "Hide Pad" } else { "Pad" };
-            return format!(
-                r#"<div style="display:flex;flex-direction:row;gap:8px;padding:8px 10px;background:#090b0f;">
-                    <a href="cairn://back" style="color:#34d399;padding:6px 10px;">&lt; Exit</a>
-                    <a href="cairn://home" style="color:#f5f6f8;padding:6px 10px;">Home</a>
-                    <a href="cairn://toggle-desktop-mode" style="color:#93c5fd;padding:6px 10px;">{vp_lbl}</a>
-                    <a href="cairn://toggle-gamepad" style="color:#fbbf24;padding:6px 10px;">{pad_lbl}</a>
-                    <a href="cairn://toggle-perf" style="color:#94a3b8;padding:6px 10px;">Perf</a>
-                </div>"#
-            );
-        }
-        let (_, card, fg, accent) = palette(dark);
-        format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding:10px 12px;background:{card};">
-                <a href="cairn://back" style="color:{fg};padding:8px 10px;">&lt;</a>
-                <a href="cairn://home" style="color:{accent};padding:8px 10px;">Home</a>
-                <a href="cairn://omnibox" style="flex-grow:1;color:#94a3b8;padding:8px 10px;">Search / URL...</a>
-                <a href="cairn://games" style="color:{fg};padding:8px 10px;">Games</a>
-                <a href="cairn://tabs" style="color:{fg};padding:8px 10px;">[{tab_count}]</a>
-            </div>"#
-        )
-    }
-
-    fn thumb_dock_html(dark: bool, tab_count: usize) -> String {
-        let (_, card, fg, accent) = palette(dark);
-        format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding:10px 12px;background:{card};margin-top:16px;">
-                <a href="cairn://back" style="flex-grow:1;color:{fg};padding:10px;">&lt; Back</a>
-                <a href="cairn://home" style="flex-grow:1;color:{accent};padding:10px;">Home</a>
-                <a href="cairn://games" style="flex-grow:1;color:{fg};padding:10px;">Games</a>
-                <a href="cairn://shield" style="flex-grow:1;color:{fg};padding:10px;">Shield</a>
-                <a href="cairn://tabs" style="flex-grow:1;color:{fg};padding:10px;">Tabs ({tab_count})</a>
-            </div>"#
-        )
-    }
-
-    fn banner_html(banner: Option<&str>) -> String {
-        match banner {
-            Some(msg) => format!(
-                r#"<div style="padding:10px 14px;background:#0b261c;color:#34d399;border-radius:10px;margin-bottom:8px;">{}</div>"#,
-                esc_html(msg)
-            ),
-            None => String::new(),
-        }
-    }
-
     fn render_home_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         is_private: bool,
         lib: &GameLibrary,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let dock = thumb_dock_html(dark, tab_count);
-        let notice = banner_html(banner);
-        let mode_badge = if is_private { " • Private" } else { "" };
         let mut quick_games = String::new();
         for g in lib.games.iter().take(4) {
-            quick_games.push_str(&format!(
-                r#"<a href="cairn://play-game/{}" style="padding:12px;background:{card};border-radius:10px;color:{fg};">[{}] {}</a>"#,
-                g.id, g.monogram, esc_html(&g.title)
+            let (sw_bg, sw_fg) = rd::mono_swatch(&g.title, rp.dark);
+            quick_games.push_str(&rd::monogram_tile(
+                rp,
+                &format!("cairn://play-game/{}", g.id),
+                &g.monogram,
+                &g.title,
+                Some("Tap to launch"),
+                sw_bg,
+                sw_fg,
             ));
         }
-        format!(
-            r#"<!doctype html><html><head><title>Cairn Home</title>
-            <style>body{{margin:0;background:{bg};color:{fg};}}</style>
-            </head><body>{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">{notice}
-                <div style="display:flex;flex-direction:row;gap:8px;">
-                    <h1 style="flex-grow:1;color:{accent};margin:0;">Cairn{mode_badge}</h1>
-                    <a href="cairn://toggle-theme" style="padding:8px 12px;background:{card};color:{fg};border-radius:8px;">Theme</a>
+        let badge = if is_private {
+            rd::status_pill(rp, "PRIVATE", Tone::Warn)
+        } else {
+            rd::status_pill(rp, &format!("v{BROWSER_VERSION}"), Tone::Accent)
+        };
+        let header = format!(
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <div style="flex-grow:1;display:flex;flex-direction:row;align-items:center;gap:8px;">
+                    <h1 style="font-size:26px;font-weight:700;color:{};">Cairn</h1>
+                    {badge}
                 </div>
-                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} {BROWSER_VERSION} • Cairn Search v0.7.0 • {} ad/tracker lists</div>
-                <a href="cairn://omnibox" style="padding:16px;background:{card};border-radius:12px;color:{fg};">Tap to search or enter website URL...</a>
-                <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
-                    <a href="cairn://games" style="padding:14px;background:{accent};color:#000000;border-radius:12px;font-weight:bold;">Gaming Hub ({})</a>
-                    <a href="cairn://tabs" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Tabs ({tab_count})</a>
-                    <a href="cairn://shield" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Ad Shield</a>
-                    <a href="cairn://bookmarks" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Bookmarks</a>
-                    <a href="cairn://downloads" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Downloads</a>
-                    <a href="cairn://new-private-tab" style="padding:14px;background:{card};color:{fg};border-radius:12px;">Private Tab</a>
-                </div>
-                <div style="font-size:13px;color:#94a3b8;">Quick Play</div>
-                <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{quick_games}</div>
-                <div style="display:flex;flex-direction:row;gap:8px;">
-                    <a href="cairn://toggle-perf" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Perf HUD</a>
-                    <a href="cairn://compat" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Diagnostics</a>
-                </div>
-            </div>{dock}</body></html>"#,
+                {}
+            </div>
+            <div style="font-size:12px;color:{};">{ENGINE_NAME} • {} filter lists</div>"#,
+            rp.fg,
+            rd::button(
+                rp,
+                "cairn://toggle-theme",
+                "Theme",
+                ButtonVariant::Secondary,
+                false
+            ),
+            rp.subtle,
             FILTER_SOURCES.len(),
-            lib.games.len()
-        )
-    }
-
-    fn render_tabs_html(
-        dark: bool,
-        tabs: &[(usize, String, String, bool, bool)],
-        active_idx: usize,
-    ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let mut items = String::new();
-        for (i, title, url, is_priv, is_game) in tabs {
-            let tag = if *is_priv {
-                "[Private] "
-            } else if *is_game {
-                "[Game] "
-            } else if *i == active_idx {
-                "[Active] "
-            } else {
-                ""
-            };
-            items.push_str(&format!(
-                r#"<div style="display:flex;flex-direction:row;gap:8px;padding:14px;background:{card};border-radius:12px;">
-                    <a href="cairn://switch-tab/{i}" style="flex-grow:1;color:{fg};">{tag}{} — {}</a>
-                    <a href="cairn://close-tab/{i}" style="color:#f87171;padding:0 8px;">X</a>
-                </div>"#,
-                esc_html(title),
-                esc_html(url)
-            ));
-        }
-        format!(
-            r#"<!doctype html><html><head><title>Tabs</title></head>
-            <body style="margin:0;padding:18px;background:{bg};color:{fg};">
-            <h1 style="color:{accent};">Open Tabs ({})</h1>
-            <div style="display:flex;flex-direction:column;gap:10px;">{items}
-                <a href="cairn://new-tab" style="padding:14px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">+ New Tab</a>
-                <a href="cairn://new-private-tab" style="padding:12px;background:{card};color:{fg};border-radius:10px;">+ Private Tab</a>
-                <a href="cairn://close-private-tabs" style="padding:10px;background:{card};color:#f87171;border-radius:10px;">Close Private Tabs</a>
-                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Done</a>
-            </div></body></html>"#,
-            tabs.len()
-        )
+        );
+        let inner = format!(
+            r#"{}{header}{}
+            <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">{}{}{}{}</div>
+            {}
+            <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{quick_games}</div>
+            <div style="display:flex;flex-direction:row;gap:8px;">{}{}</div>
+            {}"#,
+            rd::banner(rp, banner),
+            rd::omnibox_capsule(
+                rp,
+                "cairn://omnibox",
+                "Search or enter website URL...",
+                Some("CS"),
+            ),
+            rd::stat_tile(
+                rp,
+                "cairn://games",
+                "Gaming Hub",
+                &format!("{} games", lib.games.len()),
+                true,
+            ),
+            rd::stat_tile(
+                rp,
+                "cairn://tabs",
+                "Open Tabs",
+                &format!("{tab_count}"),
+                false
+            ),
+            rd::stat_tile(rp, "cairn://shield", "Ad Shield", "Active", false),
+            rd::stat_tile(rp, "cairn://bookmarks", "Bookmarks", "Saved", false),
+            rd::section_header(rp, "QUICK PLAY", ""),
+            rd::button(
+                rp,
+                "cairn://toggle-perf",
+                "Perf HUD",
+                ButtonVariant::Ghost,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://compat",
+                "Diagnostics",
+                ButtonVariant::Ghost,
+                true
+            ),
+            rd::floating_dock(rp, "home", tab_count),
+        );
+        rd::page_shell(rp, "Cairn Home", &rd::content_column(rp, &inner, 0))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_games_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         lib: &GameLibrary,
         query: &str,
@@ -2659,10 +2708,6 @@ mod android_entry {
         sort_recent: bool,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let dock = thumb_dock_html(dark, tab_count);
-        let notice = banner_html(banner);
         let cat_opt = if category.is_empty() {
             None
         } else {
@@ -2682,10 +2727,12 @@ mod android_entry {
         ] {
             let active =
                 (cat == "All" && category.is_empty()) || category.eq_ignore_ascii_case(cat);
-            let chip_bg = if active { accent } else { card };
-            let chip_fg = if active { "#000000" } else { fg };
-            cat_chips.push_str(&format!(
-                r#"<a href="cairn://game-cat/{cat}" style="padding:8px 10px;background:{chip_bg};color:{chip_fg};border-radius:8px;">{cat}</a>"#
+            cat_chips.push_str(&rd::chip(
+                rp,
+                &format!("cairn://game-cat/{cat}"),
+                cat,
+                active,
+                false,
             ));
         }
 
@@ -2693,141 +2740,198 @@ mod android_entry {
         for g in list {
             let fav_lbl = if g.favorite { "Unfav" } else { "Fav" };
             let compat = if g.desktop_first {
-                "Desktop-first • unverified"
+                "Desktop-first"
             } else {
-                "mobile: unverified"
+                "Unverified"
             };
             let badge = if g.logo_cache_file.is_some() {
-                "Logo"
+                "LOGO"
             } else {
                 &g.monogram
             };
-            tiles.push_str(&format!(
-                r#"<div style="padding:12px;background:{card};border-radius:12px;display:flex;flex-direction:column;gap:6px;">
-                    <div style="padding:10px;background:{};color:#ffffff;border-radius:8px;font-weight:bold;">[{badge}] {}</div>
-                    <div style="font-size:11px;color:#94a3b8;">{} • {compat}</div>
-                    <a href="cairn://play-game/{}" style="padding:10px;background:{accent};color:#000000;border-radius:8px;font-weight:bold;">Play Now</a>
-                    <div style="display:flex;flex-direction:row;gap:8px;">
-                        <a href="cairn://fav-game/{}" style="flex-grow:1;color:{fg};padding:4px;">{fav_lbl}</a>
-                        <a href="cairn://game-settings/{}" style="flex-grow:1;color:{fg};padding:4px;">Opts</a>
-                        <a href="cairn://remove-game/{}" style="color:#f87171;padding:4px;">Del</a>
+            let body = format!(
+                r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                    <div style="width:36px;height:36px;display:flex;flex-direction:row;align-items:center;justify-content:center;background:{};color:#ffffff;border-radius:8px;font-size:11px;font-weight:700;">{}</div>
+                    <div style="flex-grow:1;display:flex;flex-direction:column;gap:2px;">
+                        <div style="font-size:13px;font-weight:700;color:{};">{}</div>
+                        <div style="font-size:11px;color:{};">{} • {compat}</div>
                     </div>
-                </div>"#,
+                </div>
+                {}
+                <div style="display:flex;flex-direction:row;gap:4px;">{}{}{}</div>"#,
                 g.accent_primary,
+                esc_html(badge),
+                rp.fg,
                 esc_html(&g.title),
+                rp.subtle,
                 esc_html(&g.category),
-                g.id,
-                g.id,
-                g.id,
-                g.id
-            ));
+                rd::button(
+                    rp,
+                    &format!("cairn://play-game/{}", g.id),
+                    "Play",
+                    ButtonVariant::Primary,
+                    true,
+                ),
+                rd::button(
+                    rp,
+                    &format!("cairn://fav-game/{}", g.id),
+                    fav_lbl,
+                    ButtonVariant::Ghost,
+                    true,
+                ),
+                rd::button(
+                    rp,
+                    &format!("cairn://game-settings/{}", g.id),
+                    "Opts",
+                    ButtonVariant::Ghost,
+                    true,
+                ),
+                rd::button(
+                    rp,
+                    &format!("cairn://remove-game/{}", g.id),
+                    "Del",
+                    ButtonVariant::Danger,
+                    false,
+                ),
+            );
+            tiles.push_str(&rd::card(rp, &body, false));
+        }
+        if tiles.is_empty() {
+            tiles = rd::empty_state(
+                rp,
+                "No games match",
+                "Try resetting the filter or add a game URL.",
+            );
         }
         let undo_html = if let Some(t) = lib.last_removed_title() {
-            format!(
-                r#"<a href="cairn://undo-remove-game" style="padding:10px;background:#1e293b;color:{accent};border-radius:8px;">Undo remove: {}</a>"#,
-                esc_html(t)
+            rd::list_row(
+                rp,
+                "cairn://undo-remove-game",
+                &format!("Undo remove: {t}"),
+                Some("Tap to restore"),
+                &rd::status_pill(rp, "UNDO", Tone::Accent),
+                true,
             )
         } else {
             String::new()
         };
-        let fav_btn = if favs_only { "All Games" } else { "Favs" };
-        let sort_btn = if sort_recent {
-            "Default Order"
-        } else {
-            "Recent"
-        };
-        format!(
-            r#"<!doctype html><html><head><title>Web Gaming Hub</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:16px;display:flex;flex-direction:column;gap:10px;">{notice}
-                <div style="display:flex;flex-direction:row;gap:8px;">
-                    <h1 style="flex-grow:1;color:{accent};margin:0;">Gaming Hub ({})</h1>
-                    <a href="cairn://add-game" style="padding:10px 14px;background:{accent};color:#000000;border-radius:8px;font-weight:bold;">+ Add</a>
-                </div>
-                <div style="display:flex;flex-direction:row;gap:6px;">
-                    <a href="cairn://search-games" style="padding:8px 10px;background:{card};color:{fg};border-radius:8px;">Search</a>
-                    <a href="cairn://toggle-game-favs" style="padding:8px 10px;background:{card};color:{fg};border-radius:8px;">{fav_btn}</a>
-                    <a href="cairn://toggle-game-recent" style="padding:8px 10px;background:{card};color:{fg};border-radius:8px;">{sort_btn}</a>
-                    <a href="cairn://restore-default-games" style="padding:8px 10px;background:{card};color:{fg};border-radius:8px;">Defaults</a>
-                </div>
-                <div style="display:flex;flex-direction:row;gap:6px;">{cat_chips}</div>
-                {undo_html}
-                <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">{tiles}</div>
-            </div>{dock}</body></html>"#,
-            lib.games.len(),
-        )
+        let fav_btn = if favs_only { "All" } else { "Favs" };
+        let sort_btn = if sort_recent { "Default" } else { "Recent" };
+        let inner = format!(
+            r#"{}{}
+            <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}{}</div>
+            <div style="display:flex;flex-direction:row;flex-wrap:wrap;gap:6px;">{cat_chips}</div>
+            {undo_html}
+            <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">{tiles}</div>
+            {}"#,
+            rd::banner(rp, banner),
+            rd::header_bar(
+                rp,
+                &format!("Gaming Hub ({})", lib.games.len()),
+                Some("Steam-inspired Web Game Library"),
+                None,
+                &rd::button(
+                    rp,
+                    "cairn://add-game",
+                    "+ Add",
+                    ButtonVariant::Primary,
+                    false
+                ),
+            ),
+            rd::button(
+                rp,
+                "cairn://search-games",
+                "Search",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://toggle-game-favs",
+                fav_btn,
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://toggle-game-recent",
+                sort_btn,
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://restore-default-games",
+                "Defaults",
+                ButtonVariant::Ghost,
+                true
+            ),
+            rd::floating_dock(rp, "games", tab_count),
+        );
+        rd::page_shell(rp, "Web Gaming Hub", &rd::content_column(rp, &inner, 0))
     }
 
     fn render_bookmarks_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         store: &BookmarkStore,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let dock = thumb_dock_html(dark, tab_count);
-        let notice = banner_html(banner);
         let mut rows = String::new();
         for b in store.list() {
-            rows.push_str(&format!(
-                r#"<a href="{}" style="padding:12px;background:{card};border-radius:10px;color:{fg};">{} — {}</a>"#,
-                esc_html(&b.url),
-                esc_html(&b.title),
-                esc_html(&b.url)
-            ));
-        }
-        format!(
-            r#"<!doctype html><html><head><title>Bookmarks</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}{notice}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">
-                <h1 style="color:{accent};">Bookmarks ({})</h1>
-                <a href="cairn://bookmark-current" style="padding:12px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">+ Bookmark Current Page</a>
-                {rows}
-                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Back</a>
-            </div>{dock}</body></html>"#,
-            store.list().len()
-        )
-    }
-
-    fn render_downloads_html(dark: bool, tab_count: usize, dl: &DownloadManagerState) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let mut rows = String::new();
-        for item in &dl.items {
-            rows.push_str(&format!(
-                r#"<div style="padding:12px;background:{card};border-radius:10px;">{} ({:?})</div>"#,
-                esc_html(&item.filename),
-                item.status
+            rows.push_str(&rd::list_row(
+                rp,
+                &esc_html(&b.url),
+                &b.title,
+                Some(&b.url),
+                "",
+                false,
             ));
         }
         if rows.is_empty() {
-            rows = format!(
-                r#"<div style="padding:14px;background:{card};border-radius:10px;color:#94a3b8;">No downloads yet.</div>"#
+            rows = rd::empty_state(
+                rp,
+                "No bookmarks yet",
+                "Save pages you want quick access to.",
             );
         }
-        format!(
-            r#"<!doctype html><html><head><title>Downloads</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">
-                <h1 style="color:{accent};">Downloads ({})</h1>{rows}
-                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Back</a>
-            </div></body></html>"#,
-            dl.items.len()
-        )
+        let right = format!(
+            r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+            rd::button(
+                rp,
+                "cairn://bookmark-current",
+                "+ Save",
+                ButtonVariant::Primary,
+                false
+            ),
+            rd::button(rp, "cairn://back", "Done", ButtonVariant::Secondary, false),
+        );
+        let inner = format!(
+            r#"{}{}
+            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
+            {}"#,
+            rd::banner(rp, banner),
+            rd::header_bar(
+                rp,
+                &format!("Bookmarks ({})", store.list().len()),
+                None,
+                None,
+                &right
+            ),
+            rd::floating_dock(rp, "home", tab_count),
+        );
+        rd::page_shell(rp, "Bookmarks", &rd::content_column(rp, &inner, 0))
     }
 
     fn render_remove_game_confirm_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         lib: &GameLibrary,
         gid: u64,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
         let Some(conf) = lib.removal_confirmation(gid) else {
             return render_games_html(
-                dark,
+                rp,
                 tab_count,
                 lib,
                 "",
@@ -2837,82 +2941,129 @@ mod android_entry {
                 Some("Game not found"),
             );
         };
-        format!(
-            r#"<!doctype html><html><head><title>Remove Game</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:22px;display:flex;flex-direction:column;gap:12px;">
-                <h1 style="color:#f87171;">Remove Game?</h1>
-                <div style="padding:14px;background:{card};border-radius:12px;">
-                    <p>{}</p>
-                    <p style="font-size:12px;color:#94a3b8;">{}</p>
-                </div>
-                <div style="display:flex;flex-direction:row;gap:12px;">
-                    <a href="cairn://confirm-remove-game/{}" style="padding:12px 16px;background:#ef4444;color:#ffffff;border-radius:10px;">Confirm Remove</a>
-                    <a href="cairn://games" style="padding:12px 16px;background:{card};color:{accent};border-radius:10px;">Cancel</a>
-                </div>
-            </div></body></html>"#,
-            esc_html(&conf.message),
-            esc_html(&conf.url),
-            conf.id
-        )
+        let card = rd::card(
+            rp,
+            &format!(
+                r#"<div style="font-size:14px;color:{};">{}</div>
+                <div style="font-size:12px;color:{};">{}</div>"#,
+                rp.fg,
+                esc_html(&conf.message),
+                rp.muted,
+                esc_html(&conf.url),
+            ),
+            false,
+        );
+        let inner = format!(
+            r#"{}{card}
+            <div style="display:flex;flex-direction:row;gap:8px;">{}{}</div>"#,
+            rd::header_bar(
+                rp,
+                "Remove Game?",
+                Some("Only local library entry is deleted"),
+                None,
+                "",
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://confirm-remove-game/{}", conf.id),
+                "Confirm Remove",
+                ButtonVariant::Danger,
+                true,
+            ),
+            rd::button(
+                rp,
+                "cairn://games",
+                "Cancel",
+                ButtonVariant::Secondary,
+                true
+            ),
+        );
+        rd::page_shell(rp, "Remove Game", &rd::content_column(rp, &inner, 0))
     }
 
     fn render_game_preview_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         preview: Option<&GamePreview>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
         let Some(p) = preview else {
-            return format!(
-                r#"<!doctype html><html><head><title>Preview</title></head>
-                <body style="margin:0;background:{bg};color:{fg};">{bar}
-                <div style="padding:24px;"><p>No preview pending.</p>
-                <a href="cairn://games" style="color:{accent};">Back to Games</a></div></body></html>"#
+            let inner = format!(
+                r#"{}{}{}"#,
+                rd::header_bar(rp, "Preview", None, None, ""),
+                rd::empty_state(
+                    rp,
+                    "No preview pending",
+                    "Paste a game URL from the Gaming Hub."
+                ),
+                rd::button(
+                    rp,
+                    "cairn://games",
+                    "Back to Games",
+                    ButtonVariant::Primary,
+                    true
+                ),
             );
+            let _ = tab_count;
+            return rd::page_shell(rp, "Game Preview", &rd::content_column(rp, &inner, 0));
         };
         let dup_note = if p.is_duplicate {
-            "<p style=\"color:#fbbf24;\">This URL already exists in your library.</p>"
+            rd::status_pill(rp, "DUPLICATE URL", Tone::Warn)
         } else {
-            ""
+            String::new()
         };
         let logo_note = p.logo_url.as_deref().unwrap_or("none (monogram fallback)");
-        format!(
-            r#"<!doctype html><html><head><title>Game Preview</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:22px;display:flex;flex-direction:column;gap:10px;">
-                <h1 style="color:{accent};">Preview Before Adding</h1>
-                <div style="padding:14px;background:{card};border-radius:12px;">
-                    <p style="font-weight:bold;">{}</p>
-                    <p>{}</p>
-                    <p style="font-size:12px;color:#94a3b8;">URL: {}</p>
-                    <p style="font-size:12px;color:#94a3b8;">Logo: {}</p>
+        let card = rd::card(
+            rp,
+            &format!(
+                r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                    <div style="flex-grow:1;font-size:15px;font-weight:700;color:{};">{}</div>
                     {dup_note}
                 </div>
-                <div style="display:flex;flex-direction:row;gap:10px;">
-                    <a href="cairn://confirm-add-game" style="padding:12px 16px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Confirm Add</a>
-                    <a href="cairn://games" style="padding:12px 16px;background:{card};color:{fg};border-radius:10px;">Cancel</a>
-                </div>
-            </div></body></html>"#,
-            esc_html(&p.title),
-            esc_html(&p.description),
-            esc_html(&p.canonical_url),
-            esc_html(logo_note)
-        )
+                <div style="font-size:13px;color:{};">{}</div>
+                <div style="font-size:11px;color:{};">URL: {}</div>
+                <div style="font-size:11px;color:{};">Logo: {}</div>"#,
+                rp.fg,
+                esc_html(&p.title),
+                rp.muted,
+                esc_html(&p.description),
+                rp.subtle,
+                esc_html(&p.canonical_url),
+                rp.subtle,
+                esc_html(logo_note),
+            ),
+            true,
+        );
+        let inner = format!(
+            r#"{}{card}
+            <div style="display:flex;flex-direction:row;gap:8px;">{}{}</div>"#,
+            rd::header_bar(rp, "Preview Before Adding", None, None, ""),
+            rd::button(
+                rp,
+                "cairn://confirm-add-game",
+                "Confirm Add",
+                ButtonVariant::Primary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://games",
+                "Cancel",
+                ButtonVariant::Secondary,
+                true
+            ),
+        );
+        rd::page_shell(rp, "Game Preview", &rd::content_column(rp, &inner, 0))
     }
 
     fn render_game_settings_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         lib: &GameLibrary,
         gid: u64,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
         let Some(g) = lib.games.iter().find(|g| g.id == gid) else {
             return render_games_html(
-                dark,
+                rp,
                 tab_count,
                 lib,
                 "",
@@ -2933,42 +3084,97 @@ mod android_entry {
             .or(g.custom_logo_override.as_deref())
             .or(g.logo_url.as_deref())
             .unwrap_or("monogram fallback");
-        format!(
-            r#"<!doctype html><html><head><title>Game Settings</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:20px;display:flex;flex-direction:column;gap:10px;">
-                <h1 style="color:{accent};">{}</h1>
-                <div style="padding:14px;background:{card};border-radius:12px;">
-                    <p>URL: {}</p>
-                    <p>Profile: {}</p>
-                    <p>AdBlock: {ab_state}</p>
-                    <p>Logo: {}</p>
-                    <p>Mobile compat: {}</p>
-                </div>
-                <a href="cairn://play-game/{}" style="padding:12px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Launch Game</a>
-                <a href="cairn://fetch-game-logo/{}" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Fetch / Cache Official Logo</a>
-                <a href="cairn://set-game-logo/{}" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Set Manual Logo URL</a>
-                <a href="cairn://cycle-game-perf/{}" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Cycle Perf Profile</a>
-                <a href="cairn://toggle-game-adblock/{}" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Toggle Per-Game AdBlock Exception</a>
-                <a href="cairn://remove-game/{}" style="padding:12px;background:{card};color:#f87171;border-radius:10px;">Remove Game</a>
-                <a href="cairn://games" style="padding:12px;background:{card};color:{accent};border-radius:10px;">Back to Games</a>
-            </div></body></html>"#,
-            esc_html(&g.title),
-            esc_html(&g.url),
-            g.perf_profile.as_str(),
-            esc_html(logo_status),
-            esc_html(&g.mobile_compat),
-            g.id,
-            g.id,
-            g.id,
-            g.id,
-            g.id,
-            g.id
-        )
+        let card = rd::card(
+            rp,
+            &format!(
+                r#"<div style="font-size:12px;color:{};">URL: {}</div>
+                <div style="font-size:12px;color:{};">Profile: {}</div>
+                <div style="font-size:12px;color:{};">AdBlock: {ab_state}</div>
+                <div style="font-size:12px;color:{};">Logo: {}</div>
+                <div style="font-size:12px;color:{};">Mobile compat: {}</div>"#,
+                rp.muted,
+                esc_html(&g.url),
+                rp.fg,
+                g.perf_profile.as_str(),
+                rp.accent,
+                rp.muted,
+                esc_html(logo_status),
+                rp.subtle,
+                esc_html(&g.mobile_compat),
+            ),
+            false,
+        );
+        let inner = format!(
+            r#"{}{card}
+            <div style="display:flex;flex-direction:column;gap:8px;">{}{}{}{}{}{}{}</div>"#,
+            rd::header_bar(
+                rp,
+                &g.title,
+                Some("Per-game settings"),
+                Some(&rd::button(
+                    rp,
+                    "cairn://games",
+                    "< Games",
+                    ButtonVariant::Secondary,
+                    false
+                )),
+                "",
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://play-game/{}", g.id),
+                "Launch Game",
+                ButtonVariant::Primary,
+                true
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://fetch-game-logo/{}", g.id),
+                "Fetch / Cache Official Logo",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://set-game-logo/{}", g.id),
+                "Set Manual Logo URL",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://cycle-game-perf/{}", g.id),
+                "Cycle Performance Profile",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::toggle_row(
+                rp,
+                &format!("cairn://toggle-game-adblock/{}", g.id),
+                "Per-Game AdBlock Exception",
+                Some("User-controlled override"),
+                g.allow_adblock_exception,
+            ),
+            rd::button(
+                rp,
+                &format!("cairn://remove-game/{}", g.id),
+                "Remove Game",
+                ButtonVariant::Danger,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://games",
+                "Back to Games",
+                ButtonVariant::Ghost,
+                true
+            ),
+        );
+        rd::page_shell(rp, "Game Settings", &rd::content_column(rp, &inner, 0))
     }
 
     fn render_shield_html(
-        dark: bool,
+        rp: &RunePalette<'_>,
         tab_count: usize,
         host: &str,
         stats_json: &str,
@@ -2976,76 +3182,130 @@ mod android_entry {
         source_count: usize,
         banner: Option<&str>,
     ) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let notice = banner_html(banner);
-        let toggle_lbl = if enabled {
-            "Disable Shield Globally"
-        } else {
-            "Enable Shield Globally"
-        };
-        format!(
-            r#"<!doctype html><html><head><title>Cairn Shield</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">{notice}
-                <h1 style="color:{accent};">Ad &amp; Tracker Shield</h1>
-                <p>Site: {} | Active lists: {source_count}</p>
-                <a href="cairn://shield-allow-temp" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Allow Temp (this session)</a>
-                <a href="cairn://shield-allow-perm" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Allow Permanently</a>
-                <a href="cairn://shield-restore" style="padding:12px;background:{card};color:{accent};border-radius:10px;">Restore Default Protection</a>
-                <a href="cairn://adblock-toggle" style="padding:12px;background:{card};color:#f87171;border-radius:10px;">{toggle_lbl}</a>
-                <pre style="padding:10px;background:{card};border-radius:10px;font-size:11px;">{}</pre>
-            </div></body></html>"#,
-            esc_html(host),
-            esc_html(stats_json)
-        )
+        let stats_card = rd::card(
+            rp,
+            &format!(
+                r#"<div style="font-size:12px;font-weight:700;color:{};">Shield Telemetry</div>
+                <pre style="font-size:11px;color:{};">{}</pre>"#,
+                rp.muted,
+                rp.fg,
+                esc_html(stats_json),
+            ),
+            false,
+        );
+        let inner = format!(
+            r#"{}{}
+            <div style="display:flex;flex-direction:column;gap:8px;">{}{}{}{}</div>
+            {stats_card}
+            {}"#,
+            rd::banner(rp, banner),
+            rd::header_bar(
+                rp,
+                "Ad & Tracker Shield",
+                Some(&format!("Site: {host} • {source_count} lists active")),
+                None,
+                &rd::button(rp, "cairn://back", "Done", ButtonVariant::Primary, false),
+            ),
+            rd::button(
+                rp,
+                "cairn://shield-allow-temp",
+                "Allow Temporarily (this session)",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://shield-allow-perm",
+                "Allow Permanently",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                rp,
+                "cairn://shield-restore",
+                "Restore Default Protection",
+                ButtonVariant::Soft,
+                true
+            ),
+            rd::toggle_row(
+                rp,
+                "cairn://adblock-toggle",
+                "Global Shield Protection",
+                Some("Applies to external websites only"),
+                enabled,
+            ),
+            rd::floating_dock(rp, "shield", tab_count),
+        );
+        rd::page_shell(rp, "Cairn Shield", &rd::content_column(rp, &inner, 0))
     }
 
-    fn render_compat_html(dark: bool, tab_count: usize) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
+    fn render_compat_html(rp: &RunePalette<'_>, tab_count: usize) -> String {
         let mut rows = String::new();
         for (k, v) in cairn_compat::capability_matrix() {
-            rows.push_str(&format!(
-                r#"<div style="padding:8px 10px;background:{card};border-radius:8px;">{k}: {v}</div>"#
-            ));
+            rows.push_str(&rd::list_row(rp, "cairn://compat", k, Some(v), "", false));
         }
-        format!(
-            r#"<!doctype html><html><head><title>Diagnostics</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:8px;">
-                <h1 style="color:{accent};">CairnEngine Diagnostics</h1>
-                <p>UA: {}</p>{rows}
-            </div></body></html>"#,
-            esc_html(&cairn_compat::user_agent(true))
-        )
+        let inner = format!(
+            r#"{}
+            <div style="font-size:11px;color:{};">UA: {}</div>
+            <div style="display:flex;flex-direction:column;gap:6px;">{rows}</div>
+            {}"#,
+            rd::header_bar(
+                rp,
+                "Diagnostics",
+                Some(&format!("{ENGINE_NAME} {BROWSER_VERSION}")),
+                None,
+                &rd::button(rp, "cairn://back", "Done", ButtonVariant::Primary, false),
+            ),
+            rp.muted,
+            esc_html(&cairn_compat::user_agent(true)),
+            rd::floating_dock(rp, "home", tab_count),
+        );
+        rd::page_shell(rp, "Diagnostics", &rd::content_column(rp, &inner, 0))
     }
 
-    fn render_search_html(dark: bool, tab_count: usize, query: &str) -> String {
-        let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, false, false, false);
-        let dock = thumb_dock_html(dark, tab_count);
+    fn render_search_html(rp: &RunePalette<'_>, tab_count: usize, query: &str) -> String {
         let instant = compute_instant_answer(query)
             .map(|a| {
-                format!(
-                    r#"<div style="padding:14px;background:{card};border-radius:10px;">[{}] {} = {}</div>"#,
-                    esc_html(&a.kind),
-                    esc_html(&a.expression),
-                    esc_html(&a.result)
+                rd::card(
+                    rp,
+                    &format!(
+                        r#"<div style="font-size:11px;font-weight:700;color:{};">{}</div>
+                        <div style="font-size:16px;font-weight:700;color:{};">{} = {}</div>"#,
+                        rp.accent,
+                        esc_html(&a.kind),
+                        rp.fg,
+                        esc_html(&a.expression),
+                        esc_html(&a.result),
+                    ),
+                    true,
                 )
             })
             .unwrap_or_default();
-        format!(
-            r#"<!doctype html><html><head><title>Search: {}</title></head>
-            <body style="margin:0;background:{bg};color:{fg};">{bar}
-            <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">
-                <h1 style="color:{accent};">Cairn Search</h1>
-                <p>Query: {}</p>{instant}
-                <a href="https://duckduckgo.com/html/?q={}" style="padding:14px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Browse live web results</a>
-            </div>{dock}</body></html>"#,
-            esc_html(query),
-            esc_html(query),
-            query.replace(' ', "+")
+        let inner = format!(
+            r#"{}{}{}{}
+            {}"#,
+            rd::header_bar(
+                rp,
+                "Cairn Search",
+                Some(query),
+                None,
+                &rd::button(rp, "cairn://home", "Home", ButtonVariant::Secondary, false),
+            ),
+            rd::omnibox_capsule(rp, "cairn://omnibox", query, Some("CS")),
+            instant,
+            rd::button(
+                rp,
+                &format!("https://duckduckgo.com/html/?q={}", query.replace(' ', "+")),
+                "Browse live web results",
+                ButtonVariant::Primary,
+                true,
+            ),
+            rd::floating_dock(rp, "search", tab_count),
+        );
+        rd::page_shell(
+            rp,
+            &format!("Search: {query}"),
+            &rd::content_column(rp, &inner, 0),
         )
     }
 
@@ -3113,18 +3373,21 @@ mod android_entry {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     browser.window = app.native_window();
                     if let Some(ref win) = browser.window {
+                        let ww = win.width().max(0) as u32;
+                        let hh = win.height().max(0) as u32;
                         let req = win.set_buffers_geometry(
                             0,
                             0,
                             Some(HardwareBufferFormat::R8G8B8A8_UNORM),
                         );
                         eprintln!(
-                            "[cairn-boot] InitWindow w={} h={} fmt={:?} set_rgba={:?}",
-                            win.width(),
-                            win.height(),
+                            "[cairn-boot] InitWindow w={ww} h={hh} fmt={:?} set_rgba={:?}",
                             win.format(),
                             req
                         );
+                        if ww > 0 && hh > 0 {
+                            browser.update_safe_area(&app, ww, hh);
+                        }
                     }
                     browser.dirty = true;
                 }
@@ -3134,6 +3397,13 @@ mod android_entry {
                 PollEvent::Main(MainEvent::WindowResized { .. })
                 | PollEvent::Main(MainEvent::ConfigChanged { .. })
                 | PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
+                    if let Some((ww, hh)) = browser.window.as_ref().and_then(|win| {
+                        let ww = win.width();
+                        let hh = win.height();
+                        (ww > 0 && hh > 0).then_some((ww as u32, hh as u32))
+                    }) {
+                        browser.update_safe_area(&app, ww, hh);
+                    }
                     browser.dirty = true;
                 }
                 PollEvent::Main(MainEvent::LowMemory) | PollEvent::Main(MainEvent::Pause) => {

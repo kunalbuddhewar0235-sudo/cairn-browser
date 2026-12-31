@@ -19,7 +19,8 @@ use cairn_css::Color;
 use cairn_layout::{LayoutBox, LayoutTree, Rect};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{
-    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PixmapMut, Rect as SkRect, Transform,
+    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PixmapMut, Rect as SkRect, Stroke,
+    Transform,
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub enum PaintCmd {
         rect: Rect,
         color: Color,
         width: f32,
+        radius: f32,
     },
     Text {
         text: String,
@@ -81,45 +83,48 @@ impl DisplayList {
     }
 }
 
-/// Build an ordered display list from a `LayoutTree` applying scroll offset on non-fixed boxes.
+/// Build an ordered display list from a `LayoutTree` applying DPR scaling and scroll offset on non-fixed boxes.
 pub fn build_display_list(tree: &LayoutTree, scroll_y: f32) -> DisplayList {
     let mut dl = DisplayList::default();
+    let dpr = tree.dpr.max(1.0);
     if let Some(root) = &tree.root {
-        emit_box(root, scroll_y, tree.viewport_h, &mut dl);
+        emit_box(root, scroll_y * dpr, tree.viewport_h * dpr, dpr, &mut dl);
     }
     dl
 }
 
-/// Build an un-scrolled display list once per layout so scrolling reuses commands with zero clones.
+/// Build an un-scrolled DPR-scaled display list once per layout so scrolling reuses commands with zero clones.
 pub fn build_display_list_full(tree: &LayoutTree) -> DisplayList {
     let mut dl = DisplayList::default();
+    let dpr = tree.dpr.max(1.0);
     if let Some(root) = &tree.root {
-        emit_box(root, 0.0, f32::INFINITY, &mut dl);
+        emit_box(root, 0.0, f32::INFINITY, dpr, &mut dl);
     }
     dl
 }
 
-fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
+fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dpr: f32, dl: &mut DisplayList) {
     if bx.is_fixed {
         dl.has_fixed = true;
     }
     let dy = if bx.is_fixed { 0.0 } else { -scroll_y };
     let r = Rect {
-        x: bx.rect.x,
-        y: bx.rect.y + dy,
-        width: bx.rect.width,
-        height: bx.rect.height,
+        x: bx.rect.x * dpr,
+        y: bx.rect.y * dpr + dy,
+        width: bx.rect.width * dpr,
+        height: bx.rect.height * dpr,
     };
-    if vh.is_finite() && (r.y + r.height < -64.0 || r.y > vh + 64.0) {
+    if vh.is_finite() && (r.y + r.height < -64.0 * dpr || r.y > vh + 64.0 * dpr) {
         return;
     }
+    let rad = bx.border_radius * dpr;
     if bx.background.a > 0 {
         let mut c = bx.background;
         c.a = ((c.a as f32) * bx.opacity).clamp(0.0, 255.0) as u8;
         dl.commands.push(PaintCmd::FillRect {
             rect: r,
             color: c,
-            radius: bx.border_radius,
+            radius: rad,
         });
     }
     let bw = bx
@@ -127,12 +132,14 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
         .top
         .max(bx.border_width.left)
         .max(bx.border_width.right)
-        .max(bx.border_width.bottom);
+        .max(bx.border_width.bottom)
+        * dpr;
     if bw > 0.1 && bx.border_color.a > 0 {
         dl.commands.push(PaintCmd::StrokeRect {
             rect: r,
             color: bx.border_color,
             width: bw,
+            radius: rad,
         });
     }
     if let Some(src) = &bx.img_src {
@@ -142,13 +149,13 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
         });
     }
     for run in &bx.text_runs {
-        let ry = run.y + dy;
-        if ry + run.height >= -16.0 && ry <= vh + 16.0 {
+        let ry = run.y * dpr + dy;
+        if ry + run.height * dpr >= -16.0 * dpr && ry <= vh + 16.0 * dpr {
             dl.commands.push(PaintCmd::Text {
                 text: run.text.clone(),
-                x: run.x,
+                x: run.x * dpr,
                 y: ry,
-                size: run.font_size,
+                size: run.font_size * dpr,
                 color: run.color,
                 underline: run.underline,
             });
@@ -159,7 +166,7 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
         dl.commands.push(PaintCmd::ClipPush(r));
     }
     for child in &bx.children {
-        emit_box(child, scroll_y, vh, dl);
+        emit_box(child, scroll_y, vh, dpr, dl);
     }
     if clip {
         dl.commands.push(PaintCmd::ClipPop);
@@ -449,61 +456,82 @@ impl Rasterizer {
                     let clip = clip_stack.last().copied();
                     draw_rect(pix, r, *color, *radius, clip);
                 }
-                PaintCmd::StrokeRect { rect, color, width } => {
+                PaintCmd::StrokeRect {
+                    rect,
+                    color,
+                    width,
+                    radius,
+                } => {
                     let y = rect.y - y_off;
                     if y + rect.height <= 0.0 || y >= ph {
                         continue;
                     }
                     let clip = clip_stack.last().copied();
                     let w_s = (*width).max(1.0);
-                    draw_rect(
-                        pix,
-                        Rect {
-                            x: rect.x,
-                            y,
-                            width: rect.width,
-                            height: w_s,
-                        },
-                        *color,
-                        0.0,
-                        clip,
-                    );
-                    draw_rect(
-                        pix,
-                        Rect {
-                            x: rect.x,
-                            y: y + rect.height - w_s,
-                            width: rect.width,
-                            height: w_s,
-                        },
-                        *color,
-                        0.0,
-                        clip,
-                    );
-                    draw_rect(
-                        pix,
-                        Rect {
-                            x: rect.x,
-                            y,
-                            width: w_s,
-                            height: rect.height,
-                        },
-                        *color,
-                        0.0,
-                        clip,
-                    );
-                    draw_rect(
-                        pix,
-                        Rect {
-                            x: rect.x + rect.width - w_s,
-                            y,
-                            width: w_s,
-                            height: rect.height,
-                        },
-                        *color,
-                        0.0,
-                        clip,
-                    );
+                    if *radius > 0.5 {
+                        stroke_rounded_rect(
+                            pix,
+                            Rect {
+                                x: rect.x,
+                                y,
+                                width: rect.width,
+                                height: rect.height,
+                            },
+                            *color,
+                            w_s,
+                            *radius,
+                            clip,
+                        );
+                    } else {
+                        draw_rect(
+                            pix,
+                            Rect {
+                                x: rect.x,
+                                y,
+                                width: rect.width,
+                                height: w_s,
+                            },
+                            *color,
+                            0.0,
+                            clip,
+                        );
+                        draw_rect(
+                            pix,
+                            Rect {
+                                x: rect.x,
+                                y: y + rect.height - w_s,
+                                width: rect.width,
+                                height: w_s,
+                            },
+                            *color,
+                            0.0,
+                            clip,
+                        );
+                        draw_rect(
+                            pix,
+                            Rect {
+                                x: rect.x,
+                                y,
+                                width: w_s,
+                                height: rect.height,
+                            },
+                            *color,
+                            0.0,
+                            clip,
+                        );
+                        draw_rect(
+                            pix,
+                            Rect {
+                                x: rect.x + rect.width - w_s,
+                                y,
+                                width: w_s,
+                                height: rect.height,
+                            },
+                            *color,
+                            0.0,
+                            clip,
+                        );
+                    }
                 }
                 PaintCmd::Text {
                     text,
@@ -652,13 +680,14 @@ impl Rasterizer {
             cursor_x += metrics.advance_width;
         }
         if underline && cursor_x > x {
+            let ul_h = (size * 0.06).clamp(1.0, 4.0);
             draw_rect(
                 pix,
                 Rect {
                     x,
-                    y: baseline + 2.0,
+                    y: baseline + ul_h * 1.5,
                     width: cursor_x - x,
-                    height: 1.0,
+                    height: ul_h,
                 },
                 color,
                 0.0,
@@ -715,20 +744,7 @@ fn draw_rect(pix: &mut PixmapMut<'_>, rect: Rect, color: Color, radius: f32, cli
     paint.anti_alias = radius > 0.5;
 
     if radius > 0.5 {
-        let rad = radius.min(r.width * 0.5).min(r.height * 0.5);
-        let mut pb = PathBuilder::new();
-        let (x, y, w, h) = (r.x, r.y, r.width, r.height);
-        pb.move_to(x + rad, y);
-        pb.line_to(x + w - rad, y);
-        pb.quad_to(x + w, y, x + w, y + rad);
-        pb.line_to(x + w, y + h - rad);
-        pb.quad_to(x + w, y + h, x + w - rad, y + h);
-        pb.line_to(x + rad, y + h);
-        pb.quad_to(x, y + h, x, y + h - rad);
-        pb.line_to(x, y + rad);
-        pb.quad_to(x, y, x + rad, y);
-        pb.close();
-        if let Some(path) = pb.finish() {
+        if let Some(path) = build_rounded_rect_path(r, radius) {
             pix.fill_path(
                 &path,
                 &paint,
@@ -739,6 +755,61 @@ fn draw_rect(pix: &mut PixmapMut<'_>, rect: Rect, color: Color, radius: f32, cli
         }
     } else if let Some(sr) = SkRect::from_xywh(r.x, r.y, r.width, r.height) {
         pix.fill_rect(sr, &paint, Transform::identity(), None);
+    }
+}
+
+fn build_rounded_rect_path(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
+    let rad = radius.min(r.width * 0.5).min(r.height * 0.5).max(0.0);
+    let mut pb = PathBuilder::new();
+    let (x, y, w, h) = (r.x, r.y, r.width, r.height);
+    pb.move_to(x + rad, y);
+    pb.line_to(x + w - rad, y);
+    pb.quad_to(x + w, y, x + w, y + rad);
+    pb.line_to(x + w, y + h - rad);
+    pb.quad_to(x + w, y + h, x + w - rad, y + h);
+    pb.line_to(x + rad, y + h);
+    pb.quad_to(x, y + h, x, y + h - rad);
+    pb.line_to(x, y + rad);
+    pb.quad_to(x, y, x + rad, y);
+    pb.close();
+    pb.finish()
+}
+
+fn stroke_rounded_rect(
+    pix: &mut PixmapMut<'_>,
+    rect: Rect,
+    color: Color,
+    width: f32,
+    radius: f32,
+    clip: Option<Rect>,
+) {
+    if rect.width <= 1.0 || rect.height <= 1.0 || color.a == 0 {
+        return;
+    }
+    if let Some(cr) = clip
+        && (rect.x + rect.width <= cr.x
+            || rect.y + rect.height <= cr.y
+            || rect.x >= cr.x + cr.width
+            || rect.y >= cr.y + cr.height)
+    {
+        return;
+    }
+    let half = width * 0.5;
+    let inset = Rect {
+        x: rect.x + half,
+        y: rect.y + half,
+        width: (rect.width - width).max(0.5),
+        height: (rect.height - width).max(0.5),
+    };
+    if let Some(path) = build_rounded_rect_path(inset, (radius - half).max(0.0)) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 

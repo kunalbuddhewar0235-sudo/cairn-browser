@@ -1,13 +1,15 @@
-//! Pure-Rust Safari-inspired UI renderer helpers for Cairn Browser Android (`v0.16.0`).
+//! Pure-Rust Rune-inspired UI renderer for Cairn Browser Android (`v0.17.0`).
 //!
-//! Zero Apple assets, zero Java/Kotlin/WebView, zero expensive continuous backdrop blur.
-//! Uses crisp high-contrast semi-tinted pill surfaces, 1px borders, rounded corners,
-//! configurable Compact/Bottom/Top toolbars, modular Start Page, customizable Page Menu,
-//! Tab Grid/List overview with thumbnails, Search Engines, History, Reading List,
-//! Video Assistant, Downloads, Cairn Shield Security Center, Permissions Dashboard,
-//! and Steam-like Web Gaming Hub.
+//! Built on top of [`crate::rune_design`] (modeled on `anomalyco/rune` tokens,
+//! tonal surface elevation, `ButtonVariant`, and OpenCode neutral dark/light hierarchy).
+//! Zero Java, zero Kotlin, zero WebView, zero unsupported `border-top`/`border-bottom`
+//! shorthands, and zero raw default link underlines.
 
 use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
+
+use crate::rune_design::{
+    self as rd, ButtonVariant, RunePalette, SafeArea, Tone, radius, rtype, space,
+};
 
 pub fn esc_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -29,37 +31,36 @@ pub struct UiPalette<'a> {
     pub accent_fg: &'a str,
     pub danger: &'a str,
     pub warn: &'a str,
+    pub translucent: bool,
+    pub safe: SafeArea,
 }
 
 impl<'a> UiPalette<'a> {
     pub fn build(dark: bool, bg_override: &'a str, accent: &'a str, translucent: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                bg: bg_override,
-                surface: if translucent { "#121720" } else { "#181c24" },
-                border: if translucent { "#2a3548" } else { "#272e3b" },
-                fg: "#f4f6f9",
-                muted: "#94a3b8",
-                accent,
-                accent_fg: "#04110c",
-                danger: "#f87171",
-                warn: "#fbbf24",
-            }
-        } else {
-            Self {
-                dark,
-                bg: bg_override,
-                surface: if translucent { "#eef2f7" } else { "#f1f5f9" },
-                border: if translucent { "#cbd5e1" } else { "#d1d5db" },
-                fg: "#0f172a",
-                muted: "#475569",
-                accent,
-                accent_fg: "#ffffff",
-                danger: "#dc2626",
-                warn: "#b45309",
-            }
+        let r = RunePalette::build(dark, bg_override, accent, translucent, SafeArea::default());
+        Self {
+            dark,
+            bg: r.canvas,
+            surface: r.surface,
+            border: r.border,
+            fg: r.fg,
+            muted: r.muted,
+            accent: r.accent,
+            accent_fg: r.accent_fg,
+            danger: r.danger,
+            warn: r.warn,
+            translucent,
+            safe: SafeArea::default(),
         }
+    }
+
+    pub fn with_safe_area(mut self, safe: SafeArea) -> Self {
+        self.safe = safe;
+        self
+    }
+
+    pub fn to_rune(&self) -> RunePalette<'a> {
+        RunePalette::build(self.dark, self.bg, self.accent, self.translucent, self.safe)
     }
 }
 
@@ -100,97 +101,117 @@ fn host_pill_label(spec: &ToolbarSpec<'_>) -> String {
     }
     let lock = if spec.is_https { "HTTPS" } else { "HTTP" };
     if spec.zoom_pct != 100 {
-        format!("[{lock}] {} ({}%)", spec.active_host, spec.zoom_pct)
+        format!("{lock} • {} ({}%)", spec.active_host, spec.zoom_pct)
     } else {
-        format!("[{lock}] {}", spec.active_host)
+        format!("{lock} • {}", spec.active_host)
     }
 }
 
-/// Top HUD chrome bar for external pages (or inline top bar inside internal pages).
+/// Top HUD chrome bar for external web pages with safe-area clearance and Rune styling.
 pub fn render_top_hud(p: &UiPalette<'_>, spec: &ToolbarSpec<'_>) -> String {
+    let r = p.to_rune();
+    let pt = r.safe.top_dp;
     let prog = render_progress_strip(p, spec.loading);
     if spec.fullscreen {
         let vp_lbl = if spec.desktop_vp { "Mobile" } else { "Desktop" };
         let pad_lbl = if spec.gamepad_open { "Hide Pad" } else { "Pad" };
         return format!(
-            r#"{prog}<div style="display:flex;flex-direction:row;gap:6px;padding:6px 10px;background:#090b0f;border-bottom:1px solid #1f2937;">
-                <a href="cairn://back" style="color:{};padding:6px 10px;background:#111827;border-radius:10px;">&lt; Exit</a>
-                <a href="cairn://home" style="color:#f5f6f8;padding:6px 10px;background:#111827;border-radius:10px;">Home</a>
-                <a href="cairn://video-assistant" style="color:#38bdf8;padding:6px 10px;background:#111827;border-radius:10px;">Video</a>
-                <a href="cairn://toggle-desktop-mode" style="color:#93c5fd;padding:6px 10px;background:#111827;border-radius:10px;">{vp_lbl}</a>
-                <a href="cairn://toggle-gamepad" style="color:#fbbf24;padding:6px 10px;background:#111827;border-radius:10px;">{pad_lbl}</a>
-                <a href="cairn://toggle-perf" style="color:#94a3b8;padding:6px 10px;background:#111827;border-radius:10px;">Perf</a>
+            r#"<div style="padding-top:{pt}px;background:#0a0b0d;display:flex;flex-direction:column;">{prog}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:6px;padding:6px 10px;">
+                    <a href="cairn://back" style="padding:6px 10px;background:#1a1e26;color:{};border-radius:8px;font-size:12px;font-weight:700;text-decoration:none;">&lt; Exit</a>
+                    <a href="cairn://home" style="padding:6px 10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;font-size:12px;text-decoration:none;">Home</a>
+                    <a href="cairn://video-assistant" style="padding:6px 10px;background:#1a1e26;color:#38bdf8;border-radius:8px;font-size:12px;text-decoration:none;">Video</a>
+                    <a href="cairn://toggle-desktop-mode" style="padding:6px 10px;background:#1a1e26;color:#93c5fd;border-radius:8px;font-size:12px;text-decoration:none;">{vp_lbl}</a>
+                    <a href="cairn://toggle-gamepad" style="padding:6px 10px;background:#1a1e26;color:#fbbf24;border-radius:8px;font-size:12px;text-decoration:none;">{pad_lbl}</a>
+                    <a href="cairn://toggle-perf" style="padding:6px 10px;background:#1a1e26;color:#9aa3b2;border-radius:8px;font-size:12px;text-decoration:none;">Perf</a>
+                </div>
+                <div style="height:1px;background:#262b36;"></div>
             </div>"#,
-            p.accent
+            r.accent
         );
     }
     if spec.collapsed {
         return format!(
-            r#"{prog}<div style="display:flex;flex-direction:row;padding:4px 12px;background:{};border-bottom:1px solid {};">
-                <a href="cairn://restore-toolbar" style="flex-grow:1;font-size:11px;color:{};">{} — tap to show controls</a>
-                <a href="cairn://tabs" style="font-size:11px;color:{};">[{}]</a>
+            r#"<div style="padding-top:{pt}px;background:{};display:flex;flex-direction:column;">{prog}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:6px 14px;">
+                    <a href="cairn://restore-toolbar" style="flex-grow:1;font-size:11px;color:{};text-decoration:none;">{} — tap to expand</a>
+                    <a href="cairn://tabs" style="font-size:11px;font-weight:700;color:{};text-decoration:none;">{} tabs</a>
+                </div>{}
             </div>"#,
-            p.surface,
-            p.border,
-            p.muted,
+            r.panel,
+            r.muted,
             esc_html(&host_pill_label(spec)),
-            p.accent,
-            spec.tab_count
+            r.accent,
+            spec.tab_count,
+            rd::hairline(&r)
         );
     }
     let pill = esc_html(&host_pill_label(spec));
     match spec.layout {
         "top" => {
-            let back_c = if spec.can_back { p.fg } else { p.muted };
-            let fwd_c = if spec.can_forward { p.fg } else { p.muted };
+            let back_c = if spec.can_back { r.fg } else { r.subtle };
+            let fwd_c = if spec.can_forward { r.fg } else { r.subtle };
             let reload_href = if spec.loading {
                 "cairn://stop"
             } else {
                 "cairn://reload"
             };
-            let reload_lbl = if spec.loading { "X" } else { "R" };
+            let reload_lbl = if spec.loading { "Stop" } else { "R" };
             format!(
-                r#"{prog}<div style="display:flex;flex-direction:row;gap:6px;padding:8px 10px;background:{};border-bottom:1px solid {};">
-                    <a href="cairn://back" style="color:{back_c};padding:8px 10px;">&lt;</a>
-                    <a href="cairn://forward" style="color:{fwd_c};padding:8px 8px;">&gt;</a>
-                    <a href="{reload_href}" style="color:{};padding:8px 8px;">{reload_lbl}</a>
-                    <a href="cairn://menu" style="color:{};padding:8px 8px;background:{};border-radius:12px;">Menu</a>
-                    <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:16px;">{pill}</a>
-                    <a href="cairn://tabs" style="color:{};padding:8px 10px;">[{}]</a>
+                r#"<div style="padding-top:{pt}px;background:{};display:flex;flex-direction:column;">{prog}
+                    <div style="display:flex;flex-direction:row;align-items:center;gap:6px;padding:8px 10px;">
+                        <a href="cairn://back" style="color:{back_c};padding:8px 10px;font-size:14px;font-weight:700;text-decoration:none;">&lt;</a>
+                        <a href="cairn://forward" style="color:{fwd_c};padding:8px 8px;font-size:14px;font-weight:700;text-decoration:none;">&gt;</a>
+                        <a href="{reload_href}" style="color:{};padding:8px 8px;font-size:12px;font-weight:600;text-decoration:none;">{reload_lbl}</a>
+                        <a href="cairn://menu" style="color:{};padding:8px 10px;background:{};border:1px solid {};border-radius:10px;font-size:12px;font-weight:700;text-decoration:none;">Menu</a>
+                        <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:14px;font-size:12px;text-decoration:none;">{pill}</a>
+                        <a href="cairn://tabs" style="color:{};padding:8px 10px;background:{};border:1px solid {};border-radius:10px;font-size:12px;font-weight:700;text-decoration:none;">{}</a>
+                    </div>{}
                 </div>"#,
-                p.surface,
-                p.border,
-                p.muted,
-                p.accent,
-                p.bg,
-                p.fg,
-                p.bg,
-                p.border,
-                p.fg,
-                spec.tab_count
+                r.panel,
+                r.muted,
+                r.accent,
+                r.surface,
+                r.border,
+                r.fg,
+                r.surface_raised,
+                r.border_strong,
+                r.fg,
+                r.surface,
+                r.border,
+                spec.tab_count,
+                rd::hairline(&r)
             )
         }
         "compact" => format!(
-            r#"{prog}<div style="height:4px;background:{};"></div>"#,
-            if spec.is_https { p.accent } else { p.border }
+            r#"<div style="padding-top:{pt}px;background:{};display:flex;flex-direction:column;">{prog}<div style="height:2px;background:{};"></div></div>"#,
+            r.canvas,
+            if spec.is_https { r.accent } else { r.border }
         ),
         _ => format!(
-            // Bottom mode keeps a minimal top status bar (HTTPS + Shield + Games).
-            r#"{prog}<div style="display:flex;flex-direction:row;gap:8px;padding:4px 12px;background:{};border-bottom:1px solid {};">
-                <a href="cairn://omnibox" style="flex-grow:1;font-size:11px;color:{};">{pill}</a>
-                <a href="cairn://shield" style="font-size:11px;color:{};">Shield</a>
-                <a href="cairn://games" style="font-size:11px;color:{};">Games</a>
+            r#"<div style="padding-top:{pt}px;background:{};display:flex;flex-direction:column;">{prog}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:10px;padding:6px 14px;">
+                    <a href="cairn://omnibox" style="flex-grow:1;font-size:12px;color:{};text-decoration:none;">{pill}</a>
+                    <a href="cairn://shield" style="font-size:11px;font-weight:700;color:{};text-decoration:none;">Shield</a>
+                    <a href="cairn://games" style="font-size:11px;font-weight:600;color:{};text-decoration:none;">Games</a>
+                </div>{}
             </div>"#,
-            p.surface, p.border, p.muted, p.accent, p.fg
+            r.panel,
+            r.muted,
+            r.accent,
+            r.fg,
+            rd::hairline(&r)
         ),
     }
 }
 
-/// Bottom floating pill dock for Compact/Bottom/Top layouts.
+/// Bottom floating pill dock for external pages with bottom safe-area clearance.
 pub fn render_bottom_dock(p: &UiPalette<'_>, spec: &ToolbarSpec<'_>) -> String {
     if spec.collapsed && !spec.fullscreen {
         return String::new();
     }
+    let r = p.to_rune();
+    let pb = r.safe.bottom_dp.max(8);
     let pill = esc_html(&host_pill_label(spec));
     let reload_href = if spec.loading {
         "cairn://stop"
@@ -198,82 +219,86 @@ pub fn render_bottom_dock(p: &UiPalette<'_>, spec: &ToolbarSpec<'_>) -> String {
         "cairn://reload"
     };
     let reload_lbl = if spec.loading { "Stop" } else { "R" };
-    let back_c = if spec.can_back { p.fg } else { p.muted };
-    let fwd_c = if spec.can_forward { p.fg } else { p.muted };
+    let back_c = if spec.can_back { r.fg } else { r.subtle };
+    let fwd_c = if spec.can_forward { r.fg } else { r.subtle };
     match spec.layout {
         "compact" => format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding:8px 10px;background:{};border-top:1px solid {};border-radius:16px;">
-                <a href="cairn://menu" style="color:{};padding:8px 10px;background:{};border-radius:12px;">Menu</a>
-                <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:16px;">{pill}</a>
-                <a href="{reload_href}" style="color:{};padding:8px 10px;">{reload_lbl}</a>
-                <a href="cairn://tabs" style="color:{};padding:8px 10px;background:{};border-radius:12px;">[{}]</a>
+            r#"<div style="background:{};display:flex;flex-direction:column;padding-bottom:{pb}px;">{}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:6px;padding:8px 10px;">
+                    <a href="cairn://menu" style="color:{};padding:8px 10px;background:{};border:1px solid {};border-radius:10px;font-size:12px;font-weight:700;text-decoration:none;">Menu</a>
+                    <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:14px;font-size:12px;text-decoration:none;">{pill}</a>
+                    <a href="{reload_href}" style="color:{};padding:8px 10px;font-size:12px;font-weight:600;text-decoration:none;">{reload_lbl}</a>
+                    <a href="cairn://tabs" style="color:{};padding:8px 10px;background:{};border:1px solid {};border-radius:10px;font-size:12px;font-weight:700;text-decoration:none;">{}</a>
+                </div>
             </div>"#,
-            p.surface,
-            p.border,
-            p.accent,
-            p.bg,
-            p.fg,
-            p.bg,
-            p.border,
-            p.muted,
-            p.fg,
-            p.bg,
+            r.panel,
+            rd::hairline(&r),
+            r.accent,
+            r.surface,
+            r.border,
+            r.fg,
+            r.surface_raised,
+            r.border_strong,
+            r.muted,
+            r.fg,
+            r.surface,
+            r.border,
             spec.tab_count
         ),
         "top" => format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding:8px 12px;background:{};border-top:1px solid {};">
-                <a href="cairn://home" style="flex-grow:1;color:{};padding:8px;">Home</a>
-                <a href="cairn://games" style="flex-grow:1;color:{};padding:8px;">Games</a>
-                <a href="cairn://bookmarks" style="flex-grow:1;color:{};padding:8px;">Marks</a>
-                <a href="cairn://shield" style="flex-grow:1;color:{};padding:8px;">Shield</a>
-                <a href="cairn://settings" style="flex-grow:1;color:{};padding:8px;">Settings</a>
+            r#"<div style="background:{};display:flex;flex-direction:column;padding-bottom:{pb}px;">{}
+                <div style="display:flex;flex-direction:row;align-items:center;gap:6px;padding:8px 12px;">
+                    <a href="cairn://home" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:8px;font-size:12px;font-weight:700;text-decoration:none;">Home</a>
+                    <a href="cairn://games" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:8px;font-size:12px;text-decoration:none;">Games</a>
+                    <a href="cairn://bookmarks" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:8px;font-size:12px;text-decoration:none;">Marks</a>
+                    <a href="cairn://shield" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:8px;font-size:12px;text-decoration:none;">Shield</a>
+                    <a href="cairn://settings" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:8px;font-size:12px;text-decoration:none;">Settings</a>
+                </div>
             </div>"#,
-            p.surface, p.border, p.accent, p.fg, p.fg, p.fg, p.muted
+            r.panel,
+            rd::hairline(&r),
+            r.accent,
+            r.fg,
+            r.fg,
+            r.fg,
+            r.muted
         ),
         _ => format!(
-            // Bottom Safari-style floating pill + thumb navigation row.
-            r#"<div style="padding:6px 10px;background:{};border-top:1px solid {};display:flex;flex-direction:column;gap:6px;">
-                <div style="display:flex;flex-direction:row;gap:6px;">
-                    <a href="cairn://menu" style="color:{};padding:7px 10px;background:{};border:1px solid {};border-radius:12px;">Menu</a>
-                    <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:7px 12px;background:{};border:1px solid {};border-radius:16px;">{pill}</a>
-                    <a href="{reload_href}" style="color:{};padding:7px 10px;">{reload_lbl}</a>
-                </div>
-                <div style="display:flex;flex-direction:row;gap:6px;">
-                    <a href="cairn://back" style="flex-grow:1;color:{back_c};padding:6px;">&lt;</a>
-                    <a href="cairn://forward" style="flex-grow:1;color:{fwd_c};padding:6px;">&gt;</a>
-                    <a href="cairn://home" style="flex-grow:1;color:{};padding:6px;">Home</a>
-                    <a href="cairn://games" style="flex-grow:1;color:{};padding:6px;">Games</a>
-                    <a href="cairn://tabs" style="flex-grow:1;color:{};padding:6px;">[{}]</a>
+            r#"<div style="background:{};display:flex;flex-direction:column;padding-bottom:{pb}px;">{}
+                <div style="padding:8px 10px;display:flex;flex-direction:column;gap:6px;">
+                    <div style="display:flex;flex-direction:row;align-items:center;gap:6px;">
+                        <a href="cairn://menu" style="color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:10px;font-size:12px;font-weight:700;text-decoration:none;">Menu</a>
+                        <a href="cairn://omnibox" style="flex-grow:1;color:{};padding:8px 12px;background:{};border:1px solid {};border-radius:14px;font-size:12px;text-decoration:none;">{pill}</a>
+                        <a href="{reload_href}" style="color:{};padding:8px 10px;font-size:12px;font-weight:600;text-decoration:none;">{reload_lbl}</a>
+                    </div>
+                    <div style="display:flex;flex-direction:row;align-items:center;gap:6px;">
+                        <a href="cairn://back" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{back_c};padding:6px;font-size:14px;font-weight:700;text-decoration:none;">&lt;</a>
+                        <a href="cairn://forward" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{fwd_c};padding:6px;font-size:14px;font-weight:700;text-decoration:none;">&gt;</a>
+                        <a href="cairn://home" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:6px;font-size:12px;font-weight:700;text-decoration:none;">Home</a>
+                        <a href="cairn://games" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:6px;font-size:12px;text-decoration:none;">Games</a>
+                        <a href="cairn://tabs" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;color:{};padding:6px;font-size:12px;font-weight:700;text-decoration:none;">{}</a>
+                    </div>
                 </div>
             </div>"#,
-            p.surface,
-            p.border,
-            p.accent,
-            p.bg,
-            p.border,
-            p.fg,
-            p.bg,
-            p.border,
-            p.muted,
-            p.accent,
-            p.fg,
-            p.fg,
+            r.panel,
+            rd::hairline(&r),
+            r.accent,
+            r.surface,
+            r.border,
+            r.fg,
+            r.surface_raised,
+            r.border_strong,
+            r.muted,
+            r.accent,
+            r.fg,
+            r.fg,
             spec.tab_count
         ),
     }
 }
 
 pub fn render_banner(p: &UiPalette<'_>, msg: Option<&str>) -> String {
-    match msg {
-        Some(m) => format!(
-            r#"<div style="padding:10px 14px;background:{};border:1px solid {};color:{};border-radius:12px;margin-bottom:8px;">{}</div>"#,
-            p.surface,
-            p.accent,
-            p.accent,
-            esc_html(m)
-        ),
-        None => String::new(),
-    }
+    rd::banner(&p.to_rune(), msg)
 }
 
 pub struct TabCardView<'a> {
@@ -299,37 +324,20 @@ pub fn render_tabs_overview(
     closed_count: usize,
     search_query: &str,
 ) -> String {
-    let mut group_chips = String::new();
+    let r = p.to_rune();
     let all_active = active_group.is_empty() || active_group == "All";
-    let chip_style = |sel: bool| {
-        if sel {
-            format!(
-                "padding:7px 12px;background:{};color:{};border-radius:12px;font-weight:bold;",
-                p.accent, p.accent_fg
-            )
-        } else {
-            format!(
-                "padding:7px 12px;background:{};color:{};border:1px solid {};border-radius:12px;",
-                p.surface, p.fg, p.border
-            )
-        }
-    };
-    group_chips.push_str(&format!(
-        r#"<a href="cairn://tab-group/All" style="{}">All</a>"#,
-        chip_style(all_active)
-    ));
+    let mut group_chips = rd::chip(&r, "cairn://tab-group/All", "All", all_active, false);
     for g in groups {
         let sel = active_group.eq_ignore_ascii_case(g);
-        group_chips.push_str(&format!(
-            r#"<a href="cairn://tab-group/{}" style="{}">{}</a>"#,
-            esc_html(g),
-            chip_style(sel),
-            esc_html(g)
-        ));
+        let href = format!("cairn://tab-group/{}", esc_html(g));
+        group_chips.push_str(&rd::chip(&r, &href, g, sel, false));
     }
-    group_chips.push_str(&format!(
-        r#"<a href="cairn://tab-group/Private" style="{}">Private</a>"#,
-        chip_style(active_group == "Private")
+    group_chips.push_str(&rd::chip(
+        &r,
+        "cairn://tab-group/Private",
+        "Private",
+        active_group == "Private",
+        false,
     ));
 
     let q_low = search_query.to_ascii_lowercase();
@@ -348,21 +356,20 @@ pub fn render_tabs_overview(
         {
             continue;
         }
-        let mut badge = String::new();
+        let mut pills = String::new();
         if t.pinned {
-            badge.push_str("[Pin] ");
+            pills.push_str(&rd::status_pill(&r, "PIN", Tone::Accent));
         }
         if t.locked {
-            badge.push_str("[Lock] ");
+            pills.push_str(&rd::status_pill(&r, "LOCK", Tone::Warn));
         }
         if t.is_private {
-            badge.push_str("[Private] ");
+            pills.push_str(&rd::status_pill(&r, "PRIV", Tone::Warn));
         } else if t.is_game {
-            badge.push_str("[Game] ");
+            pills.push_str(&rd::status_pill(&r, "GAME", Tone::Accent));
         } else if t.is_active {
-            badge.push_str("[Active] ");
+            pills.push_str(&rd::status_pill(&r, "ACTIVE", Tone::Accent));
         }
-        let border_c = if t.is_active { p.accent } else { p.border };
         let thumb_html = if grid_view && t.has_thumb {
             format!(
                 r#"<img src="cairn-thumb://{}" style="width:96px;height:64px;border-radius:8px;">"#,
@@ -370,9 +377,11 @@ pub fn render_tabs_overview(
             )
         } else if grid_view {
             format!(
-                r#"<div style="padding:18px 10px;background:{};border-radius:8px;color:{};font-size:11px;">{}</div>"#,
-                p.bg,
-                p.muted,
+                r#"<div style="padding:14px 10px;background:{};border-radius:{}px;color:{};font-size:{}px;font-weight:600;">{}</div>"#,
+                r.panel,
+                radius::MD,
+                r.subtle,
+                rtype::MICRO,
                 esc_html(t.group)
             )
         } else {
@@ -380,105 +389,148 @@ pub fn render_tabs_overview(
         };
         let pin_lbl = if t.pinned { "Unpin" } else { "Pin" };
         let lock_lbl = if t.locked { "Unlock" } else { "Lock" };
-        items.push_str(&format!(
-            r#"<div style="display:flex;flex-direction:column;gap:6px;padding:12px;background:{};border:1px solid {border_c};border-radius:14px;">
-                <a href="cairn://switch-tab/{}" style="display:flex;flex-direction:row;gap:8px;color:{};">{thumb_html}
-                    <div style="flex-grow:1;">
-                        <div style="font-weight:bold;color:{};">{badge}{}</div>
-                        <div style="font-size:11px;color:{};">{} • {}</div>
-                    </div>
-                </a>
-                <div style="display:flex;flex-direction:row;gap:8px;font-size:11px;">
-                    <a href="cairn://pin-tab/{}" style="color:{};">{pin_lbl}</a>
-                    <a href="cairn://lock-tab/{}" style="color:{};">{lock_lbl}</a>
-                    <a href="cairn://close-tab/{}" style="color:{};">Close</a>
-                </div>
+        let inner = format!(
+            r#"<a href="cairn://switch-tab/{}" style="display:flex;flex-direction:column;gap:{}px;color:{};text-decoration:none;">
+                {thumb_html}
+                <div style="display:flex;flex-direction:row;gap:4px;">{pills}</div>
+                <div style="font-size:{}px;font-weight:700;color:{};">{}</div>
+                <div style="font-size:{}px;color:{};">{}</div>
+            </a>
+            {}
+            <div style="display:flex;flex-direction:row;gap:6px;">
+                {} {} {}
             </div>"#,
-            p.surface,
             t.idx,
-            p.fg,
-            p.fg,
+            space::S1 + 2,
+            r.fg,
+            rtype::BODY,
+            r.fg,
             esc_html(t.title),
-            p.muted,
-            esc_html(t.group),
+            rtype::MICRO,
+            r.muted,
             esc_html(t.url),
-            t.idx,
-            p.accent,
-            t.idx,
-            p.warn,
-            t.idx,
-            p.danger
-        ));
+            rd::hairline(&r),
+            rd::button(
+                &r,
+                &format!("cairn://pin-tab/{}", t.idx),
+                pin_lbl,
+                ButtonVariant::Ghost,
+                true,
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://lock-tab/{}", t.idx),
+                lock_lbl,
+                ButtonVariant::Ghost,
+                true,
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://close-tab/{}", t.idx),
+                "Close",
+                ButtonVariant::Danger,
+                true,
+            ),
+        );
+        items.push_str(&rd::card(&r, &inner, t.is_active));
     }
     if items.is_empty() {
-        items = format!(
-            r#"<div style="padding:14px;background:{};border-radius:12px;color:{};">No tabs match this group/filter.</div>"#,
-            p.surface, p.muted
+        items = rd::empty_state(
+            &r,
+            "No matching tabs",
+            "Try clearing the search query or switching groups.",
         );
     }
     let view_lbl = if grid_view { "List" } else { "Grid" };
     let container_css = if grid_view {
         "display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;"
     } else {
-        "display:flex;flex-direction:column;gap:8px;"
+        "display:flex;flex-direction:column;gap:10px;"
     };
     let closed_btn = if closed_count > 0 {
-        format!(
-            r#"<a href="cairn://restore-closed" style="padding:10px 12px;background:{};border:1px solid {};color:{};border-radius:12px;">Reopen Closed ({closed_count})</a>"#,
-            p.surface, p.border, p.accent
+        rd::button(
+            &r,
+            "cairn://restore-closed",
+            &format!("Reopen Closed ({closed_count})"),
+            ButtonVariant::Soft,
+            true,
         )
     } else {
         String::new()
     };
-    format!(
-        r#"<!doctype html><html><head><title>Tabs</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Tabs ({})</h1>
-                <a href="cairn://toggle-tab-view" style="padding:8px 12px;background:{};border:1px solid {};color:{};border-radius:10px;">{view_lbl}</a>
-                <a href="cairn://search-tabs" style="padding:8px 12px;background:{};border:1px solid {};color:{};border-radius:10px;">Search</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;font-weight:bold;">Done</a>
-            </div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:10px;">{group_chips}</div>
-            <div style="{container_css}">{items}</div>
-            <div style="display:flex;flex-direction:row;gap:8px;margin-top:12px;">
-                <a href="cairn://new-tab" style="flex-grow:1;padding:12px;background:{};color:{};border-radius:12px;font-weight:bold;">+ New Tab</a>
-                <a href="cairn://new-private-tab" style="flex-grow:1;padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">+ Private</a>
-                <a href="cairn://dup-active-tab" style="padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Dup</a>
-            </div>
-            <div style="display:flex;flex-direction:row;gap:8px;margin-top:8px;">{closed_btn}
-                <a href="cairn://close-other-tabs" style="padding:10px;background:{};border-radius:10px;color:{};">Close Others</a>
-                <a href="cairn://close-private-tabs" style="padding:10px;background:{};border-radius:10px;color:{};">Close Private</a>
-                <a href="cairn://close-all-tabs" style="padding:10px;background:{};border-radius:10px;color:{};">Close All</a>
-            </div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        tabs.len(),
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.accent,
-        p.accent_fg,
-        p.accent,
-        p.accent_fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.muted,
-        p.surface,
-        p.danger,
-        p.surface,
-        p.danger
-    )
+    let title = format!("Tabs ({})", tabs.len());
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://toggle-tab-view",
+            view_lbl,
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://search-tabs",
+            "Search",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}
+        <div style="display:flex;flex-direction:row;gap:6px;">{group_chips}</div>
+        <div style="{container_css}">{items}</div>
+        <div style="display:flex;flex-direction:row;gap:8px;">{}{}{}</div>
+        <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}{}</div>
+        {}"#,
+        rd::header_bar(&r, &title, Some("Tab groups & previews"), None, &right),
+        rd::button(
+            &r,
+            "cairn://new-tab",
+            "+ New Tab",
+            ButtonVariant::Primary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://new-private-tab",
+            "+ Private",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://dup-active-tab",
+            "Dup",
+            ButtonVariant::Secondary,
+            false
+        ),
+        closed_btn,
+        rd::button(
+            &r,
+            "cairn://close-other-tabs",
+            "Others",
+            ButtonVariant::Ghost,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://close-private-tabs",
+            "Private",
+            ButtonVariant::Danger,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://close-all-tabs",
+            "All",
+            ButtonVariant::Danger,
+            true
+        ),
+        rd::floating_dock(&r, "tabs", tabs.len()),
+    );
+    rd::page_shell(&r, "Tabs", &rd::content_column(&r, &inner, 0))
 }
 
 /// Customizable Safari-inspired Page Menu (`cairn://menu`).
@@ -491,27 +543,23 @@ pub fn render_page_menu(
     pins: &[String],
     all_actions: &[(&str, &str, &str)],
 ) -> String {
+    let r = p.to_rune();
     let mut pinned_html = String::new();
     for pin_id in pins {
         if let Some((_, label, href)) = all_actions.iter().find(|(id, _, _)| id == pin_id) {
-            pinned_html.push_str(&format!(
-                r#"<a href="{href}" style="padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;font-weight:bold;">{}</a>"#,
-                p.surface, p.border, p.accent, esc_html(label)
-            ));
+            pinned_html.push_str(&rd::button(&r, href, label, ButtonVariant::Soft, false));
         }
     }
     if pinned_html.is_empty() {
-        pinned_html = format!(
-            r#"<div style="color:{};font-size:12px;">No pinned actions — tap Customize Menu below.</div>"#,
-            p.muted
+        pinned_html = rd::empty_state(
+            &r,
+            "No pinned quick actions",
+            "Tap Customize to pin frequent actions here.",
         );
     }
     let mut full_rows = String::new();
     for (_, label, href) in all_actions {
-        full_rows.push_str(&format!(
-            r#"<a href="{href}" style="padding:12px 14px;background:{};border:1px solid {};color:{};border-radius:12px;">{}</a>"#,
-            p.surface, p.border, p.fg, esc_html(label)
-        ));
+        full_rows.push_str(&rd::list_row(&r, href, label, None, "", false));
     }
     let sec_lbl = if is_https {
         "HTTPS verified via rustls"
@@ -519,72 +567,81 @@ pub fn render_page_menu(
         "Internal / HTTP"
     };
     let vp_lbl = if desktop_vp { "Desktop" } else { "Mobile" };
-    format!(
-        r#"<!doctype html><html><head><title>Page Menu</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Page Menu</h1>
-                <a href="cairn://menu-edit" style="padding:8px 12px;background:{};border:1px solid {};color:{};border-radius:10px;">Customize</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
+    let site_card = rd::card(
+        &r,
+        &format!(
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <div style="flex-grow:1;font-size:{}px;font-weight:700;color:{};">{}</div>
+                {}
             </div>
-            <div style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;margin-bottom:10px;">
-                <div style="font-weight:bold;">{}</div>
-                <div style="font-size:11px;color:{};">{sec_lbl} • Viewport: {vp_lbl} • Text Zoom: {zoom_pct}%</div>
-            </div>
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <a href="cairn://zoom/out" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">A- ({zoom_pct}%)</a>
-                <a href="cairn://zoom/reset" style="padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">100%</a>
-                <a href="cairn://zoom/in" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">A+</a>
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Quick Access (Pinned)</div>
-            <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;margin-bottom:12px;">{pinned_html}</div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">All Page &amp; Browser Actions</div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{full_rows}
-                <a href="cairn://engines" style="padding:12px 14px;background:{};border:1px solid {};color:{};border-radius:12px;">Search Engines</a>
-                <a href="cairn://history" style="padding:12px 14px;background:{};border:1px solid {};color:{};border-radius:12px;">History</a>
-                <a href="cairn://reading-list" style="padding:12px 14px;background:{};border:1px solid {};color:{};border-radius:12px;">Reading List</a>
-                <a href="cairn://downloads" style="padding:12px 14px;background:{};border:1px solid {};color:{};border-radius:12px;">Downloads</a>
-                <a href="cairn://settings" style="padding:12px 14px;background:{};color:{};border-radius:12px;font-weight:bold;">Browser Settings</a>
-            </div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        p.surface,
-        p.border,
-        p.accent,
-        p.surface,
-        p.fg,
-        p.surface,
-        p.border,
-        esc_html(host),
-        p.muted,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.muted,
-        p.surface,
-        p.border,
-        p.fg,
-        p.muted,
-        p.muted,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.accent,
-        p.accent_fg
-    )
+            <div style="font-size:{}px;color:{};">{sec_lbl} • {vp_lbl} • Zoom {zoom_pct}%</div>"#,
+            rtype::BODY,
+            r.fg,
+            esc_html(host),
+            rd::status_pill(
+                &r,
+                if is_https { "TLS" } else { "LOCAL" },
+                if is_https {
+                    Tone::Accent
+                } else {
+                    Tone::Neutral
+                }
+            ),
+            rtype::MICRO,
+            r.muted,
+        ),
+        false,
+    );
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://menu-edit",
+            "Customize",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}
+        {site_card}
+        <div style="display:flex;flex-direction:row;gap:8px;">{}{}{}</div>
+        {}
+        <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{pinned_html}</div>
+        {}
+        <div style="display:flex;flex-direction:column;gap:8px;">{full_rows}{}{}{}{}{}</div>"#,
+        rd::header_bar(&r, "Page Menu", None, None, &right),
+        rd::button(
+            &r,
+            "cairn://zoom/out",
+            &format!("A- ({zoom_pct}%)"),
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://zoom/reset",
+            "100%",
+            ButtonVariant::Ghost,
+            false
+        ),
+        rd::button(&r, "cairn://zoom/in", "A+", ButtonVariant::Secondary, true),
+        rd::section_header(&r, "QUICK ACCESS", ""),
+        rd::section_header(&r, "ALL ACTIONS", ""),
+        rd::list_row(&r, "cairn://engines", "Search Engines", None, "", false),
+        rd::list_row(&r, "cairn://history", "History", None, "", false),
+        rd::list_row(&r, "cairn://reading-list", "Reading List", None, "", false,),
+        rd::list_row(&r, "cairn://downloads", "Downloads", None, "", false),
+        rd::button(
+            &r,
+            "cairn://settings",
+            "Browser Settings",
+            ButtonVariant::Primary,
+            true,
+        ),
+    );
+    rd::page_shell(&r, "Page Menu", &rd::content_column(&r, &inner, 0))
 }
 
 pub fn render_menu_editor(
@@ -592,114 +649,146 @@ pub fn render_menu_editor(
     pins: &[String],
     all_actions: &[(&str, &str, &str)],
 ) -> String {
+    let r = p.to_rune();
     let mut rows = String::new();
     for (id, label, _) in all_actions {
         let on = pins.iter().any(|x| x == id);
-        let badge = if on {
+        let sub = if on {
             "PINNED — tap to remove"
         } else {
-            "Tap to pin"
+            "Tap to pin to Quick Access"
         };
-        let bc = if on { p.accent } else { p.border };
-        rows.push_str(&format!(
-            r#"<a href="cairn://menu-pin/{id}" style="display:flex;flex-direction:row;padding:12px 14px;background:{};border:1px solid {bc};border-radius:12px;color:{};">
-                <span style="flex-grow:1;font-weight:bold;">{}</span><span style="color:{};font-size:11px;">{badge}</span>
-            </a>"#,
-            p.surface,
-            p.fg,
-            esc_html(label),
-            if on { p.accent } else { p.muted }
+        rows.push_str(&rd::toggle_row(
+            &r,
+            &format!("cairn://menu-pin/{id}"),
+            label,
+            Some(sub),
+            on,
         ));
     }
-    format!(
-        r#"<!doctype html><html><head><title>Customize Page Menu</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Customize Menu</h1>
-                <a href="cairn://menu" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg, p.fg, p.accent, p.accent, p.accent_fg
+    let inner = format!(
+        r#"{}
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::header_bar(
+            &r,
+            "Customize Menu",
+            Some("Choose pinned Quick Access actions"),
+            None,
+            &rd::button(&r, "cairn://menu", "Done", ButtonVariant::Primary, false),
+        ),
+    );
+    rd::page_shell(
+        &r,
+        "Customize Page Menu",
+        &rd::content_column(&r, &inner, 0),
     )
 }
 
 /// Samsung-Internet-inspired Cairn Video Assistant HUD (`cairn://video-assistant`).
 pub fn render_video_assistant(p: &UiPalette<'_>, host: &str, banner: Option<&str>) -> String {
-    let notice = render_banner(p, banner);
-    format!(
-        r#"<!doctype html><html><head><title>Video Assistant</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Video Assistant</h1>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Back</a>
-            </div>
-            <div style="padding:12px;background:{};border:1px solid {};border-radius:12px;margin-bottom:12px;">Active site: {}</div>
-            <div style="display:grid;grid-template-columns:repeat(3, 1fr);gap:8px;margin-bottom:12px;">
-                <a href="cairn://media/seek_back" style="padding:14px;background:{};border:1px solid {};color:{};border-radius:12px;">-10s</a>
-                <a href="cairn://media/play_pause" style="padding:14px;background:{};color:{};border-radius:12px;font-weight:bold;">Play / Pause</a>
-                <a href="cairn://media/seek_fwd" style="padding:14px;background:{};border:1px solid {};color:{};border-radius:12px;">+10s</a>
-                <a href="cairn://media/mute" style="padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Mute / Unmute</a>
-                <a href="cairn://media/captions" style="padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Captions</a>
-                <a href="cairn://toggle-fullscreen" style="padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Fullscreen</a>
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Playback Speed</div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:14px;">
-                <a href="cairn://media/speed_05" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">0.5x</a>
-                <a href="cairn://media/speed_1" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">1x</a>
-                <a href="cairn://media/speed_125" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">1.25x</a>
-                <a href="cairn://media/speed_15" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">1.5x</a>
-                <a href="cairn://media/speed_2" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">2x</a>
-            </div>
-            <div style="padding:12px;background:{};border:1px solid {};border-radius:12px;font-size:11px;color:{};">
-                Honest Pure-Rust NativeActivity Note: Controls dispatch directly to active HTML5 &lt;video&gt;/&lt;audio&gt; elements. OS Picture-in-Picture, lock-screen MediaSessionCompat, system brightness/volume streams, and Widevine DRM require Java/AndroidX APIs not included in this zero-Java build.
-            </div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        p.surface,
-        p.fg,
-        p.surface,
-        p.border,
-        esc_html(host),
-        p.surface,
-        p.border,
-        p.fg,
-        p.accent,
-        p.accent_fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.muted,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.muted
-    )
+    let r = p.to_rune();
+    let note = rd::card(
+        &r,
+        &format!(
+            r#"<div style="font-size:{}px;font-weight:700;color:{};">Pure-Rust NativeActivity Scope</div>
+            <div style="font-size:{}px;color:{};">Controls dispatch directly to active HTML5 &lt;video&gt;/&lt;audio&gt; elements. OS Picture-in-Picture, lock-screen MediaSessionCompat, system brightness/volume streams, and Widevine DRM require Java/AndroidX APIs not included in this zero-Java build.</div>"#,
+            rtype::CAPTION,
+            r.warn,
+            rtype::MICRO,
+            r.muted,
+        ),
+        false,
+    );
+    let inner = format!(
+        r#"{}{}
+        {}
+        <div style="display:grid;grid-template-columns:repeat(3, 1fr);gap:8px;">{}{}{}{}{}{}</div>
+        {}
+        <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}{}{}</div>
+        {note}"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            "Video Assistant",
+            Some(host),
+            None,
+            &rd::button(&r, "cairn://back", "Back", ButtonVariant::Secondary, false),
+        ),
+        rd::section_header(&r, "PLAYBACK", ""),
+        rd::button(
+            &r,
+            "cairn://media/seek_back",
+            "-10s",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://media/play_pause",
+            "Play / Pause",
+            ButtonVariant::Primary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://media/seek_fwd",
+            "+10s",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://media/mute",
+            "Mute",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://media/captions",
+            "Captions",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://toggle-fullscreen",
+            "Fullscreen",
+            ButtonVariant::Soft,
+            false
+        ),
+        rd::section_header(&r, "SPEED", ""),
+        rd::button(
+            &r,
+            "cairn://media/speed_05",
+            "0.5x",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(&r, "cairn://media/speed_1", "1x", ButtonVariant::Soft, true),
+        rd::button(
+            &r,
+            "cairn://media/speed_125",
+            "1.25x",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://media/speed_15",
+            "1.5x",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://media/speed_2",
+            "2x",
+            ButtonVariant::Secondary,
+            true
+        ),
+    );
+    rd::page_shell(&r, "Video Assistant", &rd::content_column(&r, &inner, 0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,212 +807,285 @@ pub fn render_settings_html(
     active_engine_name: &str,
     banner: Option<&str>,
 ) -> String {
-    let notice = render_banner(p, banner);
-    let chip = |sel: bool, href: &str, lbl: &str| {
-        if sel {
-            format!(
-                r#"<a href="{href}" style="flex-grow:1;padding:10px;background:{};color:{};border-radius:10px;font-weight:bold;">{lbl}</a>"#,
-                p.accent, p.accent_fg
-            )
-        } else {
-            format!(
-                r#"<a href="{href}" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">{lbl}</a>"#,
-                p.surface, p.border, p.fg
-            )
-        }
-    };
-    let toggle = |on: bool, href: &str, lbl: &str| {
-        format!(
-            r#"<a href="{href}" style="display:flex;flex-direction:row;padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">
-                <span style="flex-grow:1;">{lbl}</span><span style="color:{};font-weight:bold;">{}</span>
-            </a>"#,
-            p.surface,
-            p.border,
-            p.fg,
-            if on { p.accent } else { p.muted },
-            if on { "ON" } else { "OFF" }
-        )
-    };
-    format!(
-        r#"<!doctype html><html><head><title>Settings</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Settings</h1>
-                <a href="cairn://home" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Home</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Toolbar Layout (Safari-inspired)</div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:10px;">
-                {} {} {}
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Appearance Theme</div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:10px;">
-                {} {} {}
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Accent Color</div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:10px;">
-                {} {} {} {} {}
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
-                {} {}
-                <a href="cairn://home-edit" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Customize Start Page Sections &amp; Background</a>
-                <a href="cairn://menu-edit" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Customize Page Menu Quick Actions</a>
-                <a href="cairn://engines" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Search Engine: {}</a>
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Privacy &amp; Security</div>
-            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
-                {} {} {} {} {}
-                <a href="cairn://security" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};font-weight:bold;">Cairn Shield Encryption &amp; Security Center</a>
-                <a href="cairn://permissions" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Website Permissions Dashboard</a>
-            </div>
-            <div style="display:flex;flex-direction:row;gap:8px;">
-                <a href="cairn://clear-history" style="flex-grow:1;padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Clear History</a>
-                <a href="cairn://clear-caches" style="flex-grow:1;padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Clear Caches</a>
-            </div>
-            <div style="font-size:11px;color:{};margin-top:12px;">{ENGINE_NAME} {BROWSER_VERSION} • Pure Rust Android NativeActivity</div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        p.surface,
-        p.fg,
-        p.accent,
-        p.accent_fg,
-        p.muted,
-        chip(
-            toolbar_layout == "compact",
+    let r = p.to_rune();
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(&r, "cairn://home", "Home", ButtonVariant::Secondary, false),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}{}
+        {}
+        <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}</div>
+        {}
+        <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}</div>
+        {}
+        <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}{}{}</div>
+        {}
+        <div style="display:flex;flex-direction:column;gap:8px;">
+            {}{}{}{}{}
+        </div>
+        {}
+        <div style="display:flex;flex-direction:column;gap:8px;">
+            {}{}{}{}{}{}{}
+        </div>
+        <div style="display:flex;flex-direction:row;gap:8px;">{}{}</div>
+        <div style="font-size:{}px;color:{};">{ENGINE_NAME} {BROWSER_VERSION} • Rune-inspired Pure-Rust UI • Zero Java/JNI</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            "Settings",
+            Some("Appearance, toolbar & Cairn Shield"),
+            None,
+            &right
+        ),
+        rd::section_header(&r, "TOOLBAR LAYOUT", ""),
+        rd::chip(
+            &r,
             "cairn://layout/compact",
-            "Compact"
+            "Compact",
+            toolbar_layout == "compact",
+            true
         ),
-        chip(
-            toolbar_layout == "bottom",
+        rd::chip(
+            &r,
             "cairn://layout/bottom",
-            "Bottom"
+            "Bottom",
+            toolbar_layout == "bottom",
+            true
         ),
-        chip(toolbar_layout == "top", "cairn://layout/top", "Top"),
-        p.muted,
-        chip(theme_mode == "dark", "cairn://theme-mode/dark", "Dark"),
-        chip(theme_mode == "light", "cairn://theme-mode/light", "Light"),
-        chip(
-            theme_mode == "system",
+        rd::chip(
+            &r,
+            "cairn://layout/top",
+            "Top",
+            toolbar_layout == "top",
+            true
+        ),
+        rd::section_header(&r, "APPEARANCE", ""),
+        rd::chip(
+            &r,
+            "cairn://theme-mode/dark",
+            "Dark",
+            theme_mode == "dark",
+            true
+        ),
+        rd::chip(
+            &r,
+            "cairn://theme-mode/light",
+            "Light",
+            theme_mode == "light",
+            true
+        ),
+        rd::chip(
+            &r,
             "cairn://theme-mode/system",
-            "System"
+            "System",
+            theme_mode == "system",
+            true
         ),
-        p.muted,
-        chip(accent_id == "emerald", "cairn://accent/emerald", "Emr"),
-        chip(accent_id == "sky", "cairn://accent/sky", "Sky"),
-        chip(accent_id == "amber", "cairn://accent/amber", "Amb"),
-        chip(accent_id == "violet", "cairn://accent/violet", "Vio"),
-        chip(accent_id == "rose", "cairn://accent/rose", "Ros"),
-        toggle(
-            auto_hide,
+        rd::section_header(&r, "ACCENT", ""),
+        rd::chip(
+            &r,
+            "cairn://accent/emerald",
+            "Emr",
+            accent_id == "emerald",
+            true
+        ),
+        rd::chip(&r, "cairn://accent/sky", "Sky", accent_id == "sky", true),
+        rd::chip(
+            &r,
+            "cairn://accent/amber",
+            "Amb",
+            accent_id == "amber",
+            true
+        ),
+        rd::chip(
+            &r,
+            "cairn://accent/violet",
+            "Vio",
+            accent_id == "violet",
+            true
+        ),
+        rd::chip(&r, "cairn://accent/rose", "Ros", accent_id == "rose", true),
+        rd::section_header(&r, "CHROME & START PAGE", ""),
+        rd::toggle_row(
+            &r,
             "cairn://toggle-auto-hide",
-            "Auto-hide Toolbar on Scroll"
+            "Auto-hide Toolbar",
+            Some("Collapse while scrolling"),
+            auto_hide
         ),
-        toggle(
-            translucent,
+        rd::toggle_row(
+            &r,
             "cairn://toggle-translucent",
-            "Translucent Pill Surfaces"
+            "Tonal Surfaces",
+            Some("Rune layered surface contrast"),
+            translucent
         ),
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.accent,
-        esc_html(active_engine_name),
-        p.muted,
-        toggle(
-            https_only,
+        rd::list_row(
+            &r,
+            "cairn://home-edit",
+            "Customize Start Page",
+            Some("Sections & background preset"),
+            "",
+            false
+        ),
+        rd::list_row(
+            &r,
+            "cairn://menu-edit",
+            "Customize Page Menu",
+            Some("Pin quick-access actions"),
+            "",
+            false
+        ),
+        rd::list_row(
+            &r,
+            "cairn://engines",
+            "Search Engine",
+            Some(active_engine_name),
+            &rd::status_pill(&r, "SET", Tone::Accent),
+            false,
+        ),
+        rd::section_header(&r, "PRIVACY & CAIRN SHIELD", ""),
+        rd::toggle_row(
+            &r,
             "cairn://privacy-toggle/https",
-            "HTTPS-Only Upgrade"
+            "HTTPS-Only Upgrade",
+            None,
+            https_only
         ),
-        toggle(
-            strip_tracking,
+        rd::toggle_row(
+            &r,
             "cairn://privacy-toggle/tracking",
-            "Strip Tracking Parameters"
+            "Strip Tracking Params",
+            None,
+            strip_tracking
         ),
-        toggle(
-            reject_cookies,
+        rd::toggle_row(
+            &r,
             "cairn://privacy-toggle/cookies",
-            "Reject Cookie Banners"
+            "Reject Cookie Banners",
+            None,
+            reject_cookies
         ),
-        toggle(
-            anti_fp,
+        rd::toggle_row(
+            &r,
             "cairn://privacy-toggle/fp",
-            "Anti-Fingerprinting Shield"
+            "Anti-Fingerprinting Shield",
+            None,
+            anti_fp
         ),
-        toggle(
-            hide_news,
+        rd::toggle_row(
+            &r,
             "cairn://privacy-toggle/news",
-            "Hide Newsletter Overlays"
+            "Hide Newsletter Overlays",
+            None,
+            hide_news
         ),
-        p.surface,
-        p.border,
-        p.accent,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.danger,
-        p.surface,
-        p.border,
-        p.warn,
-        p.muted
-    )
+        rd::list_row(
+            &r,
+            "cairn://security",
+            "Cairn Shield Security Center",
+            Some("AES-256-GCM encryption & PQ status"),
+            &rd::status_pill(&r, "OPEN", Tone::Accent),
+            true,
+        ),
+        rd::list_row(
+            &r,
+            "cairn://permissions",
+            "Website Permissions",
+            Some("Default deny / ask per origin"),
+            "",
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://clear-history",
+            "Clear History",
+            ButtonVariant::Danger,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://clear-caches",
+            "Clear Caches",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rtype::MICRO,
+        r.subtle,
+    );
+    rd::page_shell(&r, "Settings", &rd::content_column(&r, &inner, 0))
 }
 
 pub fn render_search_engines_html(
     p: &UiPalette<'_>,
     default_id: &str,
-    engines: &[(String, String, String, bool)], // (id, name, bang, is_builtin)
+    engines: &[(String, String, String, bool)],
     banner: Option<&str>,
 ) -> String {
-    let notice = render_banner(p, banner);
+    let r = p.to_rune();
     let mut rows = String::new();
     for (id, name, bang, builtin) in engines {
         let active = id == default_id;
-        let bc = if active { p.accent } else { p.border };
-        let status = if active { "DEFAULT" } else { "Use" };
+        let badge = if active {
+            rd::status_pill(&r, "DEFAULT", Tone::Accent)
+        } else {
+            rd::status_pill(&r, "USE", Tone::Neutral)
+        };
         let del = if !builtin {
-            format!(
-                r#"<a href="cairn://del-engine/{}" style="color:{};padding:0 8px;">Remove</a>"#,
-                esc_html(id),
-                p.danger
+            rd::button(
+                &r,
+                &format!("cairn://del-engine/{}", esc_html(id)),
+                "Del",
+                ButtonVariant::Danger,
+                false,
             )
         } else {
             String::new()
         };
         rows.push_str(&format!(
-            r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:{};border:1px solid {bc};border-radius:12px;">
-                <a href="cairn://set-engine/{}" style="flex-grow:1;color:{};">{} (!{})</a>
-                <span style="color:{};font-size:11px;font-weight:bold;">{status}</span>{del}
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:6px;">
+                <div style="flex-grow:1;">{}</div>
+                {del}
             </div>"#,
-            p.surface,
-            esc_html(id),
-            p.fg,
-            esc_html(name),
-            esc_html(bang),
-            if active { p.accent } else { p.muted }
+            rd::list_row(
+                &r,
+                &format!("cairn://set-engine/{}", esc_html(id)),
+                name,
+                Some(&format!("Shortcut: !{bang}")),
+                &badge,
+                active,
+            ),
         ));
     }
-    format!(
-        r#"<!doctype html><html><head><title>Search Engines</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Search Engines</h1>
-                <a href="cairn://add-engine" style="padding:8px 12px;background:{};color:{};border-radius:10px;font-weight:bold;">+ Custom</a>
-                <a href="cairn://settings" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Back</a>
-            </div>
-            <div style="font-size:11px;color:{};margin-bottom:8px;">Tip: Use !g, !ddg, !br, !sp, !ec, !b, !w, !gh in the omnibox. Custom format: Name|https://site/search?q={{query}}</div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg, p.fg, p.accent, p.accent, p.accent_fg, p.surface, p.fg, p.muted
-    )
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://add-engine",
+            "+ Custom",
+            ButtonVariant::Primary,
+            false
+        ),
+        rd::button(
+            &r,
+            "cairn://settings",
+            "Back",
+            ButtonVariant::Secondary,
+            false
+        ),
+    );
+    let inner = format!(
+        r#"{}{}
+        <div style="font-size:{}px;color:{};">Use !g, !ddg, !br, !sp, !ec, !b, !w, !gh in the omnibox. Custom format: Name|https://site/search?q={{query}}</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(&r, "Search Engines", None, None, &right),
+        rtype::MICRO,
+        r.muted,
+    );
+    rd::page_shell(&r, "Search Engines", &rd::content_column(&r, &inner, 0))
 }
 
 pub struct HomeSectionData<'a> {
@@ -935,23 +1097,30 @@ pub struct HomeSectionData<'a> {
     pub game_count: usize,
     pub download_count: usize,
     pub bookmark_count: usize,
-    pub quick_games: &'a [(u64, &'a str, &'a str)], // (id, monogram, title)
-    pub favorites: &'a [(&'a str, &'a str, &'a str)], // (url, monogram, title)
-    pub frequently_visited: &'a [(&'a str, &'a str, u32)], // (url, title, visits)
-    pub reading_list: &'a [(u64, &'a str, &'a str)], // (id, url, title)
-    pub closed_tabs: &'a [(&'a str, &'a str)],      // (url, title)
-    pub sections: &'a [(&'a str, bool)],            // (id, visible)
+    pub quick_games: &'a [(u64, &'a str, &'a str)],
+    pub favorites: &'a [(&'a str, &'a str, &'a str)],
+    pub frequently_visited: &'a [(&'a str, &'a str, u32)],
+    pub reading_list: &'a [(u64, &'a str, &'a str)],
+    pub closed_tabs: &'a [(&'a str, &'a str)],
+    pub sections: &'a [(&'a str, bool)],
 }
 
+/// Primary Rune-inspired Cairn Start Page (`cairn://home`).
 pub fn render_home_v15(
     p: &UiPalette<'_>,
     top_bar: &str,
-    bottom_dock: &str,
+    _bottom_dock: &str,
     banner: Option<&str>,
     data: &HomeSectionData<'_>,
 ) -> String {
-    let notice = render_banner(p, banner);
-    let mode_badge = if data.is_private { " • Private" } else { "" };
+    let r = p.to_rune();
+    let engine_short = data
+        .active_engine_name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_ascii_uppercase();
     let mut sections_html = String::new();
     for (sec_id, visible) in data.sections {
         if !visible {
@@ -961,344 +1130,430 @@ pub fn render_home_v15(
             "quick_links" => {
                 sections_html.push_str(&format!(
                     r#"<div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
-                        <a href="cairn://games" style="padding:13px;background:{};color:{};border-radius:14px;font-weight:bold;">Gaming Hub ({})</a>
-                        <a href="cairn://tabs" style="padding:13px;background:{};border:1px solid {};color:{};border-radius:14px;">Tabs ({})</a>
-                        <a href="cairn://bookmarks" style="padding:13px;background:{};border:1px solid {};color:{};border-radius:14px;">Bookmarks ({})</a>
-                        <a href="cairn://downloads" style="padding:13px;background:{};border:1px solid {};color:{};border-radius:14px;">Downloads ({})</a>
-                        <a href="cairn://shield" style="padding:13px;background:{};border:1px solid {};color:{};border-radius:14px;">Ad Shield</a>
-                        <a href="cairn://new-private-tab" style="padding:13px;background:{};border:1px solid {};color:{};border-radius:14px;">Private Tab</a>
-                    </div>"#,
-                    p.accent,
-                    p.accent_fg,
-                    data.game_count,
-                    p.surface,
-                    p.border,
-                    p.fg,
-                    data.tab_count,
-                    p.surface,
-                    p.border,
-                    p.fg,
-                    data.bookmark_count,
-                    p.surface,
-                    p.border,
-                    p.fg,
-                    data.download_count,
-                    p.surface,
-                    p.border,
-                    p.fg,
-                    p.surface,
-                    p.border,
-                    p.fg
+                        {}{}{}{}
+                    </div>
+                    <div style="display:flex;flex-direction:row;gap:8px;">{}{}</div>"#,
+                    rd::stat_tile(
+                        &r,
+                        "cairn://games",
+                        "Gaming Hub",
+                        &format!("{} games", data.game_count),
+                        true,
+                    ),
+                    rd::stat_tile(
+                        &r,
+                        "cairn://tabs",
+                        "Open Tabs",
+                        &format!("{}", data.tab_count),
+                        false,
+                    ),
+                    rd::stat_tile(
+                        &r,
+                        "cairn://bookmarks",
+                        "Bookmarks",
+                        &format!("{}", data.bookmark_count),
+                        false,
+                    ),
+                    rd::stat_tile(
+                        &r,
+                        "cairn://downloads",
+                        "Downloads",
+                        &format!("{}", data.download_count),
+                        false,
+                    ),
+                    rd::button(
+                        &r,
+                        "cairn://shield",
+                        "Ad Shield",
+                        ButtonVariant::Secondary,
+                        true,
+                    ),
+                    rd::button(
+                        &r,
+                        "cairn://new-private-tab",
+                        "+ Private Tab",
+                        ButtonVariant::Secondary,
+                        true,
+                    ),
                 ));
             }
             "favorites" => {
                 let mut tiles = String::new();
                 for (url, mono, title) in data.favorites.iter().take(6) {
-                    tiles.push_str(&format!(
-                        r#"<a href="{}" style="padding:10px;background:{};border:1px solid {};border-radius:12px;color:{};">[{}] {}</a>"#,
-                        esc_html(url),
-                        p.surface,
-                        p.border,
-                        p.fg,
-                        esc_html(mono),
-                        esc_html(title)
+                    let (sw_bg, sw_fg) = rd::mono_swatch(title, r.dark);
+                    tiles.push_str(&rd::monogram_tile(
+                        &r,
+                        &esc_html(url),
+                        mono,
+                        title,
+                        None,
+                        sw_bg,
+                        sw_fg,
                     ));
                 }
                 if !tiles.is_empty() {
                     sections_html.push_str(&format!(
-                        r#"<div style="font-size:12px;color:{};">Favorites / Speed Dial</div>
-                        <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{tiles}</div>"#,
-                        p.muted
+                        r#"{}<div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{tiles}</div>"#,
+                        rd::section_header(&r, "SPEED DIAL", ""),
                     ));
                 }
             }
             "gaming" => {
                 let mut gtiles = String::new();
                 for (gid, mono, title) in data.quick_games.iter().take(4) {
-                    gtiles.push_str(&format!(
-                        r#"<a href="cairn://play-game/{gid}" style="padding:11px;background:{};border:1px solid {};border-radius:12px;color:{};">[{}] {}</a>"#,
-                        p.surface,
-                        p.border,
-                        p.fg,
-                        esc_html(mono),
-                        esc_html(title)
+                    let (sw_bg, sw_fg) = rd::mono_swatch(title, r.dark);
+                    gtiles.push_str(&rd::monogram_tile(
+                        &r,
+                        &format!("cairn://play-game/{gid}"),
+                        mono,
+                        title,
+                        Some("Tap to launch"),
+                        sw_bg,
+                        sw_fg,
                     ));
                 }
-                sections_html.push_str(&format!(
-                    r#"<div style="display:flex;flex-direction:row;gap:8px;">
-                        <span style="flex-grow:1;font-size:12px;color:{};">Quick Play</span>
-                        <a href="cairn://games" style="font-size:11px;color:{};">All {} games &gt;</a>
-                    </div>
-                    <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{gtiles}</div>"#,
-                    p.muted, p.accent, data.game_count
-                ));
+                if !gtiles.is_empty() {
+                    let all_link = format!(
+                        r#"<a href="cairn://games" style="font-size:{}px;font-weight:700;color:{};text-decoration:none;">All {} &gt;</a>"#,
+                        rtype::CAPTION,
+                        r.accent,
+                        data.game_count,
+                    );
+                    sections_html.push_str(&format!(
+                        r#"{}<div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:8px;">{gtiles}</div>"#,
+                        rd::section_header(&r, "QUICK PLAY", &all_link),
+                    ));
+                }
             }
             "privacy_report" => {
-                sections_html.push_str(&format!(
-                    r#"<a href="cairn://shield" style="padding:12px 14px;background:{};border:1px solid {};border-radius:14px;color:{};">
-                        <div style="font-weight:bold;color:{};">Privacy Report</div>
-                        <div style="font-size:11px;color:{};">{} requests blocked • {} filter lists active</div>
-                    </a>"#,
-                    p.surface,
-                    p.border,
-                    p.fg,
-                    p.accent,
-                    p.muted,
-                    data.total_blocked,
-                    data.filter_source_count
+                sections_html.push_str(&rd::list_row(
+                    &r,
+                    "cairn://shield",
+                    "Privacy Report",
+                    Some(&format!(
+                        "{} requests blocked • {} filter lists active",
+                        data.total_blocked, data.filter_source_count
+                    )),
+                    &rd::status_pill(&r, "ACTIVE", Tone::Accent),
+                    false,
                 ));
             }
             "frequently_visited" if !data.frequently_visited.is_empty() => {
                 let mut rows = String::new();
                 for (url, title, visits) in data.frequently_visited.iter().take(4) {
-                    rows.push_str(&format!(
-                        r#"<a href="{}" style="padding:9px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">{} ({visits}x)</a>"#,
-                        esc_html(url),
-                        p.surface,
-                        p.border,
-                        p.fg,
-                        esc_html(title)
+                    rows.push_str(&rd::list_row(
+                        &r,
+                        &esc_html(url),
+                        title,
+                        Some(&format!("{visits} visits")),
+                        "",
+                        false,
                     ));
                 }
+                let hist_link = format!(
+                    r#"<a href="cairn://history" style="font-size:{}px;font-weight:700;color:{};text-decoration:none;">History &gt;</a>"#,
+                    rtype::CAPTION,
+                    r.accent,
+                );
                 sections_html.push_str(&format!(
-                    r#"<div style="display:flex;flex-direction:row;"><span style="flex-grow:1;font-size:12px;color:{};">Frequently Visited</span><a href="cairn://history" style="font-size:11px;color:{};">History &gt;</a></div>
-                    <div style="display:flex;flex-direction:column;gap:6px;">{rows}</div>"#,
-                    p.muted, p.accent
+                    r#"{}<div style="display:flex;flex-direction:column;gap:6px;">{rows}</div>"#,
+                    rd::section_header(&r, "FREQUENTLY VISITED", &hist_link),
                 ));
             }
             "reading_list" if !data.reading_list.is_empty() => {
                 let mut rows = String::new();
                 for (_, url, title) in data.reading_list.iter().take(3) {
-                    rows.push_str(&format!(
-                        r#"<a href="{}" style="padding:9px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">{}</a>"#,
-                        esc_html(url),
-                        p.surface,
-                        p.border,
-                        p.fg,
-                        esc_html(title)
-                    ));
+                    rows.push_str(&rd::list_row(&r, &esc_html(url), title, None, "", false));
                 }
+                let rl_link = format!(
+                    r#"<a href="cairn://reading-list" style="font-size:{}px;font-weight:700;color:{};text-decoration:none;">Manage &gt;</a>"#,
+                    rtype::CAPTION,
+                    r.accent,
+                );
                 sections_html.push_str(&format!(
-                    r#"<div style="display:flex;flex-direction:row;"><span style="flex-grow:1;font-size:12px;color:{};">Reading List</span><a href="cairn://reading-list" style="font-size:11px;color:{};">Manage &gt;</a></div>
-                    <div style="display:flex;flex-direction:column;gap:6px;">{rows}</div>"#,
-                    p.muted, p.accent
+                    r#"{}<div style="display:flex;flex-direction:column;gap:6px;">{rows}</div>"#,
+                    rd::section_header(&r, "READING LIST", &rl_link),
                 ));
             }
             "recently_closed" if !data.closed_tabs.is_empty() => {
                 let (url, title) = data.closed_tabs[0];
-                sections_html.push_str(&format!(
-                    r#"<a href="cairn://restore-closed" style="padding:10px 12px;background:{};border:1px solid {};border-radius:12px;color:{};">Reopen Closed Tab: {} ({})</a>"#,
-                    p.surface,
-                    p.border,
-                    p.accent,
-                    esc_html(title),
-                    esc_html(url)
+                sections_html.push_str(&rd::list_row(
+                    &r,
+                    "cairn://restore-closed",
+                    &format!("Reopen: {title}"),
+                    Some(url),
+                    &rd::status_pill(&r, "UNDO", Tone::Accent),
+                    false,
                 ));
             }
             "downloads" if data.download_count > 0 => {
-                sections_html.push_str(&format!(
-                    r#"<a href="cairn://downloads" style="padding:10px 12px;background:{};border:1px solid {};border-radius:12px;color:{};">Open Downloads ({})</a>"#,
-                    p.surface, p.border, p.fg, data.download_count
+                sections_html.push_str(&rd::list_row(
+                    &r,
+                    "cairn://downloads",
+                    &format!("Downloads ({})", data.download_count),
+                    Some("Tap to manage saved files"),
+                    "",
+                    false,
                 ));
             }
             _ => {}
         }
     }
-    format!(
-        r#"<!doctype html><html><head><title>Cairn Home</title>
-        <style>body{{margin:0;background:{};color:{};}}</style>
-        </head><body>{top_bar}
-        <div style="padding:16px;display:flex;flex-direction:column;gap:12px;">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Cairn{mode_badge}</h1>
-                <a href="cairn://home-edit" style="padding:8px 12px;background:{};border:1px solid {};color:{};border-radius:10px;">Edit</a>
-                <a href="cairn://settings" style="padding:8px 12px;background:{};border:1px solid {};color:{};border-radius:10px;">Settings</a>
+
+    let brand_badge = if data.is_private {
+        rd::status_pill(&r, "PRIVATE", Tone::Warn)
+    } else {
+        rd::status_pill(&r, &format!("v{BROWSER_VERSION}"), Tone::Accent)
+    };
+    let header_right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(&r, "cairn://home-edit", "Edit", ButtonVariant::Ghost, false),
+        rd::button(
+            &r,
+            "cairn://settings",
+            "Settings",
+            ButtonVariant::Secondary,
+            false
+        ),
+    );
+    let hero_header = format!(
+        r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+            <div style="flex-grow:1;display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <h1 style="font-size:{}px;font-weight:700;color:{};">Cairn</h1>
+                {brand_badge}
             </div>
-            <div style="font-size:11px;color:{};">{ENGINE_NAME} {BROWSER_VERSION} • Search: {} • {} lists</div>
-            <a href="cairn://omnibox" style="padding:14px 16px;background:{};border:1px solid {};border-radius:18px;color:{};">Search {} or enter URL...</a>
-            {sections_html}
-            <div style="display:flex;flex-direction:row;gap:8px;">
-                <a href="cairn://history" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">History</a>
-                <a href="cairn://reading-list" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">Reading</a>
-                <a href="cairn://toggle-perf" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">Perf</a>
-                <a href="cairn://compat" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">Diag</a>
-            </div>
-        </div>{bottom_dock}</body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        p.surface,
-        p.border,
-        p.accent,
-        p.surface,
-        p.border,
-        p.fg,
-        p.muted,
+            {header_right}
+        </div>
+        <div style="font-size:{}px;color:{};">{ENGINE_NAME} • {} • {} filter lists</div>"#,
+        rtype::DISPLAY,
+        r.fg,
+        rtype::CAPTION,
+        r.subtle,
         esc_html(data.active_engine_name),
         data.filter_source_count,
-        p.surface,
-        p.border,
-        p.fg,
-        esc_html(data.active_engine_name),
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.muted,
-        p.surface,
-        p.border,
-        p.muted
-    )
+    );
+
+    let inner = format!(
+        r#"{}{}
+        {hero_header}
+        {}
+        {sections_html}
+        <div style="display:flex;flex-direction:row;gap:6px;margin-top:4px;">{}{}{}{}</div>
+        {}"#,
+        rd::banner(&r, banner),
+        top_bar,
+        rd::omnibox_capsule(
+            &r,
+            "cairn://omnibox",
+            &format!("Search {} or enter URL...", data.active_engine_name),
+            Some(&engine_short),
+        ),
+        rd::button(&r, "cairn://history", "History", ButtonVariant::Ghost, true),
+        rd::button(
+            &r,
+            "cairn://reading-list",
+            "Reading",
+            ButtonVariant::Ghost,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://toggle-perf",
+            "Perf",
+            ButtonVariant::Ghost,
+            true
+        ),
+        rd::button(&r, "cairn://compat", "Diag", ButtonVariant::Ghost, true),
+        rd::floating_dock(&r, "home", data.tab_count),
+    );
+
+    let col = if top_bar.is_empty() {
+        rd::content_column(&r, &inner, 0)
+    } else {
+        // When a fullscreen HUD top bar is already included, reduce extra top inset.
+        let mut r2 = r;
+        r2.safe.top_dp = 8;
+        rd::content_column(&r2, &inner, 0)
+    };
+    rd::page_shell(&r, "Cairn Home", &col)
 }
 
 pub fn render_home_editor(
     p: &UiPalette<'_>,
-    sections: &[(&str, &str, bool)], // (id, label, visible)
+    sections: &[(&str, &str, bool)],
     active_bg: &str,
-    bg_presets: &[(&str, &str)], // (id, label)
+    bg_presets: &[(&str, &str)],
 ) -> String {
+    let r = p.to_rune();
     let mut bg_chips = String::new();
     for (id, label) in bg_presets {
-        let sel = *id == active_bg;
-        bg_chips.push_str(&format!(
-            r#"<a href="cairn://home-bg/{id}" style="padding:8px 10px;background:{};color:{};border:1px solid {};border-radius:10px;">{}</a>"#,
-            if sel { p.accent } else { p.surface },
-            if sel { p.accent_fg } else { p.fg },
-            if sel { p.accent } else { p.border },
-            esc_html(label)
+        bg_chips.push_str(&rd::chip(
+            &r,
+            &format!("cairn://home-bg/{id}"),
+            label,
+            *id == active_bg,
+            false,
         ));
     }
     let mut rows = String::new();
     for (idx, (id, label, vis)) in sections.iter().enumerate() {
-        let st = if *vis { "SHOWN" } else { "HIDDEN" };
+        let badge = if *vis {
+            rd::status_pill(&r, "SHOWN", Tone::Accent)
+        } else {
+            rd::status_pill(&r, "HIDDEN", Tone::Neutral)
+        };
         rows.push_str(&format!(
-            r#"<div style="display:flex;flex-direction:row;gap:6px;padding:10px 12px;background:{};border:1px solid {};border-radius:12px;">
-                <a href="cairn://home-toggle/{id}" style="flex-grow:1;color:{};">{} ({st})</a>
-                <a href="cairn://home-move/{idx}/up" style="padding:4px 8px;color:{};">Up</a>
-                <a href="cairn://home-move/{idx}/down" style="padding:4px 8px;color:{};">Dn</a>
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:6px;">
+                <div style="flex-grow:1;">{}</div>
+                {}{}
             </div>"#,
-            p.surface,
-            if *vis { p.accent } else { p.border },
-            p.fg,
-            esc_html(label),
-            p.accent,
-            p.muted
+            rd::list_row(
+                &r,
+                &format!("cairn://home-toggle/{id}"),
+                label,
+                None,
+                &badge,
+                *vis
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://home-move/{idx}/up"),
+                "Up",
+                ButtonVariant::Ghost,
+                false
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://home-move/{idx}/down"),
+                "Dn",
+                ButtonVariant::Ghost,
+                false
+            ),
         ));
     }
-    format!(
-        r#"<!doctype html><html><head><title>Edit Start Page</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Edit Start Page</h1>
-                <a href="cairn://home" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Background Preset</div>
-            <div style="display:flex;flex-direction:row;gap:6px;margin-bottom:12px;">{bg_chips}</div>
-            <div style="font-size:12px;color:{};margin-bottom:6px;">Sections (tap to toggle, Up/Dn to reorder)</div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg, p.fg, p.accent, p.accent, p.accent_fg, p.muted, p.muted
-    )
+    let inner = format!(
+        r#"{}
+        {}
+        <div style="display:flex;flex-direction:row;gap:6px;">{bg_chips}</div>
+        {}
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::header_bar(
+            &r,
+            "Edit Start Page",
+            Some("Toggle visibility & reorder sections"),
+            None,
+            &rd::button(&r, "cairn://home", "Done", ButtonVariant::Primary, false),
+        ),
+        rd::section_header(&r, "BACKGROUND", ""),
+        rd::section_header(&r, "SECTIONS", ""),
+    );
+    rd::page_shell(&r, "Edit Start Page", &rd::content_column(&r, &inner, 0))
 }
 
 pub fn render_history_html(
     p: &UiPalette<'_>,
-    entries: &[(&str, &str, u32)], // (url, title, visits)
+    entries: &[(&str, &str, u32)],
     banner: Option<&str>,
 ) -> String {
-    let notice = render_banner(p, banner);
+    let r = p.to_rune();
     let mut rows = String::new();
     for (url, title, visits) in entries {
-        rows.push_str(&format!(
-            r#"<a href="{}" style="padding:12px;background:{};border:1px solid {};border-radius:12px;color:{};">{} ({visits}x)<div style="font-size:11px;color:{};">{}</div></a>"#,
-            esc_html(url),
-            p.surface,
-            p.border,
-            p.fg,
-            esc_html(title),
-            p.muted,
-            esc_html(url)
+        rows.push_str(&rd::list_row(
+            &r,
+            &esc_html(url),
+            title,
+            Some(&format!("{url} • {visits}x")),
+            "",
+            false,
         ));
     }
     if rows.is_empty() {
-        rows = format!(
-            r#"<div style="padding:14px;background:{};border-radius:12px;color:{};">No browsing history yet. Private tabs are never recorded.</div>"#,
-            p.surface, p.muted
+        rows = rd::empty_state(
+            &r,
+            "No browsing history yet",
+            "Private tabs are never recorded to history.",
         );
     }
-    format!(
-        r#"<!doctype html><html><head><title>History</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">History ({})</h1>
-                <a href="cairn://clear-history" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Clear</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        entries.len(),
-        p.surface,
-        p.danger,
-        p.accent,
-        p.accent_fg
-    )
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://clear-history",
+            "Clear",
+            ButtonVariant::Danger,
+            false
+        ),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}{}
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            &format!("History ({})", entries.len()),
+            None,
+            None,
+            &right
+        ),
+    );
+    rd::page_shell(&r, "History", &rd::content_column(&r, &inner, 0))
 }
 
 pub fn render_reading_list_html(
     p: &UiPalette<'_>,
-    items: &[(u64, &str, &str)], // (id, url, title)
+    items: &[(u64, &str, &str)],
     banner: Option<&str>,
 ) -> String {
-    let notice = render_banner(p, banner);
+    let r = p.to_rune();
     let mut rows = String::new();
     for (id, url, title) in items {
         rows.push_str(&format!(
-            r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:{};border:1px solid {};border-radius:12px;">
-                <a href="{}" style="flex-grow:1;color:{};">{}<div style="font-size:11px;color:{};">{}</div></a>
-                <a href="cairn://reading-del/{id}" style="color:{};padding:0 6px;">Del</a>
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:6px;">
+                <div style="flex-grow:1;">{}</div>
+                {}
             </div>"#,
-            p.surface,
-            p.border,
-            esc_html(url),
-            p.fg,
-            esc_html(title),
-            p.muted,
-            esc_html(url),
-            p.danger
+            rd::list_row(&r, &esc_html(url), title, Some(url), "", false),
+            rd::button(
+                &r,
+                &format!("cairn://reading-del/{id}"),
+                "Del",
+                ButtonVariant::Danger,
+                false
+            ),
         ));
     }
     if rows.is_empty() {
-        rows = format!(
-            r#"<div style="padding:14px;background:{};border-radius:12px;color:{};">Reading List is empty. Open any page and save it from the Page Menu.</div>"#,
-            p.surface, p.muted
+        rows = rd::empty_state(
+            &r,
+            "Reading List is empty",
+            "Open any page and save it from the Page Menu.",
         );
     }
-    format!(
-        r#"<!doctype html><html><head><title>Reading List</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Reading List ({})</h1>
-                <a href="cairn://reading-add" style="padding:8px 12px;background:{};color:{};border-radius:10px;">+ Current</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        items.len(),
-        p.accent,
-        p.accent_fg,
-        p.surface,
-        p.fg
-    )
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://reading-add",
+            "+ Save",
+            ButtonVariant::Soft,
+            false
+        ),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}{}
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            &format!("Reading List ({})", items.len()),
+            None,
+            None,
+            &right
+        ),
+    );
+    rd::page_shell(&r, "Reading List", &rd::content_column(&r, &inner, 0))
 }
 
 pub struct DownloadCardView<'a> {
@@ -1315,7 +1570,7 @@ pub fn render_downloads_enhanced(
     items: &[DownloadCardView<'_>],
     banner: Option<&str>,
 ) -> String {
-    let notice = render_banner(p, banner);
+    let r = p.to_rune();
     let mut rows = String::new();
     for item in items {
         let total_s = item
@@ -1327,89 +1582,121 @@ pub fn render_downloads_enhanced(
         } else {
             String::new()
         };
-        rows.push_str(&format!(
-            r#"<div style="padding:12px;background:{};border:1px solid {};border-radius:12px;display:flex;flex-direction:column;gap:6px;">
-                <div style="font-weight:bold;">{} ({})</div>
-                <div style="font-size:11px;color:{};">{:.1} KB{total_s}{spd}</div>
-                <div style="display:flex;flex-direction:row;gap:8px;font-size:11px;">
-                    <a href="cairn://dl-pause/{}" style="color:{};">Pause</a>
-                    <a href="cairn://dl-resume/{}" style="color:{};">Resume</a>
-                    <a href="cairn://dl-retry/{}" style="color:{};">Retry</a>
-                    <a href="cairn://dl-cancel/{}" style="color:{};">Cancel</a>
-                    <a href="cairn://dl-del/{}" style="color:{};">Delete</a>
-                </div>
-            </div>"#,
-            p.surface,
-            p.border,
+        let tone = match item.status {
+            "completed" => Tone::Accent,
+            "failed" | "cancelled" => Tone::Danger,
+            _ => Tone::Warn,
+        };
+        let body = format!(
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <div style="flex-grow:1;font-size:{}px;font-weight:700;color:{};">{}</div>
+                {}
+            </div>
+            <div style="font-size:{}px;color:{};">{:.1} KB{total_s}{spd}</div>
+            <div style="display:flex;flex-direction:row;gap:6px;">{}{}{}{}{}</div>"#,
+            rtype::BODY,
+            r.fg,
             esc_html(item.filename),
-            esc_html(item.status),
-            p.muted,
+            rd::status_pill(&r, &item.status.to_ascii_uppercase(), tone),
+            rtype::MICRO,
+            r.muted,
             item.bytes_done as f64 / 1024.0,
-            item.id,
-            p.warn,
-            item.id,
-            p.accent,
-            item.id,
-            p.accent,
-            item.id,
-            p.danger,
-            item.id,
-            p.danger
-        ));
+            rd::button(
+                &r,
+                &format!("cairn://dl-pause/{}", item.id),
+                "Pause",
+                ButtonVariant::Ghost,
+                true
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://dl-resume/{}", item.id),
+                "Resume",
+                ButtonVariant::Soft,
+                true
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://dl-retry/{}", item.id),
+                "Retry",
+                ButtonVariant::Secondary,
+                true
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://dl-cancel/{}", item.id),
+                "Cancel",
+                ButtonVariant::Ghost,
+                true
+            ),
+            rd::button(
+                &r,
+                &format!("cairn://dl-del/{}", item.id),
+                "Del",
+                ButtonVariant::Danger,
+                true
+            ),
+        );
+        rows.push_str(&rd::card(&r, &body, false));
     }
     if rows.is_empty() {
-        rows = format!(
-            r#"<div style="padding:14px;background:{};border-radius:12px;color:{};">No downloads yet.</div>"#,
-            p.surface, p.muted
+        rows = rd::empty_state(
+            &r,
+            "No downloads yet",
+            "Downloaded files stay inside Cairn's app-private storage.",
         );
     }
-    format!(
-        r#"<!doctype html><html><head><title>Downloads</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">{notice}
-            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
-                <h1 style="flex-grow:1;color:{};margin:0;">Downloads ({})</h1>
-                <a href="cairn://dl-clear-done" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Clear Done</a>
-                <a href="cairn://back" style="padding:8px 12px;background:{};color:{};border-radius:10px;">Done</a>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.accent,
-        items.len(),
-        p.surface,
-        p.muted,
-        p.accent,
-        p.accent_fg
-    )
+    let right = format!(
+        r#"<div style="display:flex;flex-direction:row;gap:6px;">{}{}</div>"#,
+        rd::button(
+            &r,
+            "cairn://dl-clear-done",
+            "Clear Done",
+            ButtonVariant::Secondary,
+            false
+        ),
+        rd::button(&r, "cairn://back", "Done", ButtonVariant::Primary, false),
+    );
+    let inner = format!(
+        r#"{}{}
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            &format!("Downloads ({})", items.len()),
+            None,
+            None,
+            &right
+        ),
+    );
+    rd::page_shell(&r, "Downloads", &rd::content_column(&r, &inner, 0))
 }
 
 pub fn render_omnibox_suggestions(
     p: &UiPalette<'_>,
     query: &str,
-    items: &[(String, String, String)], // (badge, label, href)
+    items: &[(String, String, String)],
 ) -> String {
     if query.trim().is_empty() || items.is_empty() {
         return String::new();
     }
+    let r = p.to_rune();
     let mut rows = String::new();
     for (badge, label, href) in items.iter().take(6) {
         rows.push_str(&format!(
-            r#"<a href="{}" style="display:flex;flex-direction:row;gap:8px;padding:8px 12px;background:{};border-bottom:1px solid {};color:{};">
-                <span style="font-size:10px;color:{};">[{badge}]</span><span style="flex-grow:1;">{}</span>
-            </a>"#,
+            r#"<a href="{}" style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 14px;background:{};color:{};text-decoration:none;">
+                {}<span style="flex-grow:1;font-size:{}px;">{}</span>
+            </a>{}"#,
             esc_html(href),
-            p.surface,
-            p.border,
-            p.fg,
-            p.accent,
-            esc_html(label)
+            r.surface,
+            r.fg,
+            rd::status_pill(&r, badge, Tone::Accent),
+            rtype::BODY,
+            esc_html(label),
+            rd::hairline(&r),
         ));
     }
-    format!(
-        r#"<div style="border-bottom:1px solid {};">{rows}</div>"#,
-        p.border
-    )
+    format!(r#"<div style="display:flex;flex-direction:column;">{rows}</div>"#)
 }
 
 pub fn render_security_center_html(
@@ -1421,17 +1708,7 @@ pub fn render_security_center_html(
     pq_ready: bool,
     banner: Option<&str>,
 ) -> String {
-    let notice = banner
-        .map(|b| {
-            format!(
-                r#"<div style="padding:10px 12px;margin-bottom:10px;background:{};border:1px solid {};border-radius:10px;color:{};font-size:12px;">{}</div>"#,
-                p.surface,
-                p.accent,
-                p.accent,
-                esc_html(b)
-            )
-        })
-        .unwrap_or_default();
+    let r = p.to_rune();
     let enc_badge = if encryption_active {
         "Active (CSHD v1 • AES-256-GCM • HKDF-SHA-512)"
     } else {
@@ -1442,68 +1719,118 @@ pub fn render_security_center_html(
     } else {
         "Disabled"
     };
-    format!(
-        r#"<!doctype html><html><head><title>Cairn Shield Security</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;">
-                <a href="cairn://settings" style="padding:8px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">&lt; Settings</a>
-                <h1 style="flex-grow:1;margin:0;color:{};font-size:18px;">Cairn Shield</h1>
+    let enc_card = rd::card(
+        &r,
+        &format!(
+            r#"<div style="display:flex;flex-direction:row;align-items:center;gap:8px;">
+                <div style="flex-grow:1;font-size:{}px;font-weight:700;color:{};">Local Encryption at Rest</div>
+                {}
             </div>
-            {notice}
-            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
-                <div style="font-weight:bold;margin-bottom:4px;">Local Encryption at Rest</div>
-                <div style="font-size:12px;color:{};">{enc_badge}</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">KEK Level: {} | Key ID: #{} | FP: {}</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">Honest note: pure-Rust NativeActivity has no Java/JNI Android Keystore access, so StrongBox/TEE cannot be invoked directly; relies on app-private Android FBE storage.</div>
-            </div>
-            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
-                <div style="font-weight:bold;margin-bottom:4px;">Transport &amp; Post-Quantum Security</div>
-                <div style="font-size:12px;color:{};">Websites: rustls TLS 1.3/1.2 + HSTS + X25519MLKEM768 preference</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">Device Pairing: {pq_badge}</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">Backup Format: CSHB (PBKDF2-HMAC-SHA512 600k + AES-256-GCM; Argon2id reserved offline)</div>
-            </div>
-            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
-                <div style="font-weight:bold;margin-bottom:4px;">Zero-Account Privacy &amp; Least Privilege</div>
-                <div style="font-size:11px;color:{};">Permissions: INTERNET &amp; ACCESS_NETWORK_STATE only • allowBackup=false • usesCleartextTraffic=false • zero telemetry • zero Cairn accounts.</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">Private browsing clears session state locally, but does not hide traffic from websites, Wi-Fi operators, or your ISP.</div>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">
-                <a href="cairn://rotate-keys" style="padding:12px 14px;background:{};color:{};border-radius:12px;font-weight:bold;">Rotate Local Encryption Key Now</a>
-                <a href="cairn://permissions" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Manage Website Permissions</a>
-                <a href="cairn://clear-all-data" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Clear History &amp; Site Permissions</a>
-            </div>
-        </body></html>"#,
-        p.bg,
-        p.fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.accent,
-        p.surface,
-        p.border,
-        p.accent,
-        p.muted,
-        esc_html(security_level),
-        key_id,
-        esc_html(key_fp),
-        p.warn,
-        p.surface,
-        p.border,
-        p.fg,
-        p.muted,
-        p.muted,
-        p.surface,
-        p.border,
-        p.fg,
-        p.muted,
-        p.accent,
-        p.accent_fg,
-        p.surface,
-        p.border,
-        p.fg,
-        p.surface,
-        p.border,
-        p.danger,
+            <div style="font-size:{}px;color:{};">{enc_badge}</div>
+            <div style="font-size:{}px;color:{};">KEK Level: {} | Key ID: #{} | FP: {}</div>
+            <div style="font-size:{}px;color:{};">Honest note: pure-Rust NativeActivity has no Java/JNI Android Keystore access, so StrongBox/TEE cannot be invoked directly; relies on app-private Android FBE storage.</div>"#,
+            rtype::BODY,
+            r.fg,
+            rd::status_pill(
+                &r,
+                if encryption_active { "AES-GCM" } else { "OFF" },
+                if encryption_active {
+                    Tone::Accent
+                } else {
+                    Tone::Warn
+                }
+            ),
+            rtype::CAPTION,
+            r.accent,
+            rtype::MICRO,
+            r.muted,
+            esc_html(security_level),
+            key_id,
+            esc_html(key_fp),
+            rtype::MICRO,
+            r.warn,
+        ),
+        encryption_active,
+    );
+    let net_card = rd::card(
+        &r,
+        &format!(
+            r#"<div style="font-size:{}px;font-weight:700;color:{};">Transport &amp; Post-Quantum Security</div>
+            <div style="font-size:{}px;color:{};">Websites: rustls TLS 1.3/1.2 + HSTS + X25519MLKEM768 preference</div>
+            <div style="font-size:{}px;color:{};">Device Pairing: {pq_badge}</div>
+            <div style="font-size:{}px;color:{};">Backup Format: CSHB (PBKDF2-HMAC-SHA512 600k + AES-256-GCM; Argon2id reserved offline)</div>"#,
+            rtype::BODY,
+            r.fg,
+            rtype::CAPTION,
+            r.muted,
+            rtype::MICRO,
+            r.muted,
+            rtype::MICRO,
+            r.subtle,
+        ),
+        false,
+    );
+    let priv_card = rd::card(
+        &r,
+        &format!(
+            r#"<div style="font-size:{}px;font-weight:700;color:{};">Zero-Account Privacy &amp; Least Privilege</div>
+            <div style="font-size:{}px;color:{};">Permissions: INTERNET &amp; ACCESS_NETWORK_STATE only • allowBackup=false • usesCleartextTraffic=false • zero telemetry • zero Cairn accounts.</div>
+            <div style="font-size:{}px;color:{};">Private browsing clears session state locally, but does not hide traffic from websites, Wi-Fi operators, or your ISP.</div>"#,
+            rtype::BODY,
+            r.fg,
+            rtype::MICRO,
+            r.muted,
+            rtype::MICRO,
+            r.subtle,
+        ),
+        false,
+    );
+    let inner = format!(
+        r#"{}{}
+        {enc_card}
+        {net_card}
+        {priv_card}
+        <div style="display:flex;flex-direction:column;gap:8px;">{}{}{}</div>"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            "Cairn Shield",
+            Some("Cryptographic security & least privilege"),
+            Some(&rd::button(
+                &r,
+                "cairn://settings",
+                "< Settings",
+                ButtonVariant::Secondary,
+                false
+            )),
+            "",
+        ),
+        rd::button(
+            &r,
+            "cairn://rotate-keys",
+            "Rotate Local Encryption Key Now",
+            ButtonVariant::Primary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://permissions",
+            "Manage Website Permissions",
+            ButtonVariant::Secondary,
+            true
+        ),
+        rd::button(
+            &r,
+            "cairn://clear-all-data",
+            "Clear History & Site Permissions",
+            ButtonVariant::Danger,
+            true
+        ),
+    );
+    rd::page_shell(
+        &r,
+        "Cairn Shield Security",
+        &rd::content_column(&r, &inner, 0),
     )
 }
 
@@ -1512,51 +1839,58 @@ pub fn render_permissions_html(
     entries: &[(&str, &str, &str)],
     banner: Option<&str>,
 ) -> String {
-    let notice = banner
-        .map(|b| {
-            format!(
-                r#"<div style="padding:10px 12px;margin-bottom:10px;background:{};border:1px solid {};border-radius:10px;color:{};font-size:12px;">{}</div>"#,
-                p.surface,
-                p.accent,
-                p.accent,
-                esc_html(b)
-            )
-        })
-        .unwrap_or_default();
+    let r = p.to_rune();
     let mut rows = String::new();
     for (origin, perm, decision) in entries {
-        rows.push_str(&format!(
-            r#"<div style="padding:12px;background:{};border:1px solid {};border-radius:12px;margin-bottom:8px;">
-                <div style="font-size:13px;font-weight:bold;">{}</div>
-                <div style="font-size:11px;color:{};">{} • {}</div>
-            </div>"#,
-            p.surface,
-            p.border,
-            esc_html(origin),
-            p.muted,
-            esc_html(perm),
-            esc_html(decision)
+        rows.push_str(&rd::list_row(
+            &r,
+            "cairn://permissions",
+            origin,
+            Some(perm),
+            &rd::status_pill(&r, &decision.to_ascii_uppercase(), Tone::Warn),
+            false,
         ));
     }
     if rows.is_empty() {
-        rows = format!(
-            r#"<div style="padding:14px;background:{};border:1px solid {};border-radius:12px;color:{};font-size:12px;">No site permissions granted. All origins default strictly to Ask/Deny.</div>"#,
-            p.surface, p.border, p.muted
+        rows = rd::empty_state(
+            &r,
+            "No site permissions granted",
+            "All origins default strictly to Ask/Deny.",
         );
     }
-    format!(
-        r#"<!doctype html><html><head><title>Permissions Dashboard</title></head>
-        <body style="margin:0;padding:16px;background:{};color:{};">
-            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;">
-                <a href="cairn://security" style="padding:8px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">&lt; Shield</a>
-                <h1 style="flex-grow:1;margin:0;color:{};font-size:18px;">Site Permissions</h1>
-            </div>
-            {notice}
-            <div style="font-size:11px;color:{};margin-bottom:12px;">Least privilege: Android manifest does NOT request Camera, Microphone, Location, Contacts, SMS, or Storage permissions.</div>
-            {rows}
-            <a href="cairn://perm-clear" style="display:block;padding:12px;background:{};border:1px solid {};border-radius:12px;color:{};margin-top:8px;">Revoke All Site Permissions</a>
-        </body></html>"#,
-        p.bg, p.fg, p.surface, p.border, p.fg, p.accent, p.muted, p.surface, p.border, p.danger
+    let inner = format!(
+        r#"{}{}
+        <div style="font-size:{}px;color:{};">Least privilege: Android manifest does NOT request Camera, Microphone, Location, Contacts, SMS, or Storage permissions.</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">{rows}</div>
+        {}"#,
+        rd::banner(&r, banner),
+        rd::header_bar(
+            &r,
+            "Site Permissions",
+            Some("Per-origin grants"),
+            Some(&rd::button(
+                &r,
+                "cairn://security",
+                "< Shield",
+                ButtonVariant::Secondary,
+                false
+            )),
+            "",
+        ),
+        rtype::MICRO,
+        r.muted,
+        rd::button(
+            &r,
+            "cairn://perm-clear",
+            "Revoke All Site Permissions",
+            ButtonVariant::Danger,
+            true
+        ),
+    );
+    rd::page_shell(
+        &r,
+        "Permissions Dashboard",
+        &rd::content_column(&r, &inner, 0),
     )
 }
 
@@ -1565,7 +1899,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_safari_inspired_ui_views_cleanly() {
+    fn renders_all_rune_ui_views_cleanly() {
         let p = UiPalette::build(true, "#000000", "#34d399", true);
         for layout in ["compact", "bottom", "top"] {
             let spec = ToolbarSpec {
@@ -1587,6 +1921,10 @@ mod tests {
             let bot = render_bottom_dock(&p, &spec);
             assert!(top.contains("cairn://") || bot.contains("cairn://"));
             assert!(top.contains("height:3px"));
+            assert!(!top.contains("border-top:"));
+            assert!(!top.contains("border-bottom:"));
+            assert!(!bot.contains("border-top:"));
+            assert!(!bot.contains("border-bottom:"));
         }
 
         let tabs = vec![TabCardView {
@@ -1613,6 +1951,7 @@ mod tests {
         );
         assert!(tabs_html.contains("cairn-thumb://1"));
         assert!(tabs_html.contains("Reopen Closed (1)"));
+        assert!(tabs_html.contains("text-decoration: none;"));
 
         let actions = [("reader", "Reader Mode", "cairn://reader")];
         let menu = render_page_menu(
@@ -1649,6 +1988,7 @@ mod tests {
         );
         assert!(set.contains("cairn://layout/compact"));
         assert!(set.contains("cairn://home-edit"));
+        assert!(set.contains("text-decoration: none;"));
 
         let eng = render_search_engines_html(
             &p,
@@ -1686,7 +2026,9 @@ mod tests {
         let home = render_home_v15(&p, "", "", None, &hdata);
         assert!(home.contains("Privacy Report"));
         assert!(home.contains("42 requests blocked"));
-        assert!(home.contains("Reopen Closed Tab"));
+        assert!(home.contains("Reopen: Old Tab"));
+        assert!(home.contains("padding-top:52px;"));
+        assert!(home.contains("text-decoration: none;"));
 
         let dl_html = render_downloads_enhanced(
             &p,

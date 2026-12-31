@@ -808,7 +808,7 @@ impl CairnPageEngine {
             &self.display_list,
             self.viewport_w,
             self.viewport_h,
-            self.scroll_y,
+            self.scroll_y * self.dpr,
             bg,
             true,
         )
