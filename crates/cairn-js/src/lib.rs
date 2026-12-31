@@ -30,6 +30,7 @@ use cairn_gfx::Canvas2D;
 use cairn_gfx::webgl::WebGlContext;
 use cairn_gfx::webgpu::WebGpuDevice;
 use cairn_net::{BrowserNetworkClient, NetworkRequest};
+use cairn_search::url::ParsedUrl;
 use modules::CairnModuleLoader;
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ pub struct HostState {
     pub offscreen_canvases: HashMap<usize, Canvas2D>,
     pub next_offscreen_id: usize,
     pub network: Option<BrowserNetworkClient>,
+    pub csp: Option<cairn_net::CspPolicy>,
 }
 
 impl HostState {
@@ -96,6 +98,7 @@ impl HostState {
             offscreen_canvases: HashMap::new(),
             next_offscreen_id: 1,
             network: None,
+            csp: None,
         }
     }
 }
@@ -601,6 +604,12 @@ fn host_fetch_sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let method = sarg(args, 1, ctx);
     let result = with_host(|h| {
         let page_ref = h.page_url.clone();
+        if let (Ok(page), Ok(target)) = (ParsedUrl::parse(&page_ref), ParsedUrl::parse(&url))
+            && let Some(csp) = &h.csp
+            && !csp.allows_resource("connect-src", &page, &target)
+        {
+            return None;
+        }
         let net = h.network.as_mut()?;
         let mut req = NetworkRequest::get(url);
         if !method.is_empty() {
@@ -608,6 +617,7 @@ fn host_fetch_sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         }
         req.referrer = Some(page_ref);
         req.is_top_level_nav = false;
+        req.with_credentials = false;
         Some(net.fetch(&req))
     })
     .flatten();

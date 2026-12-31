@@ -1200,7 +1200,11 @@ impl BrowserState {
         let Ok(raw) = fs::read_to_string(path) else {
             return;
         };
-        let Ok(json) = Json::parse(&raw) else {
+        self.load_prefs_json(&raw);
+    }
+
+    pub fn load_prefs_json(&mut self, raw: &str) {
+        let Ok(json) = Json::parse(raw) else {
             return;
         };
         if let Some(t) = json.get("theme").and_then(Json::as_str) {

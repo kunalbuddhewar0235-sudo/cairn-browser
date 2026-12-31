@@ -1,29 +1,31 @@
 //! Account-free passphrase-encrypted backup export and verified restore (`CSHB` format).
 //!
-//! Offline dependency note:
-//! The workspace runs offline against the locked Cargo cache (`crates.io` is blocked in this VM),
-//! so `argon2` is not yet vendored. This module uses vetted `aws-lc-rs` `PBKDF2_HMAC_SHA512`
-//! (600,000 default iterations per OWASP guidance, 32-byte random salt, strict anti-DoS bounds)
-//! followed by `HKDF_SHA512` key expansion and `AES_256_GCM` authenticated encryption over the
-//! full versioned header. `KdfAlg::Argon2idReserved` reserves ID `2` for drop-in addition when
-//! `argon2` is added to the dependency lockfile without breaking backup header parsing.
+//! New CSHB v2 backups use Argon2id with a fixed, bounded resource profile and AES-256-GCM.
+//! CSHB v1 PBKDF2-HMAC-SHA512 backups remain restorable for compatibility.
 
 use std::num::NonZeroU32;
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2::{PBKDF2_HMAC_SHA512, derive};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::crypto::{ALG_AES_256_GCM, CURRENT_FORMAT_VERSION, KeyDomain, MasterKeyMaterial};
+use crate::crypto::{ALG_AES_256_GCM, KeyDomain, MasterKeyMaterial};
 
 pub const BACKUP_MAGIC: &[u8; 4] = b"CSHB";
+pub const CURRENT_BACKUP_FORMAT_VERSION: u16 = 2;
 pub const MIN_PBKDF2_ITERS: u32 = 100_000;
 pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
 pub const MAX_PBKDF2_ITERS: u32 = 2_000_000;
+pub const MIN_ARGON2_T_COST: u32 = 1;
+pub const DEFAULT_ARGON2_T_COST: u32 = 3;
+pub const MAX_ARGON2_T_COST: u32 = 5;
+pub const ARGON2_MEMORY_KIB: u32 = 64 * 1024;
+const ARGON2_PARALLELISM: u32 = 1;
 pub const MIN_PASSPHRASE_LEN: usize = 8;
-const BACKUP_HEADER_LEN: usize = 4 + 2 + 1 + 1 + 4 + 32 + 12 + 4; // 60 bytes
+const BACKUP_HEADER_LEN: usize = 4 + 2 + 1 + 1 + 4 + 32 + 12 + 4;
 const GCM_TAG_LEN: usize = 16;
 const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 
@@ -31,17 +33,14 @@ const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 #[repr(u8)]
 pub enum KdfAlg {
     Pbkdf2HmacSha512 = 1,
-    /// Reserved identifier for future Argon2id support once the `argon2` crate is locked.
-    Argon2idReserved = 2,
+    Argon2id = 2,
 }
 
 impl KdfAlg {
     pub fn from_byte(b: u8) -> Result<Self, String> {
         match b {
             1 => Ok(Self::Pbkdf2HmacSha512),
-            2 => Err(
-                "Argon2id backup decryption requires the `argon2` crate (not yet vendored)".into(),
-            ),
+            2 => Ok(Self::Argon2id),
             _ => Err(format!("unknown backup KDF id: {b}")),
         }
     }
@@ -49,7 +48,7 @@ impl KdfAlg {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pbkdf2HmacSha512 => "pbkdf2-hmac-sha512",
-            Self::Argon2idReserved => "argon2id-reserved",
+            Self::Argon2id => "argon2id",
         }
     }
 }
@@ -57,30 +56,31 @@ impl KdfAlg {
 #[derive(Debug, Clone, Copy)]
 pub struct BackupParams {
     pub kdf: KdfAlg,
-    pub iterations: u32,
+    pub cost: u32,
 }
 
 impl Default for BackupParams {
     fn default() -> Self {
         Self {
-            kdf: KdfAlg::Pbkdf2HmacSha512,
-            iterations: DEFAULT_PBKDF2_ITERS,
+            kdf: KdfAlg::Argon2id,
+            cost: DEFAULT_ARGON2_T_COST,
         }
     }
 }
 
 impl BackupParams {
     pub fn validate(self) -> Result<NonZeroU32, String> {
-        if self.kdf != KdfAlg::Pbkdf2HmacSha512 {
-            return Err("only pbkdf2-hmac-sha512 is implemented in the offline build".into());
-        }
-        if self.iterations < MIN_PBKDF2_ITERS || self.iterations > MAX_PBKDF2_ITERS {
+        let (min, max, label) = match self.kdf {
+            KdfAlg::Pbkdf2HmacSha512 => (MIN_PBKDF2_ITERS, MAX_PBKDF2_ITERS, "PBKDF2 iterations"),
+            KdfAlg::Argon2id => (MIN_ARGON2_T_COST, MAX_ARGON2_T_COST, "Argon2id time cost"),
+        };
+        if !(min..=max).contains(&self.cost) {
             return Err(format!(
-                "backup KDF iterations {} outside safe bounds {}..={}",
-                self.iterations, MIN_PBKDF2_ITERS, MAX_PBKDF2_ITERS
+                "backup {label} {} outside safe bounds {min}..={max}",
+                self.cost
             ));
         }
-        NonZeroU32::new(self.iterations).ok_or_else(|| "iterations must be non-zero".to_string())
+        NonZeroU32::new(self.cost).ok_or_else(|| "KDF cost must be non-zero".to_string())
     }
 }
 
@@ -89,33 +89,48 @@ pub struct BackupHeader {
     pub version: u16,
     pub alg_id: u8,
     pub kdf_id: u8,
-    pub iterations: u32,
+    pub cost: u32,
     pub salt: [u8; 32],
     pub nonce: [u8; 12],
     pub ct_len: u32,
 }
 
 fn derive_backup_master(
+    kdf: KdfAlg,
     passphrase: &str,
     salt: &[u8; 32],
-    iters: NonZeroU32,
-) -> Zeroizing<[u8; 32]> {
+    cost: NonZeroU32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
     let mut raw = Zeroizing::new([0u8; 32]);
-    derive(
-        PBKDF2_HMAC_SHA512,
-        iters,
-        salt,
-        passphrase.as_bytes(),
-        raw.as_mut(),
-    );
-    raw
+    match kdf {
+        KdfAlg::Pbkdf2HmacSha512 => derive(
+            PBKDF2_HMAC_SHA512,
+            cost,
+            salt,
+            passphrase.as_bytes(),
+            raw.as_mut(),
+        ),
+        KdfAlg::Argon2id => {
+            let params = Params::new(
+                ARGON2_MEMORY_KIB,
+                cost.get(),
+                ARGON2_PARALLELISM,
+                Some(raw.len()),
+            )
+            .map_err(|_| "invalid Argon2id parameters".to_string())?;
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(passphrase.as_bytes(), salt, raw.as_mut())
+                .map_err(|_| "Argon2id key derivation failed".to_string())?;
+        }
+    }
+    Ok(raw)
 }
 
 /// Export an encrypted, self-contained, account-free backup envelope.
 ///
 /// Rejects weak/short passphrases (`< 8` bytes), refuses payloads explicitly flagged as
 /// containing private-browsing secrets (`"private_tabs"` / `"incognito_history"`), and
-/// binds all header metadata (version, KDF, iterations, salt, nonce, length) in GCM AAD.
+/// binds all header metadata (version, KDF, cost, salt, nonce, length) in GCM AAD.
 pub fn export_backup(
     passphrase: &str,
     payload: &[u8],
@@ -137,6 +152,9 @@ pub fn export_backup(
         return Err("refusing to export private browsing data or plaintext master keys".into());
     }
     let iters = params.validate()?;
+    if params.kdf != KdfAlg::Argon2id {
+        return Err("new backups must use Argon2id".to_string());
+    }
 
     let rng = SystemRandom::new();
     let mut salt = [0u8; 32];
@@ -146,7 +164,7 @@ pub fn export_backup(
     rng.fill(&mut nonce_bytes)
         .map_err(|_| "CSPRNG nonce failure".to_string())?;
 
-    let derived = derive_backup_master(passphrase, &salt, iters);
+    let derived = derive_backup_master(params.kdf, passphrase, &salt, iters)?;
     let mk = MasterKeyMaterial::from_raw_bytes(1, *derived);
     let dek = mk.derive_dek(KeyDomain::Backup)?;
     let unbound =
@@ -159,10 +177,10 @@ pub fn export_backup(
         .ok_or_else(|| "backup length overflow".to_string())?;
     let mut header = [0u8; BACKUP_HEADER_LEN];
     header[0..4].copy_from_slice(BACKUP_MAGIC);
-    header[4..6].copy_from_slice(&CURRENT_FORMAT_VERSION.to_be_bytes());
+    header[4..6].copy_from_slice(&CURRENT_BACKUP_FORMAT_VERSION.to_be_bytes());
     header[6] = ALG_AES_256_GCM;
     header[7] = params.kdf as u8;
-    header[8..12].copy_from_slice(&params.iterations.to_be_bytes());
+    header[8..12].copy_from_slice(&params.cost.to_be_bytes());
     header[12..44].copy_from_slice(&salt);
     header[44..56].copy_from_slice(&nonce_bytes);
     header[56..60].copy_from_slice(&(ct_len as u32).to_be_bytes());
@@ -192,7 +210,7 @@ pub fn inspect_backup_header(blob: &[u8], min_version: u16) -> Result<BackupHead
         return Err("invalid backup magic (expected CSHB)".to_string());
     }
     let version = u16::from_be_bytes([h[4], h[5]]);
-    if version < min_version || version > CURRENT_FORMAT_VERSION {
+    if version < min_version || version > CURRENT_BACKUP_FORMAT_VERSION {
         return Err(format!(
             "unsupported or downgraded backup version {version}"
         ));
@@ -202,11 +220,16 @@ pub fn inspect_backup_header(blob: &[u8], min_version: u16) -> Result<BackupHead
         return Err("unsupported backup cipher suite".to_string());
     }
     let kdf_id = h[7];
-    let _ = KdfAlg::from_byte(kdf_id)?;
-    let iterations = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
-    if !(MIN_PBKDF2_ITERS..=MAX_PBKDF2_ITERS).contains(&iterations) {
+    let kdf = KdfAlg::from_byte(kdf_id)?;
+    let cost = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
+    let params = BackupParams { kdf, cost };
+    if (version == 1 && kdf != KdfAlg::Pbkdf2HmacSha512)
+        || (version == CURRENT_BACKUP_FORMAT_VERSION && kdf != KdfAlg::Argon2id)
+        || (version != 1 && version != CURRENT_BACKUP_FORMAT_VERSION)
+        || params.validate().is_err()
+    {
         return Err(format!(
-            "rejected backup KDF iteration count {iterations} (resource-exhaustion guard)"
+            "rejected backup KDF profile or cost {cost} (compatibility/resource-exhaustion guard)"
         ));
     }
     let ct_len = u32::from_be_bytes([h[56], h[57], h[58], h[59]]);
@@ -221,7 +244,7 @@ pub fn inspect_backup_header(blob: &[u8], min_version: u16) -> Result<BackupHead
         version,
         alg_id,
         kdf_id,
-        iterations,
+        cost,
         salt,
         nonce,
         ct_len,
@@ -235,8 +258,9 @@ pub fn verify_and_restore_backup(
     min_version: u16,
 ) -> Result<(BackupHeader, Zeroizing<Vec<u8>>), String> {
     let hdr = inspect_backup_header(blob, min_version)?;
-    let iters = NonZeroU32::new(hdr.iterations).ok_or("invalid iteration count")?;
-    let derived = derive_backup_master(passphrase, &hdr.salt, iters);
+    let cost = NonZeroU32::new(hdr.cost).ok_or("invalid KDF cost")?;
+    let kdf = KdfAlg::from_byte(hdr.kdf_id)?;
+    let derived = derive_backup_master(kdf, passphrase, &hdr.salt, cost)?;
     let mk = MasterKeyMaterial::from_raw_bytes(1, *derived);
     let dek = mk.derive_dek(KeyDomain::Backup)?;
     let unbound =
@@ -260,26 +284,72 @@ pub fn verify_and_restore_backup(
 mod tests {
     use super::*;
 
+    fn make_legacy_pbkdf2_backup(passphrase: &str, payload: &[u8], iterations: u32) -> Vec<u8> {
+        let rng = SystemRandom::new();
+        let mut salt = [0u8; 32];
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut salt).unwrap();
+        rng.fill(&mut nonce_bytes).unwrap();
+        let cost = NonZeroU32::new(iterations).unwrap();
+        let derived =
+            derive_backup_master(KdfAlg::Pbkdf2HmacSha512, passphrase, &salt, cost).unwrap();
+        let mk = MasterKeyMaterial::from_raw_bytes(1, *derived);
+        let dek = mk.derive_dek(KeyDomain::Backup).unwrap();
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, dek.as_slice()).unwrap());
+        let ct_len = payload.len() + GCM_TAG_LEN;
+        let mut header = [0u8; BACKUP_HEADER_LEN];
+        header[0..4].copy_from_slice(BACKUP_MAGIC);
+        header[4..6].copy_from_slice(&1u16.to_be_bytes());
+        header[6] = ALG_AES_256_GCM;
+        header[7] = KdfAlg::Pbkdf2HmacSha512 as u8;
+        header[8..12].copy_from_slice(&iterations.to_be_bytes());
+        header[12..44].copy_from_slice(&salt);
+        header[44..56].copy_from_slice(&nonce_bytes);
+        header[56..60].copy_from_slice(&(ct_len as u32).to_be_bytes());
+        let mut body = Zeroizing::new(payload.to_vec());
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&header),
+            &mut *body,
+        )
+        .unwrap();
+        let mut blob = header.to_vec();
+        blob.extend_from_slice(&body);
+        blob
+    }
+
     #[test]
-    fn backup_roundtrip_wrong_pass_dos_bounds_and_private_exclusion() {
+    fn argon2id_roundtrip_legacy_restore_dos_bounds_and_private_exclusion() {
         let fast = BackupParams {
-            kdf: KdfAlg::Pbkdf2HmacSha512,
-            iterations: MIN_PBKDF2_ITERS,
+            kdf: KdfAlg::Argon2id,
+            cost: MIN_ARGON2_T_COST,
         };
         let payload = br#"{"bookmarks":["https://example.org"]}"#;
         // Short passphrase rejected.
         assert!(export_backup("short", payload, fast).is_err());
-        // Private browsing or master key export rejected.
-        assert!(export_backup("correct-horse-battery", br#"{"private_tabs":[]}"#, fast).is_err());
-        assert!(export_backup("correct-horse-battery", br#"{"master_key":"abc"}"#, fast).is_err());
-        // DoS iteration count rejected.
+        // New backup creation cannot select the legacy KDF.
         assert!(
             export_backup(
                 "correct-horse-battery",
                 payload,
                 BackupParams {
                     kdf: KdfAlg::Pbkdf2HmacSha512,
-                    iterations: 50_000_000,
+                    cost: MIN_PBKDF2_ITERS,
+                }
+            )
+            .is_err()
+        );
+        // Private browsing or master key export rejected.
+        assert!(export_backup("correct-horse-battery", br#"{"private_tabs":[]}"#, fast).is_err());
+        assert!(export_backup("correct-horse-battery", br#"{"master_key":"abc"}"#, fast).is_err());
+        // DoS cost is rejected before Argon2id allocates memory.
+        assert!(
+            export_backup(
+                "correct-horse-battery",
+                payload,
+                BackupParams {
+                    kdf: KdfAlg::Argon2id,
+                    cost: 50_000_000,
                 }
             )
             .is_err()
@@ -287,16 +357,27 @@ mod tests {
 
         let blob = export_backup("correct-horse-battery", payload, fast).unwrap();
         assert!(blob.starts_with(BACKUP_MAGIC));
+        let header = inspect_backup_header(&blob, CURRENT_BACKUP_FORMAT_VERSION).unwrap();
+        assert_eq!(header.version, CURRENT_BACKUP_FORMAT_VERSION);
+        assert_eq!(header.kdf_id, KdfAlg::Argon2id as u8);
         assert!(!String::from_utf8_lossy(&blob).contains("example.org"));
 
         let (hdr, pt) = verify_and_restore_backup("correct-horse-battery", &blob, 1).unwrap();
-        assert_eq!(hdr.iterations, MIN_PBKDF2_ITERS);
+        assert_eq!(hdr.cost, MIN_ARGON2_T_COST);
         assert_eq!(pt.as_slice(), payload);
+
+        // Existing v1 PBKDF2 backups remain restorable but cannot be newly exported.
+        let legacy = make_legacy_pbkdf2_backup("correct-horse-battery", payload, MIN_PBKDF2_ITERS);
+        let (legacy_header, legacy_pt) =
+            verify_and_restore_backup("correct-horse-battery", &legacy, 1).unwrap();
+        assert_eq!(legacy_header.version, 1);
+        assert_eq!(legacy_header.kdf_id, KdfAlg::Pbkdf2HmacSha512 as u8);
+        assert_eq!(legacy_pt.as_slice(), payload);
 
         // Wrong passphrase rejected.
         assert!(verify_and_restore_backup("wrong-horse-battery", &blob, 1).is_err());
         // Downgrade rejected.
-        assert!(verify_and_restore_backup("correct-horse-battery", &blob, 2).is_err());
+        assert!(verify_and_restore_backup("correct-horse-battery", &blob, 3).is_err());
         // Modified header iteration count rejected before KDF runs.
         let mut dos_blob = blob.clone();
         dos_blob[8..12].copy_from_slice(&9_999_999u32.to_be_bytes());

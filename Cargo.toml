@@ -33,8 +33,9 @@ cairn-compat = { path = "crates/cairn-compat" }
 cairn-shield = { path = "crates/cairn-shield" }
 cairn-engine = { path = "crates/cairn-engine" }
 
-# Already-locked vetted cryptographic libraries (zero custom primitives, zero new external crates).
+# Vetted cryptographic libraries; new backups use Argon2id.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6.1", default-features = false }
 

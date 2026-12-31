@@ -142,7 +142,11 @@ impl BookmarkStore {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::new();
         };
-        let Ok(Json::Object(entries)) = Json::parse(&raw) else {
+        Self::load_json(&raw)
+    }
+
+    pub fn load_json(raw: &str) -> Self {
+        let Ok(Json::Object(entries)) = Json::parse(raw) else {
             return Self::new();
         };
         let next_id = entries

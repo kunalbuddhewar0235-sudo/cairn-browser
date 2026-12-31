@@ -102,3 +102,8 @@ Targets: `x86_64-unknown-linux-gnu` (host/CI) & `aarch64-linux-android` (Android
 
 - **2026-12-30 (P1):** Created branch `feat/cairn-rust-engine` from `f2ce573`. Removed `android-core/`, `MainActivity.java`, `android/build_apk.sh`, and desktop `wry`/`tao`/`gtk`/`webkit2gtk` dependencies.
 - **2026-12-30 (P2–P11):** Implemented 10-crate workspace (`cairn-dom`, `cairn-css`, `cairn-layout`, `cairn-net`, `cairn-js`, `cairn-gfx`, `cairn-media`, `cairn-compat`, `cairn-engine`, `cairn-android`), `src/bookmarks.rs`, `src/lib.rs`, pure-Rust `src/main.rs`, and `tests/wpt_compat.rs`. Fixed UTF-8 CSS comment stripping, DOM pre-order traversal, `taffy 0.17.0` & `android-activity 0.6.2` integration, and NDK API 26 linking. Verified clippy clean, 41/41 tests passing, and built signed 16 KB aligned zero-DEX `CairnBrowser-v0.9.0-native-arm64.apk`.
+# Historical implementation log
+
+> **Deprecated:** This file records older Cairn Browser versions and is not the current
+> verification record. Use `README.md` and
+> `docs/CAIRN_SHIELD_SECURITY_REPORT.md` for the current branch status.

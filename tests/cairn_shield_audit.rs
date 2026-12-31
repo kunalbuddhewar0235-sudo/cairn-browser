@@ -5,7 +5,7 @@ use std::fs;
 
 use cairn_shield::{
     BackupParams, DownloadRisk, ENVELOPE_MAGIC, EncryptedStore, KdfAlg, KeyDomain,
-    MIN_PBKDF2_ITERS, PairingIdentity, PairingInitiation, PermissionDecision, PermissionStore,
+    MIN_ARGON2_T_COST, PairingIdentity, PairingInitiation, PermissionDecision, PermissionStore,
     SitePermission, audit_android_manifest_xml, dedup_filename, export_backup, inspect_download,
     inspect_phishing_risk, pq::respond_to_pairing, validate_archive_entry_path,
     verify_and_restore_backup,
@@ -72,8 +72,8 @@ fn end_to_end_encryption_rotation_backup_pq_phishing_permissions_and_downloads()
 
     // 2. Account-free encrypted backup export & verified restore.
     let params = BackupParams {
-        kdf: KdfAlg::Pbkdf2HmacSha512,
-        iterations: MIN_PBKDF2_ITERS,
+        kdf: KdfAlg::Argon2id,
+        cost: MIN_ARGON2_T_COST,
     };
     let backup = export_backup("strong-backup-pass!", br#"{"bookmarks":[]}"#, params).unwrap();
     assert!(verify_and_restore_backup("wrong-pass!", &backup, 1).is_err());

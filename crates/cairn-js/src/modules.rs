@@ -106,6 +106,7 @@ impl CairnModuleLoader {
         let mut req = NetworkRequest::get(resolved);
         req.referrer = Some(referrer_url.to_string());
         req.is_top_level_nav = false;
+        req.with_credentials = false;
         let resp = net.fetch(&req)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("HTTP {} fetching module {resolved}", resp.status));

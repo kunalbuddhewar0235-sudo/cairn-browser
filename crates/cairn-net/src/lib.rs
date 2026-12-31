@@ -25,7 +25,8 @@ use rustls_pki_types::ServerName;
 pub use cache::{CachedResponse, HttpCache};
 pub use cookies::{Cookie, CookieJar, SameSite};
 pub use security::{
-    CspPolicy, ReferrerPolicy, is_mixed_content, is_same_origin, validate_cors_response,
+    CspPolicy, ReferrerPolicy, canonical_origin, is_mixed_content, is_same_origin,
+    validate_cors_preflight, validate_cors_response,
 };
 pub use ws::{WsFrame, WsOpcode, build_handshake_request, decode_frame, encode_client_frame};
 
@@ -83,6 +84,10 @@ impl NetworkResponse {
     pub fn text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+}
+
+fn is_cors_preflight_method(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "POST")
 }
 
 fn shared_tls_config() -> Arc<ClientConfig> {
@@ -232,7 +237,7 @@ impl BrowserNetworkClient {
             .referrer
             .as_deref()
             .and_then(|r| ParsedUrl::parse(r).ok());
-        let initial_parsed = ParsedUrl::parse(&req.url).ok();
+        let request_origin = origin_parsed.as_ref().map(canonical_origin);
 
         for hop in 0..=self.max_redirects {
             if !inspect_url_safety(&cur_url).safe_to_open {
@@ -255,11 +260,64 @@ impl BrowserNetworkClient {
                 return Err(format!("blocked mixed content: {cur_url}"));
             }
 
+            let is_cross_origin = origin_parsed
+                .as_ref()
+                .is_some_and(|origin| !req.is_top_level_nav && !is_same_origin(origin, &parsed));
+            if is_cross_origin && is_cors_preflight_method(&cur_method) {
+                let origin = request_origin
+                    .as_deref()
+                    .ok_or_else(|| "cross-origin request missing page origin".to_string())?;
+                let sock_addr = self.resolve_cached(&parsed.host, parsed.port)?;
+                if is_non_public_ip(&sock_addr.ip().to_string()) {
+                    return Err(format!(
+                        "blocked request to non-public address {}",
+                        sock_addr.ip()
+                    ));
+                }
+                let mut preflight_headers = vec![
+                    ("Origin".to_string(), origin.to_string()),
+                    (
+                        "Access-Control-Request-Method".to_string(),
+                        cur_method.clone(),
+                    ),
+                ];
+                preflight_headers.push(("User-Agent".to_string(), self.user_agent.clone()));
+                let (status, headers, _) = send_http1(
+                    &parsed,
+                    sock_addr,
+                    "OPTIONS",
+                    &preflight_headers,
+                    None,
+                    self.timeout,
+                    self.max_body_bytes,
+                )?;
+                validate_cors_preflight(
+                    origin,
+                    &cur_method,
+                    req.with_credentials,
+                    &headers,
+                    status,
+                )?;
+            }
+
+            let cache_key = match &request_origin {
+                Some(origin) => {
+                    format!("{origin}|credentials={}|{}", req.with_credentials, cur_url)
+                }
+                None => cur_url.clone(),
+            };
+
             // Serve fresh cache entry on GET requests without Range override (LRU updated).
             if cur_method == "GET"
                 && req.range.is_none()
-                && let Some(cached) = self.cache.get_fresh_lru(&cur_url)
+                && let Some(cached) = self.cache.get_fresh_lru(&cache_key)
             {
+                if is_cross_origin {
+                    let origin = request_origin
+                        .as_deref()
+                        .ok_or_else(|| "cross-origin cache hit missing page origin".to_string())?;
+                    validate_cors_response(origin, req.with_credentials, &cached.headers)?;
+                }
                 let csp =
                     find_hdr(&cached.headers, "content-security-policy").map(CspPolicy::parse);
                 return Ok(NetworkResponse {
@@ -279,6 +337,9 @@ impl BrowserNetworkClient {
             let is_third_party = !same_site;
 
             let mut hdrs = custom_hdrs.clone();
+            if is_cross_origin && let Some(origin) = &request_origin {
+                hdrs.push(("Origin".to_string(), origin.clone()));
+            }
             hdrs.push(("User-Agent".to_string(), self.user_agent.clone()));
             hdrs.push((
                 "Accept".to_string(),
@@ -313,7 +374,7 @@ impl BrowserNetworkClient {
             }
             if cur_method == "GET"
                 && req.range.is_none()
-                && let Some(stale) = self.cache.get_any(&cur_url)
+                && let Some(stale) = self.cache.get_any(&cache_key)
             {
                 if let Some(etag) = &stale.etag {
                     hdrs.push(("If-None-Match".to_string(), etag.clone()));
@@ -324,13 +385,9 @@ impl BrowserNetworkClient {
             }
 
             let sock_addr = self.resolve_cached(&parsed.host, parsed.port)?;
-            if hop > 0
-                && let Some(init_u) = &initial_parsed
-                && !is_non_public_ip(&init_u.host)
-                && is_non_public_ip(&sock_addr.ip().to_string())
-            {
+            if is_non_public_ip(&sock_addr.ip().to_string()) {
                 return Err(format!(
-                    "blocked SSRF redirect to non-public address {}",
+                    "blocked request to non-public address {}",
                     sock_addr.ip()
                 ));
             }
@@ -359,8 +416,20 @@ impl BrowserNetworkClient {
             // Conditional 304 revalidation
             if status == 304
                 && cur_method == "GET"
-                && let Some(prev) = self.cache.get_any(&cur_url)
+                && let Some(prev) = self.cache.get_any(&cache_key)
             {
+                if is_cross_origin {
+                    let origin = request_origin
+                        .as_deref()
+                        .ok_or_else(|| "cross-origin 304 missing page origin".to_string())?;
+                    validate_cors_response(origin, req.with_credentials, &prev.headers)?;
+                    if resp_headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+                    {
+                        validate_cors_response(origin, req.with_credentials, &resp_headers)?;
+                    }
+                }
                 let csp = find_hdr(&prev.headers, "content-security-policy").map(CspPolicy::parse);
                 return Ok(NetworkResponse {
                     final_url: cur_url,
@@ -408,12 +477,12 @@ impl BrowserNetworkClient {
                 && let Some(page) = &origin_parsed
                 && !is_same_origin(page, &parsed)
             {
-                let origin_s = format!("{}://{}", page.scheme, page.host);
+                let origin_s = canonical_origin(page);
                 validate_cors_response(&origin_s, req.with_credentials, &resp_headers)?;
             }
 
             if cur_method == "GET" && req.range.is_none() {
-                self.cache.store(&cur_url, status, &resp_headers, &body);
+                self.cache.store(&cache_key, status, &resp_headers, &body);
             }
             let csp = find_hdr(&resp_headers, "content-security-policy").map(CspPolicy::parse);
             return Ok(NetworkResponse {
@@ -448,6 +517,14 @@ fn is_non_public_ip(host: &str) -> bool {
                 || v4.is_multicast()
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast();
+            }
             let seg0 = v6.segments()[0];
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -695,6 +772,28 @@ mod tests {
         let hdrs = vec![("Access-Control-Allow-Origin".into(), "*".into())];
         assert!(validate_cors_response("https://a.example", false, &hdrs).is_ok());
         assert!(validate_cors_response("https://a.example", true, &hdrs).is_err());
+        let port_page = ParsedUrl::parse("https://a.example:8443/page").unwrap();
+        assert_eq!(canonical_origin(&port_page), "https://a.example:8443");
+        let port_hdrs = vec![(
+            "Access-Control-Allow-Origin".into(),
+            "https://a.example:8443".into(),
+        )];
+        assert!(validate_cors_response("https://a.example:8443", false, &port_hdrs).is_ok());
+        let preflight_hdrs = vec![
+            (
+                "Access-Control-Allow-Origin".into(),
+                "https://a.example".into(),
+            ),
+            ("Access-Control-Allow-Methods".into(), "GET, DELETE".into()),
+            ("Access-Control-Allow-Credentials".into(), "true".into()),
+        ];
+        assert!(
+            validate_cors_preflight("https://a.example", "DELETE", true, &preflight_hdrs, 204)
+                .is_ok()
+        );
+        assert!(is_non_public_ip("127.0.0.1"));
+        assert!(is_non_public_ip("::ffff:127.0.0.1"));
+        assert!(!is_non_public_ip("93.184.216.34"));
     }
 
     #[test]
@@ -716,6 +815,20 @@ mod tests {
             b"ok",
         );
         assert!(cache.get_fresh("https://example.com/").is_some());
+        cache.store(
+            "https://private.example/",
+            200,
+            &[("Cache-Control".into(), "private, max-age=60".into())],
+            b"personal",
+        );
+        assert!(cache.get_fresh("https://private.example/").is_none());
+        cache.store(
+            "https://authenticated.example/",
+            200,
+            &[("Set-Cookie".into(), "sid=secret; Secure".into())],
+            b"personal",
+        );
+        assert!(cache.get_fresh("https://authenticated.example/").is_none());
 
         let framed = encode_client_frame(WsOpcode::Text, b"ping cairn", [1, 2, 3, 4]);
         let (decoded, consumed) = decode_frame(&framed).unwrap();

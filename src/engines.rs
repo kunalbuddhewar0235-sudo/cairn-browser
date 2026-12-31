@@ -257,11 +257,15 @@ impl SearchEngineRegistry {
     }
 
     pub fn load(path: &Path) -> Self {
-        let mut reg = Self::with_defaults();
         let Ok(raw) = fs::read_to_string(path) else {
-            return reg;
+            return Self::with_defaults();
         };
-        let Ok(json) = Json::parse(&raw) else {
+        Self::load_json(&raw)
+    }
+
+    pub fn load_json(raw: &str) -> Self {
+        let mut reg = Self::with_defaults();
+        let Ok(json) = Json::parse(raw) else {
             return reg;
         };
         if let Some(arr) = json.get("engines").and_then(Json::as_array) {
