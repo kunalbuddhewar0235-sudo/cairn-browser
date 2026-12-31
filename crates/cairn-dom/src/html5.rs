@@ -111,7 +111,7 @@ fn tokenize(html: &str) -> Vec<Token> {
         }
 
         // DOCTYPE <!DOCTYPE ...>
-        if html[i..].len() >= 9 && html[i..i + 9].eq_ignore_ascii_case("<!doctype") {
+        if bytes.len() >= i + 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
             let end = html[i..].find('>').map(|r| i + r).unwrap_or(bytes.len());
             let inner = html[i + 9..end].trim();
             let name = inner
@@ -260,8 +260,8 @@ fn tokenize(html: &str) -> Vec<Token> {
             let mut close_pos = None;
             while scan < bytes.len() {
                 if bytes[scan] == b'<'
-                    && scan + needle.len() <= bytes.len()
-                    && html[scan..scan + needle.len()].eq_ignore_ascii_case(&needle)
+                    && scan.saturating_add(needle.len()) <= bytes.len()
+                    && bytes[scan..scan + needle.len()].eq_ignore_ascii_case(needle.as_bytes())
                 {
                     let after = scan + needle.len();
                     if after >= bytes.len()
@@ -761,5 +761,11 @@ mod tests {
         assert!(ce.define("bad", "X").is_err());
         assert!(ce.define("my-card", "MyCard").is_ok());
         assert!(ce.is_defined("my-card"));
+        let parsed = parse_html(
+            r#"<!doctype html><script>if (x < 1) { let s = "—©🚀"; }</script><p>ok</p>"#,
+        );
+        assert_eq!(parsed.scripts.len(), 1);
+        assert!(parsed.scripts[0].inline_code.contains("—©🚀"));
+        assert!(!parsed.dom.get_elements_by_tag_name("p").is_empty());
     }
 }

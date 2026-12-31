@@ -33,6 +33,30 @@ pub struct RenderResult {
     pub tls_used: bool,
 }
 
+/// Thread-safe (`Send`) rendered page state transferred from a worker thread back to the UI thread.
+pub struct LoadedPageData {
+    pub url: String,
+    pub title: String,
+    pub dom: DomDocument,
+    pub stylesheets: Vec<Stylesheet>,
+    pub styles: StyleMap,
+    pub layout: Option<LayoutTree>,
+    pub display_list: DisplayList,
+    pub images: Vec<(String, cairn_gfx::DecodedImage)>,
+    pub media_elements: Vec<MediaElementState>,
+    pub diagnostics: SiteDiagnosticLog,
+    pub last_console_logs: Vec<String>,
+    pub last_scripts_executed: usize,
+    pub last_external_css: usize,
+    pub last_images_loaded: usize,
+    pub last_status: u16,
+    pub last_tls_used: bool,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub dpr: f32,
+    pub dark_mode: bool,
+}
+
 pub struct CairnPageEngine {
     pub url: String,
     pub title: String,
@@ -191,7 +215,7 @@ impl CairnPageEngine {
         )
     }
 
-    const MAX_IFRAME_DEPTH: u8 = 3;
+    const MAX_IFRAME_DEPTH: u8 = 1;
 
     #[allow(clippy::too_many_arguments)]
     fn load_html_with_csp(
@@ -346,169 +370,181 @@ impl CairnPageEngine {
         let mut layout_ready = !has_scripts;
         self.js = None;
         if allow_scripts && has_scripts {
-            let ua = user_agent(self.is_mobile);
-            let mut js_host = HostState::new(self.dom.clone(), url, ua);
-            js_host.csp = csp.cloned();
-            if allow_network {
-                let temp_net = std::mem::replace(
-                    &mut self.network,
-                    BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
-                );
-                js_host.network = Some(temp_net);
-            }
-            match JsRuntime::new(js_host) {
-                Ok(mut rt) => {
-                    let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
-                    for (idx, st) in parsed.scripts.iter().enumerate() {
-                        if let Some(ref src) = st.src {
-                            if !allow_network {
-                                continue;
-                            }
-                            if let Some(full_js_url) = resolve_relative(url, src)
-                                && adblock_allow(&full_js_url, &host)
-                                && csp.is_none_or(|pol| {
-                                    parsed_page_url.as_ref().is_none_or(|pg| {
-                                        ParsedUrl::parse(&full_js_url).is_ok_and(|ru| {
-                                            pol.allows_resource("script-src", pg, &ru)
+            let js_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ua = user_agent(self.is_mobile);
+                let mut js_host = HostState::new(self.dom.clone(), url, ua);
+                js_host.csp = csp.cloned();
+                if allow_network {
+                    let temp_net = std::mem::replace(
+                        &mut self.network,
+                        BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
+                    );
+                    js_host.network = Some(temp_net);
+                }
+                match JsRuntime::new(js_host) {
+                    Ok(mut rt) => {
+                        let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
+                        for (idx, st) in parsed.scripts.iter().enumerate() {
+                            if let Some(ref src) = st.src {
+                                if !allow_network {
+                                    continue;
+                                }
+                                if let Some(full_js_url) = resolve_relative(url, src)
+                                    && adblock_allow(&full_js_url, &host)
+                                    && csp.is_none_or(|pol| {
+                                        parsed_page_url.as_ref().is_none_or(|pg| {
+                                            ParsedUrl::parse(&full_js_url).is_ok_and(|ru| {
+                                                pol.allows_resource("script-src", pg, &ru)
+                                            })
                                         })
                                     })
-                                })
-                            {
-                                let mut req = NetworkRequest::get(&full_js_url);
-                                req.referrer = Some(url.to_string());
-                                req.is_top_level_nav = false;
-                                req.with_credentials = false;
-                                let fetch_res = {
-                                    let mut h = rt.host.borrow_mut();
-                                    h.network.as_mut().map(|n| n.fetch(&req))
-                                };
-                                match fetch_res {
-                                    Some(Ok(r)) if (200..300).contains(&r.status) => {
-                                        let code = r.text_lossy();
-                                        let eval_res = if st.is_module {
-                                            rt.eval_module(&full_js_url, &code)
-                                        } else {
-                                            rt.eval_script(&code).map(|_| ())
-                                        };
-                                        if let Err(e) = eval_res {
+                                {
+                                    let mut req = NetworkRequest::get(&full_js_url);
+                                    req.referrer = Some(url.to_string());
+                                    req.is_top_level_nav = false;
+                                    req.with_credentials = false;
+                                    let fetch_res = {
+                                        let mut h = rt.host.borrow_mut();
+                                        h.network.as_mut().map(|n| n.fetch(&req))
+                                    };
+                                    match fetch_res {
+                                        Some(Ok(r)) if (200..300).contains(&r.status) => {
+                                            let code = r.text_lossy();
+                                            let eval_res = if st.is_module {
+                                                rt.eval_module(&full_js_url, &code)
+                                            } else {
+                                                rt.eval_script(&code).map(|_| ())
+                                            };
+                                            if let Err(e) = eval_res {
+                                                self.diagnostics.record(
+                                                    &host,
+                                                    CompatCategory::UnsupportedJavaScript,
+                                                    if st.is_module {
+                                                        "external_module_error"
+                                                    } else {
+                                                        "external_script_error"
+                                                    },
+                                                    truncate_str(&e, 140),
+                                                );
+                                            } else {
+                                                self.last_scripts_executed += 1;
+                                            }
+                                        }
+                                        Some(Err(e)) => {
                                             self.diagnostics.record(
                                                 &host,
-                                                CompatCategory::UnsupportedJavaScript,
-                                                if st.is_module {
-                                                    "external_module_error"
-                                                } else {
-                                                    "external_script_error"
-                                                },
+                                                CompatCategory::NetworkFailure,
+                                                "script_fetch",
                                                 truncate_str(&e, 140),
                                             );
-                                        } else {
-                                            self.last_scripts_executed += 1;
                                         }
+                                        _ => {}
                                     }
-                                    Some(Err(e)) => {
-                                        self.diagnostics.record(
-                                            &host,
-                                            CompatCategory::NetworkFailure,
-                                            "script_fetch",
-                                            truncate_str(&e, 140),
-                                        );
-                                    }
-                                    _ => {}
                                 }
-                            }
-                        } else if !st.inline_code.trim().is_empty() {
-                            if !inline_allowed {
-                                self.diagnostics.record(
-                                    &host,
-                                    CompatCategory::UnsupportedJavaScript,
-                                    "csp_inline_script",
-                                    "blocked inline script per CSP policy",
-                                );
-                                continue;
-                            }
-                            let eval_res = if st.is_module {
-                                let spec = format!("{url}#inline-module-{idx}.js");
-                                rt.eval_module(&spec, &st.inline_code)
-                            } else {
-                                rt.eval_script(&st.inline_code).map(|_| ())
-                            };
-                            match eval_res {
-                                Ok(()) => self.last_scripts_executed += 1,
-                                Err(e) => {
+                            } else if !st.inline_code.trim().is_empty() {
+                                if !inline_allowed {
                                     self.diagnostics.record(
                                         &host,
                                         CompatCategory::UnsupportedJavaScript,
-                                        if st.is_module {
-                                            "inline_module_error"
-                                        } else {
-                                            "inline_script_error"
-                                        },
-                                        truncate_str(&e, 140),
+                                        "csp_inline_script",
+                                        "blocked inline script per CSP policy",
                                     );
+                                    continue;
+                                }
+                                let eval_res = if st.is_module {
+                                    let spec = format!("{url}#inline-module-{idx}.js");
+                                    rt.eval_module(&spec, &st.inline_code)
+                                } else {
+                                    rt.eval_script(&st.inline_code).map(|_| ())
+                                };
+                                match eval_res {
+                                    Ok(()) => self.last_scripts_executed += 1,
+                                    Err(e) => {
+                                        self.diagnostics.record(
+                                            &host,
+                                            CompatCategory::UnsupportedJavaScript,
+                                            if st.is_module {
+                                                "inline_module_error"
+                                            } else {
+                                                "inline_script_error"
+                                            },
+                                            truncate_str(&e, 140),
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    let _ = rt.pump_event_loop(16);
+                        let _ = rt.pump_event_loop(16);
 
-                    let (mutated_dom, dirty, logs, title_override, returned_net, canvas_images) = {
-                        let mut h = rt.host.borrow_mut();
-                        let mut imgs: Vec<(String, cairn_gfx::DecodedImage)> = h
-                            .canvases
-                            .iter()
-                            .map(|(nid, cv)| {
-                                (format!("cairn-canvas://{nid}"), cv.to_decoded_image())
-                            })
-                            .collect();
-                        for (nid, gl) in &h.gl_contexts {
-                            imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
-                        }
-                        for (nid, (did, _tid)) in &h.gpu_canvas_map {
-                            if let Some(dev) = h.gpu_devices.get(did)
-                                && let Some(img) = dev.canvas_decoded_image()
-                            {
-                                imgs.push((format!("cairn-canvas://{nid}"), img));
+                        let (mutated_dom, dirty, logs, title_override, returned_net, canvas_images) = {
+                            let mut h = rt.host.borrow_mut();
+                            let mut imgs: Vec<(String, cairn_gfx::DecodedImage)> = h
+                                .canvases
+                                .iter()
+                                .map(|(nid, cv)| {
+                                    (format!("cairn-canvas://{nid}"), cv.to_decoded_image())
+                                })
+                                .collect();
+                            for (nid, gl) in &h.gl_contexts {
+                                imgs.push((format!("cairn-canvas://{nid}"), gl.to_decoded_image()));
                             }
+                            for (nid, (did, _tid)) in &h.gpu_canvas_map {
+                                if let Some(dev) = h.gpu_devices.get(did)
+                                    && let Some(img) = dev.canvas_decoded_image()
+                                {
+                                    imgs.push((format!("cairn-canvas://{nid}"), img));
+                                }
+                            }
+                            (
+                                if h.dom_dirty {
+                                    Some(h.dom.clone())
+                                } else {
+                                    None
+                                },
+                                h.dom_dirty,
+                                h.console_logs.clone(),
+                                h.dom.title_override.clone(),
+                                h.network.take(),
+                                imgs,
+                            )
+                        };
+                        for (key, img) in canvas_images {
+                            self.rasterizer.insert_image(key, img);
                         }
-                        (
-                            if h.dom_dirty {
-                                Some(h.dom.clone())
-                            } else {
-                                None
-                            },
-                            h.dom_dirty,
-                            h.console_logs.clone(),
-                            h.dom.title_override.clone(),
-                            h.network.take(),
-                            imgs,
-                        )
-                    };
-                    for (key, img) in canvas_images {
-                        self.rasterizer.insert_image(key, img);
+                        if let Some(net) = returned_net {
+                            self.network = net;
+                        }
+                        self.last_console_logs = logs;
+                        if let Some(t) = title_override
+                            && !t.trim().is_empty()
+                        {
+                            self.title = t;
+                        }
+                        if dirty && let Some(new_dom) = mutated_dom {
+                            self.dom = new_dom;
+                            layout_ready = false;
+                        }
+                        self.js = Some(rt);
                     }
-                    if let Some(net) = returned_net {
-                        self.network = net;
+                    Err(e) => {
+                        self.diagnostics.record(
+                            &host,
+                            CompatCategory::UnsupportedJavaScript,
+                            "js_runtime_init",
+                            e,
+                        );
                     }
-                    self.last_console_logs = logs;
-                    if let Some(t) = title_override
-                        && !t.trim().is_empty()
-                    {
-                        self.title = t;
-                    }
-                    if dirty && let Some(new_dom) = mutated_dom {
-                        self.dom = new_dom;
-                        layout_ready = false;
-                    }
-                    self.js = Some(rt);
                 }
-                Err(e) => {
-                    self.diagnostics.record(
-                        &host,
-                        CompatCategory::UnsupportedJavaScript,
-                        "js_runtime_init",
-                        e,
-                    );
-                }
+            }));
+            if js_panicked.is_err() {
+                self.js = None;
+                layout_ready = false;
+                self.diagnostics.record(
+                    &host,
+                    CompatCategory::UnsupportedJavaScript,
+                    "js_runtime_panic",
+                    "JS runtime panicked; rendered HTML/CSS without scripts",
+                );
             }
         }
         if !layout_ready {
@@ -579,9 +615,18 @@ impl CairnPageEngine {
                         .as_ref()
                         .and_then(|l| l.boxes_by_node.get(&nid).copied())
                         .unwrap_or_default();
-                    let cw = (rect.width.max(100.0) * self.dpr) as u32;
-                    let ch = (rect.height.max(100.0) * self.dpr) as u32;
-                    Some((nid.0, srcdoc, src, child_scripts, cw, ch))
+                    let cw = (rect.width.clamp(100.0, 1280.0) * self.dpr.min(2.0))
+                        .clamp(100.0, 1280.0) as u32;
+                    let ch = (rect.height.clamp(100.0, 1280.0) * self.dpr.min(2.0))
+                        .clamp(100.0, 1280.0) as u32;
+                    Some((
+                        nid.0,
+                        srcdoc,
+                        src,
+                        child_scripts && iframe_depth == 0,
+                        cw,
+                        ch,
+                    ))
                 })
                 .take(4)
                 .collect();
@@ -981,6 +1026,64 @@ impl CairnPageEngine {
             let _ = js.eval_script(code);
             let _ = js.pump_event_loop(4);
         }
+    }
+
+    /// Consume a worker-thread `CairnPageEngine` into a `Send`-safe [`LoadedPageData`] snapshot
+    /// (drops any `!Send` Boa `JsRuntime`).
+    pub fn into_loaded_page(self) -> LoadedPageData {
+        LoadedPageData {
+            url: self.url,
+            title: self.title,
+            dom: self.dom,
+            stylesheets: self.stylesheets,
+            styles: self.styles,
+            layout: self.layout,
+            display_list: self.display_list,
+            images: self.rasterizer.image_cache.into_iter().collect(),
+            media_elements: self.media_elements,
+            diagnostics: self.diagnostics,
+            last_console_logs: self.last_console_logs,
+            last_scripts_executed: self.last_scripts_executed,
+            last_external_css: self.last_external_css,
+            last_images_loaded: self.last_images_loaded,
+            last_status: self.last_status,
+            last_tls_used: self.last_tls_used,
+            viewport_w: self.viewport_w,
+            viewport_h: self.viewport_h,
+            dpr: self.dpr,
+            dark_mode: self.dark_mode,
+        }
+    }
+
+    /// Apply a completed background [`LoadedPageData`] snapshot into this UI-thread page engine.
+    pub fn apply_loaded_page(&mut self, data: LoadedPageData) {
+        self.url = data.url;
+        self.title = data.title;
+        self.dom = data.dom;
+        self.stylesheets = data.stylesheets;
+        self.styles = data.styles;
+        self.layout = data.layout;
+        self.display_list = data.display_list;
+        self.media_elements = data.media_elements;
+        self.diagnostics = data.diagnostics;
+        self.last_console_logs = data.last_console_logs;
+        self.last_scripts_executed = data.last_scripts_executed;
+        self.last_external_css = data.last_external_css;
+        self.last_images_loaded = data.last_images_loaded;
+        self.last_status = data.last_status;
+        self.last_tls_used = data.last_tls_used;
+        self.viewport_w = data.viewport_w;
+        self.viewport_h = data.viewport_h;
+        self.dpr = data.dpr;
+        self.dark_mode = data.dark_mode;
+        self.scroll_y = 0.0;
+        self.suspended = false;
+        self.js = None;
+        self.rasterizer.clear_caches();
+        for (k, img) in data.images {
+            self.rasterizer.insert_image(k, img);
+        }
+        self.rasterizer.invalidate_frame();
     }
 }
 

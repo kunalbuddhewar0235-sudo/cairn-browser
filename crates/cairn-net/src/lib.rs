@@ -634,7 +634,9 @@ fn send_http1(
                 .map_err(|e| format!("tls write body: {e}"))?;
         }
         let _ = tls.flush();
-        let _ = tls.take((max_bytes + 65536) as u64).read_to_end(&mut raw);
+        let _ = tls
+            .take(max_bytes.saturating_add(65536) as u64)
+            .read_to_end(&mut raw);
     } else {
         let mut s = stream;
         s.write_all(req_buf.as_bytes())
@@ -643,7 +645,9 @@ fn send_http1(
             s.write_all(b).map_err(|e| format!("write body: {e}"))?;
         }
         let _ = s.flush();
-        let _ = s.take((max_bytes + 65536) as u64).read_to_end(&mut raw);
+        let _ = s
+            .take(max_bytes.saturating_add(65536) as u64)
+            .read_to_end(&mut raw);
     }
 
     parse_http_response(&raw, max_bytes)
@@ -699,12 +703,12 @@ fn decode_chunked(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        let end = (pos + size).min(input.len());
+        let end = pos.saturating_add(size).min(input.len());
         out.extend_from_slice(&input[pos..end]);
         if out.len() > max_bytes {
             return Err("chunked body exceeded max_bytes".to_string());
         }
-        pos = (end + 2).min(input.len());
+        pos = end.saturating_add(2).min(input.len());
     }
     Ok(out)
 }

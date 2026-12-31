@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.18.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.19.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -74,15 +74,15 @@ mod state;
 #[cfg(target_os = "android")]
 mod android_entry {
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
     use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
-    use cairn_engine::{CairnPageEngine, extract_host};
+    use cairn_engine::{CairnPageEngine, LoadedPageData, extract_host};
     use cairn_gfx::DecodedImage;
     use cairn_search::instant::compute_instant_answer;
     use cairn_search::live::{LiveSearchResult, live_keyword_search_cancellable};
@@ -103,9 +103,7 @@ mod android_entry {
         HomeSection, OmniboxAction, ThemeMode, ToolbarLayout, apply_navigation_safety,
         classify_omnibox,
     };
-    use super::ui::{
-        self, DownloadCardView, HomeSectionData, SafeArea, TabCardView, ToolbarSpec, UiPalette,
-    };
+    use super::ui::{self, DownloadCardView, SafeArea, TabCardView, UiPalette};
 
     const MAX_TABS: usize = 12;
 
@@ -145,6 +143,12 @@ mod android_entry {
             query_id: u64,
             query: String,
             hits: Vec<LiveSearchResult>,
+        },
+        PageLoaded {
+            tab_id: u64,
+            seq: u64,
+            url: String,
+            result: Result<Box<LoadedPageData>, String>,
         },
     }
 
@@ -242,7 +246,7 @@ mod android_entry {
         search_loading: bool,
         last_search_response: Option<SearchResponse>,
         last_search_query: String,
-        adblock: AdBlockEngine,
+        adblock: Arc<RwLock<AdBlockEngine>>,
         bookmarks: BookmarkStore,
         downloads: DownloadManagerState,
         games: GameLibrary,
@@ -413,6 +417,15 @@ mod android_entry {
                 first_tab.engine.rasterizer.font.is_some(),
                 shield_store.is_some()
             );
+            if !engines.engines.iter().any(|e| e.id == engines.default_id) {
+                engines.set_default("cairn");
+            }
+            eprintln!(
+                "[cairn-boot] default_search={} is_cairn={}",
+                engines.active().id,
+                engines.active().is_cairn
+            );
+            let adblock = Arc::new(RwLock::new(adblock));
             let search_state_path = data_dir.as_ref().map(|d| d.join("cairn_search.bin"));
             let search_engine = match search_state_path.as_deref() {
                 Some(p) if p.exists() => CairnEngine::open(p).unwrap_or_else(|e| {
@@ -505,7 +518,11 @@ mod android_entry {
 
         fn save_adblock_if_dirty(&mut self) {
             if let Some(dir) = &self.data_dir
-                && let Some(payload) = self.adblock.take_dirty_cache_payload()
+                && let Some(payload) = self
+                    .adblock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_dirty_cache_payload()
             {
                 let _ = AdBlockEngine::write_cache_atomic(&dir.join("adblock_cache.txt"), &payload);
             }
@@ -671,26 +688,6 @@ mod android_entry {
                     self.render_internal_page(&page);
                 }
                 self.dirty = true;
-            }
-        }
-
-        fn toolbar_spec<'a>(&'a self, url: &'a str, host: &'a str) -> ToolbarSpec<'a> {
-            let idx = self.active_idx();
-            let t = &self.tabs[idx];
-            ToolbarSpec {
-                layout: self.prefs.toolbar_layout.as_str(),
-                tab_count: self.tabs.len(),
-                active_url: url,
-                active_host: host,
-                is_https: url.starts_with("https://"),
-                loading: t.loading,
-                can_back: t.history_idx > 0 || t.saved_search_query.is_some(),
-                can_forward: t.history_idx + 1 < t.history.len(),
-                fullscreen: self.fullscreen,
-                desktop_vp: self.desktop_viewport,
-                gamepad_open: self.gamepad_open,
-                collapsed: self.toolbar_collapsed,
-                zoom_pct: self.prefs.page_zoom_pct,
             }
         }
 
@@ -905,7 +902,10 @@ mod android_entry {
                         .map(|t| t.id)
                         .collect();
                     for id in removed {
-                        self.adblock.clear_tab_stats(id);
+                        self.adblock
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_tab_stats(id);
                     }
                     self.tabs.retain(|t| !t.is_private);
                     if self.tabs.is_empty() {
@@ -939,14 +939,22 @@ mod android_entry {
                     return;
                 }
                 "cairn://adblock-toggle" => {
-                    self.adblock.set_enabled(!self.adblock.enabled);
+                    let mut ab = self.adblock.write().unwrap_or_else(|e| e.into_inner());
+                    let next = !ab.enabled;
+                    ab.set_enabled(next);
+                    drop(ab);
                     self.save_adblock_if_dirty();
                     self.render_internal_page("cairn://shield");
                     return;
                 }
                 "cairn://shield-allow-temp" => {
                     let h = extract_host(&self.tabs[self.active_idx()].url);
-                    if self.adblock.allow_site_temp(&h) {
+                    if self
+                        .adblock
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .allow_site_temp(&h)
+                    {
                         self.status_banner = Some(format!("Temporarily allowed {h}"));
                     }
                     self.render_internal_page("cairn://shield");
@@ -954,7 +962,12 @@ mod android_entry {
                 }
                 "cairn://shield-allow-perm" => {
                     let h = extract_host(&self.tabs[self.active_idx()].url);
-                    if self.adblock.allow_site_perm(&h) {
+                    if self
+                        .adblock
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .allow_site_perm(&h)
+                    {
                         self.save_adblock_if_dirty();
                         self.status_banner = Some(format!("Allowlisted {h}"));
                     }
@@ -963,7 +976,11 @@ mod android_entry {
                 }
                 "cairn://shield-restore" => {
                     let h = extract_host(&self.tabs[self.active_idx()].url);
-                    let _ = self.adblock.restore_site(&h);
+                    let _ = self
+                        .adblock
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .restore_site(&h);
                     self.save_adblock_if_dirty();
                     self.status_banner = Some(format!("Restored protection for {h}"));
                     self.render_internal_page("cairn://shield");
@@ -1058,7 +1075,19 @@ mod android_entry {
                     return;
                 }
                 "cairn://stop" => {
-                    self.active_tab().loading = false;
+                    let idx = self.active_idx();
+                    let cur_url = self.tabs[idx].url.clone();
+                    let (w, h, dark) = (self.width.max(100), self.height.max(100), self.dark_mode);
+                    let err_html = self.render_error_html(&cur_url, "Stopped loading.");
+                    let t = &mut self.tabs[idx];
+                    t.loading = false;
+                    let seq = t.bump_nav_seq();
+                    let res =
+                        t.engine
+                            .load_html(&cur_url, &err_html, w, h, 2.0, dark, false, |_, _| true);
+                    if !t.is_stale_nav(seq) {
+                        t.title = res.title;
+                    }
                     self.hud_dirty = true;
                     self.dirty = true;
                     return;
@@ -1536,7 +1565,10 @@ mod android_entry {
                         game_id: closing.game_id,
                     });
                 }
-                self.adblock.clear_tab_stats(tab_id);
+                self.adblock
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear_tab_stats(tab_id);
                 if self.tabs.len() == 1 {
                     self.tabs[0].go_home();
                     self.render_internal_page(HOME_URL);
@@ -1719,10 +1751,14 @@ mod android_entry {
             } else {
                 (self.width.max(100), self.height.max(100), 2.0 * zoom)
             };
+            let (top_h, bot_h) = self.external_hud_heights(self.height.max(100));
+            let content_h = vh.saturating_sub(top_h + bot_h).max(100);
             let tab_id = self.tabs[idx].id;
             let is_private = self.tabs[idx].is_private;
             let seq = self.tabs[idx].bump_nav_seq();
+            let host = extract_host(&safe_url);
             self.tabs[idx].url = safe_url.clone();
+            self.tabs[idx].title = host;
             self.tabs[idx].loading = true;
             if push_history {
                 let t = &mut self.tabs[idx];
@@ -1730,57 +1766,93 @@ mod android_entry {
                 t.history.push(safe_url.clone());
                 t.history_idx = t.history.len() - 1;
             }
+            let loading_html = render_loading_html(dark, self.safe_area, &safe_url);
+            let _ = self.tabs[idx].engine.load_html(
+                &safe_url,
+                &loading_html,
+                vw,
+                content_h,
+                2.0,
+                dark,
+                false,
+                |_, _| true,
+            );
 
-            let adblock = &mut self.adblock;
-            let allow_fn = |req_url: &str, page_host: &str| -> bool {
-                let h = extract_host(req_url);
-                if req_url.starts_with("cairn://")
-                    || is_internal_host(&h)
-                    || is_internal_host(page_host)
-                {
-                    return true;
-                }
-                if let Some(ref exc) = game_exc
-                    && (page_host.eq_ignore_ascii_case(exc)
-                        || page_host.ends_with(&format!(".{exc}")))
-                {
-                    return true;
-                }
-                let rtype = ResourceType::infer(req_url, "", "", "", req_url == safe_url);
-                !adblock
-                    .check_request(req_url, Some(page_host), rtype, tab_id, is_private)
-                    .blocked
-            };
-
-            let load_res = self.tabs[idx]
-                .engine
-                .load_url(&safe_url, vw, vh, dpr, dark, allow_fn);
-            self.tabs[idx].loading = false;
-            match load_res {
-                Ok(res) => {
-                    if !self.tabs[idx].is_stale_nav(seq) {
-                        self.tabs[idx].title = res.title.clone();
-                        if !is_private {
-                            self.prefs.record_history(&safe_url, &res.title);
-                            self.save_prefs();
+            let adblock_arc = Arc::clone(&self.adblock);
+            let tx = self.bg_tx.clone();
+            let url_c = safe_url.clone();
+            let reject_cookies = self.prefs.reject_cookies;
+            let https_only = self.prefs.https_only;
+            let spawn_res = std::thread::Builder::new()
+                .name("cairn-loader".to_string())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut worker = CairnPageEngine::new(true, reject_cookies, is_private);
+                        worker.network.https_only = https_only;
+                        let allow_fn = |req_url: &str, page_host: &str| -> bool {
+                            let h = extract_host(req_url);
+                            if req_url.starts_with("cairn://")
+                                || is_internal_host(&h)
+                                || is_internal_host(page_host)
+                            {
+                                return true;
+                            }
+                            if let Some(ref exc) = game_exc
+                                && (page_host.eq_ignore_ascii_case(exc)
+                                    || page_host.ends_with(&format!(".{exc}")))
+                            {
+                                return true;
+                            }
+                            let rtype = ResourceType::infer(req_url, "", "", "", req_url == url_c);
+                            let Ok(guard) = adblock_arc.read() else {
+                                return true;
+                            };
+                            !guard
+                                .check_request_readonly(
+                                    req_url,
+                                    Some(page_host),
+                                    rtype,
+                                    tab_id,
+                                    is_private,
+                                )
+                                .blocked
+                        };
+                        worker
+                            .load_url(&url_c, vw, content_h, dpr, dark, allow_fn)
+                            .map(|_| Box::new(worker.into_loaded_page()))
+                    }));
+                    let result = match loaded {
+                        Ok(r) => r,
+                        Err(_) => {
+                            eprintln!("[cairn-panic] website load panic url={url_c}");
+                            Err("Website renderer stopped safely after an internal error."
+                                .to_string())
                         }
-                    }
-                }
-                Err(err) => {
-                    let err_html = self.render_error_html(&safe_url, &err);
-                    let res = self.tabs[idx].engine.load_html(
-                        &safe_url,
-                        &err_html,
-                        self.width.max(100),
-                        self.height.max(100),
-                        2.0,
-                        dark,
-                        false,
-                        |_, _| true,
-                    );
-                    if !self.tabs[idx].is_stale_nav(seq) {
-                        self.tabs[idx].title = res.title;
-                    }
+                    };
+                    let _ = tx.send(BgJobResult::PageLoaded {
+                        tab_id,
+                        seq,
+                        url: url_c,
+                        result,
+                    });
+                });
+            if let Err(e) = spawn_res {
+                let err_html =
+                    self.render_error_html(&safe_url, &format!("Could not start page loader: {e}"));
+                self.tabs[idx].loading = false;
+                let res = self.tabs[idx].engine.load_html(
+                    &safe_url,
+                    &err_html,
+                    self.width.max(100),
+                    content_h,
+                    2.0,
+                    dark,
+                    false,
+                    |_, _| true,
+                );
+                if !self.tabs[idx].is_stale_nav(seq) {
+                    self.tabs[idx].title = res.title;
                 }
             }
             self.hud_dirty = true;
@@ -1800,7 +1872,6 @@ mod android_entry {
             let active_host = extract_host(&active_url);
             let active_tab_id = self.tabs[active_idx].id;
             let is_private = self.tabs[active_idx].is_private;
-            let total_blocked = self.adblock.total_blocked_count();
             let thumb_pairs: Vec<(String, DecodedImage)> = if page == "cairn://tabs" {
                 self.tabs
                     .iter()
@@ -1816,74 +1887,16 @@ mod android_entry {
 
             let p = self.ui_palette();
             let safe = self.safe_area;
-            let spec = self.toolbar_spec(&active_url, &active_host);
-            let top_bar = ui::render_top_hud(&p, &spec);
-            let bottom_dock = ui::render_bottom_dock(&p, &spec);
 
             let mut html = if page == HOME_URL {
-                let quick_games: Vec<(u64, &str, &str)> = self
-                    .games
-                    .games
-                    .iter()
-                    .take(4)
-                    .map(|g| (g.id, g.monogram.as_str(), g.title.as_str()))
-                    .collect();
-                let favs: Vec<(&str, &str, &str)> = self
-                    .prefs
-                    .favorites
-                    .iter()
-                    .map(|f| (f.url.as_str(), f.monogram.as_str(), f.title.as_str()))
-                    .collect();
-                let freq: Vec<(&str, &str, u32)> = self
-                    .prefs
-                    .frequently_visited(4)
-                    .into_iter()
-                    .map(|e| (e.url.as_str(), e.title.as_str(), e.visits))
-                    .collect();
-                let rlist: Vec<(u64, &str, &str)> = self
-                    .prefs
-                    .reading_list
-                    .iter()
-                    .map(|r| (r.id, r.url.as_str(), r.title.as_str()))
-                    .collect();
-                let closed: Vec<(&str, &str)> = self
-                    .prefs
-                    .closed_tabs
-                    .iter()
-                    .map(|c| (c.url.as_str(), c.title.as_str()))
-                    .collect();
-                let secs: Vec<(&str, bool)> = self
-                    .prefs
-                    .home_sections
-                    .iter()
-                    .map(|(s, v)| (s.as_str(), *v))
-                    .collect();
-                let hdata = HomeSectionData {
+                render_home_html(
+                    dark,
                     tab_count,
+                    safe,
                     is_private,
-                    active_engine_name: &self.engines.active().name,
-                    filter_source_count: FILTER_SOURCES.len(),
-                    total_blocked,
-                    game_count: self.games.games.len(),
-                    download_count: self.downloads.items.len(),
-                    bookmark_count: self.bookmarks.list().len(),
-                    quick_games: &quick_games,
-                    favorites: &favs,
-                    frequently_visited: &freq,
-                    reading_list: &rlist,
-                    closed_tabs: &closed,
-                    sections: &secs,
-                };
-                ui::render_home_v15(
-                    &p,
-                    if self.fullscreen {
-                        top_bar.as_str()
-                    } else {
-                        ""
-                    },
-                    &bottom_dock,
+                    &self.games,
+                    &self.engines.active().name,
                     self.status_banner.as_deref(),
-                    &hdata,
                 )
             } else if page == "cairn://tabs" {
                 let cards: Vec<TabCardView<'_>> = self
@@ -2038,16 +2051,18 @@ mod android_entry {
                     .collect();
                 ui::render_permissions_html(&p, &entries, self.status_banner.as_deref())
             } else if page == "cairn://shield" {
-                let stats = self
-                    .adblock
-                    .stats_json_for_site(Some(&active_host), active_tab_id);
+                let (stats_pretty, enabled) = {
+                    let ab = self.adblock.read().unwrap_or_else(|e| e.into_inner());
+                    let stats = ab.stats_json_for_site(Some(&active_host), active_tab_id);
+                    (stats.to_pretty_string(), ab.enabled)
+                };
                 render_shield_html(
                     dark,
                     tab_count,
                     safe,
                     &active_host,
-                    &stats.to_pretty_string(),
-                    self.adblock.enabled,
+                    &stats_pretty,
+                    enabled,
                     FILTER_SOURCES.len(),
                     self.status_banner.as_deref(),
                 )
@@ -2099,6 +2114,7 @@ mod android_entry {
                     safe,
                     is_private,
                     &self.games,
+                    &self.engines.active().name,
                     self.status_banner.as_deref(),
                 )
             };
@@ -2251,91 +2267,76 @@ mod android_entry {
             }
             let safe_top_px = (self.safe_area.top_dp as u32) * 2;
             let safe_bot_px = (self.safe_area.bottom_dp as u32) * 2;
-            if self.fullscreen {
-                let top = (safe_top_px + 96).min(h / 4);
-                let bot = if self.gamepad_open {
-                    safe_bot_px + 132
-                } else if self.perf.enabled {
-                    safe_bot_px + 56
-                } else {
-                    0
-                }
-                .min(h / 4);
-                return (top, bot);
+            let top = if self.fullscreen {
+                safe_top_px + 88
+            } else {
+                safe_top_px + 100
             }
-            if self.toolbar_collapsed {
-                let top = (safe_top_px + 52).min(h / 5);
-                let bot = if self.perf.enabled {
-                    safe_bot_px + 52
-                } else {
-                    0
-                };
-                return (top, bot);
+            .min(h / 4);
+            let bot = if self.fullscreen && self.gamepad_open {
+                safe_bot_px + 128
+            } else if self.perf.enabled {
+                safe_bot_px + 52
+            } else {
+                0
             }
-            let (base_top, base_bot) = match self.prefs.toolbar_layout {
-                ToolbarLayout::Compact => (safe_top_px + 10, safe_bot_px + 104),
-                ToolbarLayout::Top => (safe_top_px + 108, safe_bot_px + 92),
-                ToolbarLayout::Bottom => (safe_top_px + 56, safe_bot_px + 168),
-            };
-            let bot_perf = if self.perf.enabled { 56 } else { 0 };
-            (base_top.min(h / 3), (base_bot + bot_perf).min(h / 3))
+            .min(h / 4);
+            (top, bot)
         }
 
         fn refresh_external_hud(&mut self, w: u32, top_h: u32, bot_h: u32) {
             let dark = self.dark_mode;
-            let idx = self.active_idx();
-            let url = self.tabs[idx].url.clone();
-            let host = extract_host(&url);
+            let tab_count = self.tabs.len();
+            let safe = self.safe_area;
             let (hud_html, pad_html) = {
                 let p = self.ui_palette();
                 let style = ui::reset_style(&p);
-                let spec = self.toolbar_spec(&url, &host);
                 let bar = if self.input_mode != InputMode::None {
                     format!(
-                        r#"<div style="padding-top:{}px;background:{};display:flex;flex-direction:column;">
+                        r#"<div style="padding-top:{}px;background:#0d1f18;display:flex;flex-direction:column;">
                             <div style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 14px;">
-                                <div style="flex-grow:1;color:{};font-size:14px;font-weight:bold;">{}: {}|</div>
-                                <a href="cairn://cancel-input" style="padding:6px 12px;background:{};color:#ffffff;border-radius:10px;font-size:12px;font-weight:bold;">Cancel</a>
+                                <div style="flex-grow:1;color:#ecfdf5;font-size:14px;font-weight:bold;">{}: {}|</div>
+                                <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;font-weight:bold;">Cancel</a>
                             </div>
-                            <div style="height:2px;background:{};"></div>
+                            <div style="height:2px;background:#34d399;"></div>
                         </div>"#,
-                        p.safe.top_dp,
-                        p.surface,
-                        p.fg,
+                        safe.top_dp,
                         self.input_mode.label(),
                         esc_html(&self.omnibox_buf),
-                        p.danger,
-                        p.accent,
                     )
                 } else {
-                    ui::render_top_hud(&p, &spec)
+                    top_nav_html(
+                        dark,
+                        tab_count,
+                        safe,
+                        self.fullscreen,
+                        self.desktop_viewport,
+                        self.gamepad_open,
+                    )
                 };
                 let top_html = format!(
                     r#"<!doctype html><html><head>{style}</head><body>{bar}</body></html>"#
                 );
                 let bot_html = if bot_h > 0 {
-                    let mut bot_body = if self.fullscreen && self.gamepad_open {
-                        format!(
-                            r#"<div style="display:flex;flex-direction:row;gap:8px;padding-top:8px;padding-right:10px;padding-bottom:{}px;padding-left:10px;background:#0a0b0d;">
-                                <a href="cairn://vkey/left" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">&lt;</a>
-                                <a href="cairn://vkey/up" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">^</a>
-                                <a href="cairn://vkey/down" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">v</a>
-                                <a href="cairn://vkey/right" style="flex-grow:1;display:flex;flex-direction:row;justify-content:center;padding:10px;background:#1a1e26;color:#f4f5f7;border-radius:8px;text-decoration:none;font-weight:700;">&gt;</a>
-                                <a href="cairn://vkey/space" style="padding:10px 14px;background:#34d399;color:#07110d;border-radius:8px;text-decoration:none;font-weight:700;">Jump</a>
-                                <a href="cairn://vkey/enter" style="padding:10px 14px;background:#38bdf8;color:#07110d;border-radius:8px;text-decoration:none;font-weight:700;">OK</a>
+                    let mut bot_body = String::new();
+                    if self.fullscreen && self.gamepad_open {
+                        bot_body.push_str(&format!(
+                            r#"<div style="display:flex;flex-direction:row;gap:8px;padding-top:8px;padding-right:10px;padding-bottom:{}px;padding-left:10px;background:#090b0f;">
+                                <a href="cairn://vkey/left" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&lt;</a>
+                                <a href="cairn://vkey/up" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">^</a>
+                                <a href="cairn://vkey/down" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">v</a>
+                                <a href="cairn://vkey/right" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&gt;</a>
+                                <a href="cairn://vkey/space" style="padding:10px 14px;background:#34d399;color:#000000;border-radius:8px;font-weight:bold;">Jump</a>
+                                <a href="cairn://vkey/enter" style="padding:10px 14px;background:#1e40af;color:#ffffff;border-radius:8px;font-weight:bold;">OK</a>
                             </div>"#,
-                            p.safe.bottom_dp.max(8)
-                        )
-                    } else if !self.fullscreen {
-                        ui::render_bottom_dock(&p, &spec)
-                    } else {
-                        String::new()
-                    };
+                            safe.bottom_dp.max(8)
+                        ));
+                    }
                     if self.perf.enabled {
                         let snap = self.perf.snapshot();
                         bot_body.push_str(&format!(
-                            r#"<div style="padding:4px 12px;background:{};color:{};font-size:11px;font-weight:bold;">PERF • {:.1} FPS • {:.2} ms • drop {} • {}</div>"#,
-                            p.surface, p.accent, snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
+                            r#"<div style="padding:4px 10px;background:#061a14;color:#34d399;font-size:11px;">PERF | {:.1} FPS | {:.2} ms | drop {} | {}</div>"#,
+                            snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
                         ));
                     }
                     Some(format!(
@@ -2594,6 +2595,54 @@ mod android_entry {
                             let page = self.last_internal_page.clone();
                             self.render_internal_page(&page);
                         }
+                    }
+                    BgJobResult::PageLoaded {
+                        tab_id,
+                        seq,
+                        url,
+                        result,
+                    } => {
+                        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                            continue;
+                        };
+                        if self.tabs[idx].is_stale_nav(seq) {
+                            continue;
+                        }
+                        self.tabs[idx].loading = false;
+                        match result {
+                            Ok(data) => {
+                                let final_url = data.url.clone();
+                                let title = data.title.clone();
+                                let is_private = self.tabs[idx].is_private;
+                                self.tabs[idx].url = final_url.clone();
+                                self.tabs[idx].title = title.clone();
+                                self.tabs[idx].engine.apply_loaded_page(*data);
+                                if !is_private {
+                                    self.prefs.record_history(&final_url, &title);
+                                    self.save_prefs();
+                                }
+                            }
+                            Err(err) => {
+                                let err_html = self.render_error_html(&url, &err);
+                                let (w, h, dark) =
+                                    (self.width.max(100), self.height.max(100), self.dark_mode);
+                                let res = self.tabs[idx].engine.load_html(
+                                    &url,
+                                    &err_html,
+                                    w,
+                                    h,
+                                    2.0,
+                                    dark,
+                                    false,
+                                    |_, _| true,
+                                );
+                                if !self.tabs[idx].is_stale_nav(seq) {
+                                    self.tabs[idx].title = res.title;
+                                }
+                            }
+                        }
+                        self.hud_dirty = true;
+                        self.dirty = true;
                     }
                 }
             }
@@ -2887,12 +2936,38 @@ mod android_entry {
         }
     }
 
+    fn render_loading_html(dark: bool, safe: SafeArea, url: &str) -> String {
+        let (bg, card, fg, accent) = palette(dark);
+        let pt = safe.top_dp.saturating_add(24);
+        let host = extract_host(url);
+        format!(
+            r#"<!doctype html><html><head><title>Loading {}</title>
+            <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
+            </head>
+            <body style="margin:0;padding-top:{pt}px;padding-right:24px;padding-bottom:24px;padding-left:24px;background:{bg};color:{fg};">
+            <h1 style="color:{accent};margin:0 0 12px 0;">Loading...</h1>
+            <div style="padding:14px;background:{card};border-radius:12px;display:flex;flex-direction:column;gap:8px;">
+                <div style="font-size:15px;font-weight:bold;color:{fg};">{}</div>
+                <div style="font-size:12px;color:#94a3b8;">{}</div>
+            </div>
+            <div style="display:flex;flex-direction:row;gap:10px;margin-top:16px;">
+                <a href="cairn://stop" style="padding:12px 16px;background:{card};color:#f87171;border-radius:10px;font-weight:bold;">Stop</a>
+                <a href="cairn://home" style="padding:12px 16px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">Home</a>
+            </div>
+            </body></html>"#,
+            esc_html(&host),
+            esc_html(&host),
+            esc_html(url)
+        )
+    }
+
     fn render_home_html(
         dark: bool,
         tab_count: usize,
         safe: SafeArea,
         is_private: bool,
         lib: &GameLibrary,
+        active_engine_name: &str,
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
@@ -2918,7 +2993,7 @@ mod android_entry {
                     <h1 style="flex-grow:1;color:{accent};margin:0;">Cairn{mode_badge}</h1>
                     <a href="cairn://toggle-theme" style="padding:8px 12px;background:{card};color:{fg};border-radius:8px;">Theme</a>
                 </div>
-                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} {BROWSER_VERSION} • Cairn Search v0.7.0 • {} ad/tracker lists</div>
+                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} {BROWSER_VERSION} • Search: {} • {} ad/tracker lists</div>
                 <a href="cairn://omnibox" style="padding:16px;background:{card};border-radius:12px;color:{fg};">Tap to search or enter website URL...</a>
                 <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
                     <a href="cairn://games" style="padding:14px;background:{accent};color:#000000;border-radius:12px;font-weight:bold;">Gaming Hub ({})</a>
@@ -2933,8 +3008,10 @@ mod android_entry {
                 <div style="display:flex;flex-direction:row;gap:8px;">
                     <a href="cairn://toggle-perf" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Perf HUD</a>
                     <a href="cairn://compat" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Diagnostics</a>
+                    <a href="cairn://settings" style="flex-grow:1;padding:10px;background:{card};color:{fg};border-radius:8px;">Settings</a>
                 </div>
             </div>{dock}</body></html>"#,
+            esc_html(active_engine_name),
             FILTER_SOURCES.len(),
             lib.games.len()
         )

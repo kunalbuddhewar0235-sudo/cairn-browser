@@ -1,6 +1,6 @@
-# Cairn Browser v0.18.0
+# Cairn Browser v0.19.0
 
-Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack, integrated asynchronous Cairn Search with click learning, and a Safari-inspired pure-Rust dark/light UI (`crates/cairn-android/src/ui.rs`). It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
+Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack, integrated asynchronous Cairn Search as the default search engine, a clean v0.13.0-style pure-Rust OLED dark/light UI, and an 8 MiB stack, panic-isolated background page loader. It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
 
 ## Build and run
 
@@ -31,9 +31,10 @@ The GitHub Actions workflow in `.github/workflows/android.yml` installs the Andr
 
 ## Architecture
 
-- Custom Rust DOM/CSS/layout engine with DPR-scaled display lists, anti-aliased rounded borders, and safe-area edge-to-edge insets.
-- Safari-inspired pure-Rust OLED dark/light UI with Compact/Bottom/Top toolbars, Tab Grid/List overview, modular Start Page, customizable Page Menu, and Web Gaming Hub (`ui.rs`).
-- Integrated asynchronous Cairn Search (`cairn-search` with query-keyed live result caching, instant answers, spell suggestions, related queries, and WAL-persisted click learning).
+- Custom Rust DOM/CSS/layout engine with UTF-8-safe HTML5/CSS parsing, image OOM limits, DPR-scaled display lists, anti-aliased rounded borders, and safe-area edge-to-edge insets.
+- Background 8 MiB stack website loader (`cairn-loader`) with `catch_unwind` isolation around both page loading and Boa JS evaluation to prevent Android main-thread stack overflows and ANRs.
+- Clean v0.13.0-style pure-Rust OLED dark/light UI (`crates/cairn-android/src/lib.rs`) with compact top nav, bottom thumb dock, quick tiles, and 1-tap access to Settings, Security Center, Search Engines, Tabs, Downloads, and Gaming Hub.
+- Integrated asynchronous Cairn Search as default (`cairn-search` with query-keyed live result caching, instant answers, spell suggestions, related queries, and WAL-persisted click learning).
 - Boa-based JavaScript runtime (lazily skipped on scriptless internal pages).
 - rustls TLS with strict certificate validation, origin-partitioned cache, CORS preflight, and CSP enforcement.
 - Naga/wgpu Vulkan rendering.

@@ -182,7 +182,15 @@ pub struct DecodedImage {
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("image format: {e}"))?;
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("image decode: {e}"))?;
     let rgba = img.to_rgba8();
     Ok(DecodedImage {
         width: rgba.width(),
@@ -345,7 +353,11 @@ impl Rasterizer {
     ) -> &[u8] {
         let w = width.max(1);
         let h = height.max(1);
-        let scroll_i = scroll_y.round().max(0.0) as i32;
+        let scroll_i = if scroll_y.is_finite() {
+            scroll_y.round().clamp(0.0, (i32::MAX / 2) as f32) as i32
+        } else {
+            0
+        };
         let need_alloc = self
             .frame_pixmap
             .as_ref()
@@ -362,7 +374,7 @@ impl Rasterizer {
             && same_bg
             && let Some(prev_y) = self.last_scroll_y
         {
-            let delta = scroll_i - prev_y;
+            let delta = scroll_i.saturating_sub(prev_y);
             if delta == 0 {
                 return self.frame_pixmap.as_ref().expect("frame_pixmap set").data();
             }
@@ -648,6 +660,10 @@ impl Rasterizer {
             let col_start = (-gx).max(0) as usize;
             let col_end = (pw - gx).min(mw as i32).max(0) as usize;
 
+            if bitmap.len() < mw.saturating_mul(mh) {
+                cursor_x += metrics.advance_width;
+                continue;
+            }
             for row in row_start..row_end {
                 let sy = gy + row as i32;
                 if let Some((_, cy0, _, cy1)) = cr_bounds
@@ -671,6 +687,9 @@ impl Rasterizer {
                     let a = div255(cov * ca) as u32;
                     let inv = 255 - a;
                     let idx = (px_row_base + sx as usize) * 4;
+                    if idx + 3 >= data.len() {
+                        continue;
+                    }
                     data[idx] = div255(cr_r * a + data[idx] as u32 * inv);
                     data[idx + 1] = div255(cr_g * a + data[idx + 1] as u32 * inv);
                     data[idx + 2] = div255(cr_b * a + data[idx + 2] as u32 * inv);
@@ -814,6 +833,13 @@ fn stroke_rounded_rect(
 }
 
 fn blit_image(pix: &mut PixmapMut<'_>, rect: Rect, img: &DecodedImage) {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return;
+    }
     let pw = pix.width() as i32;
     let ph = pix.height() as i32;
     let dst = pix.data_mut();
@@ -821,32 +847,38 @@ fn blit_image(pix: &mut PixmapMut<'_>, rect: Rect, img: &DecodedImage) {
     let oy = rect.y.floor() as i32;
     let dx0 = ox.max(0);
     let dy0 = oy.max(0);
-    let skip_x = (dx0 - ox) as usize;
-    let skip_y = (dy0 - oy) as usize;
-    let target_w = rect.width.max(1.0) as i32;
-    let target_h = rect.height.max(1.0) as i32;
-    let dw = (target_w - skip_x as i32).min(pw - dx0);
-    let dh = (target_h - skip_y as i32).min(ph - dy0);
+    let skip_x = dx0.saturating_sub(ox) as usize;
+    let skip_y = dy0.saturating_sub(oy) as usize;
+    let target_w = rect.width.clamp(1.0, 8192.0) as i32;
+    let target_h = rect.height.clamp(1.0, 8192.0) as i32;
+    let dw = (target_w.saturating_sub(skip_x as i32)).min(pw.saturating_sub(dx0));
+    let dh = (target_h.saturating_sub(skip_y as i32)).min(ph.saturating_sub(dy0));
     if dw <= 0 || dh <= 0 || img.width == 0 || img.height == 0 {
         return;
     }
     let iw = img.width as usize;
     let ih = img.height as usize;
+    if img.rgba.len() < iw.saturating_mul(ih).saturating_mul(4) {
+        return;
+    }
     let x_step_fp = (((img.width as u64) << 16) / target_w as u64) as usize;
     let y_step_fp = (((img.height as u64) << 16) / target_h as u64) as usize;
-    let start_sx_fp = skip_x * x_step_fp;
-    let mut sy_fp = skip_y * y_step_fp;
+    let start_sx_fp = skip_x.saturating_mul(x_step_fp);
+    let mut sy_fp = skip_y.saturating_mul(y_step_fp);
     for y in 0..dh {
         let sy = (sy_fp >> 16).min(ih - 1);
-        sy_fp += y_step_fp;
+        sy_fp = sy_fp.saturating_add(y_step_fp);
         let src_row = sy * iw;
         let dst_row = ((dy0 + y) * pw + dx0) as usize;
         let mut sx_fp = start_sx_fp;
         for x in 0..dw {
             let sx = (sx_fp >> 16).min(iw - 1);
-            sx_fp += x_step_fp;
+            sx_fp = sx_fp.saturating_add(x_step_fp);
             let s_idx = (src_row + sx) * 4;
             let d_idx = (dst_row + x as usize) * 4;
+            if s_idx + 3 >= img.rgba.len() || d_idx + 3 >= dst.len() {
+                continue;
+            }
             let a = img.rgba[s_idx + 3] as u32;
             if a == 255 {
                 dst[d_idx] = img.rgba[s_idx];
@@ -876,8 +908,10 @@ pub struct Canvas2D {
 
 impl Canvas2D {
     pub fn new(width: u32, height: u32) -> Self {
+        let cw = width.clamp(1, 4096);
+        let ch = height.clamp(1, 4096);
         Self {
-            pix: Pixmap::new(width.max(1), height.max(1)).expect("canvas pixmap"),
+            pix: Pixmap::new(cw, ch).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap")),
             fill_color: Color::BLACK,
             stroke_color: Color::BLACK,
             line_width: 1.0,
