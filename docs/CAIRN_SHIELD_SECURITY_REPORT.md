@@ -96,6 +96,7 @@ The CI workflow also produced a separate development APK from the source commit 
 - **PASS** — `zipalign -c -P 16 4` passed; the packaged shared object is ELF64 AArch64 and all `PT_LOAD` segments have `0x4000` alignment. The APK contains no DEX.
 - **PASS** — The APK declares only `INTERNET` and `ACCESS_NETWORK_STATE`; the workflow verified the package/version/permission set and recorded the exact source commit and run ID in `BUILD-METADATA.txt`.
 - **PARTIAL** — A targeted scan of all eight APK entries found no PEM private-key, GitHub-token, AWS-key, Slack-token, or Stripe-key patterns. This is not a comprehensive secret-scanning analysis.
+- **PASS** — Security-fix workflow run [52957715370](https://github.com/kunalbuddhewar0235-sudo/cairn-browser/actions/runs/52957715370) rebuilt source commit `6b4f139fbc670b105cdeb37de70fd10e60606075`, produced a 17,281,628-byte ARM64 APK, and verified its checksum: `f349b7b830a75c64f2b63164464b8864dce80a7dee3cb008c29086049ea22e61`.
 
 ## 10. Production limitations
 
