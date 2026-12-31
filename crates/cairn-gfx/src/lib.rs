@@ -198,7 +198,10 @@ pub fn load_shared_system_font() -> Option<Arc<Font>> {
             ];
             for p in candidates {
                 if let Ok(bytes) = std::fs::read(Path::new(p))
-                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+                    && let Ok(Ok(font)) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            Font::from_bytes(bytes, FontSettings::default())
+                        }))
                 {
                     return Some(Arc::new(font));
                 }

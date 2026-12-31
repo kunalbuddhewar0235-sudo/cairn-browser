@@ -91,9 +91,9 @@ The Cairn Shield master prompt notes *"Prefer an actively maintained, security-p
 | WebGPU security validation & DoS caps | PASS | Budget, WGSL size, workgroup, vertex, overflow tests (`cairn-gfx`) |
 | Memory zeroization & crash-safe atomic writes | PARTIAL | `Zeroizing` + `.tmp`+`fsync`+`rename`; OS physical RAM wipe not guaranteed |
 | Dependency security audit (`cargo audit` / `cargo deny`) | NOT VERIFIED | Tools absent & `crates.io` HTTP 403 in VM; manual SBOM generated |
-| Automated unit/integration tests | PASS | **83/83** workspace, **10/10** `gpu-vulkan`, **4/4** `graphics_media_v12` |
+| Automated unit/integration tests | PASS | **84/84** workspace (incl. `blitter_tests`), **10/10** `gpu-vulkan`, **4/4** `graphics_media_v12` |
 | Android physical-device testing (Nothing Phone 3a, etc.) | NOT VERIFIED | `NO_KVM`, `adb devices` empty in VM |
-| Release artifact inspected (`v0.16.0` APK) | PASS | `19,874,396` B (`SHA-256 c61512d3…80ac`), 8 entries, zero `classes.dex`, 16 KB `PT_LOAD` (`0x4000`), `zipalign` OK, v2+v3 signed (ephemeral RSA-3072 debug key) |
+| Release artifact inspected (`v0.16.1` APK) | PASS | `19,874,396` B (`SHA-256 f051cddd…51fc`), 8 entries, zero `classes.dex`, 16 KB `PT_LOAD` (`0x4000`), `DATA_OFF=16384`, `zipalign` OK, v2+v3 signed (ephemeral RSA-3072 debug key) |
 | Rollback & upgrade procedure documented | PASS | Branch `feat/cairn-v10-upgrade` (`7d2074e`) preserved intact as prior baseline |
 | Unresolved vulnerabilities / limits documented | PASS | Clearly listed in Sections 1–3 & 6 |
 

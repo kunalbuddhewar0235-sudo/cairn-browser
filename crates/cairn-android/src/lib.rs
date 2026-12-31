@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.1.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -18,6 +18,24 @@ pub fn android_backend_info() -> String {
         vulkan_backend_status(),
         user_agent(true),
     )
+}
+
+/// Convert a row of RGBA8888 pixels into packed little-endian RGB565 pixels.
+/// Used safely when an Android `ANativeWindow` surface ignores `R8G8B8A8_UNORM`
+/// and supplies `R5G6B5_UNORM` (2 bytes/pixel), preventing buffer-overflow SIGSEGVs.
+pub fn rgba_to_rgb565_row(src_rgba: &[u8], dst_rgb565: &mut [u8], pixel_count: usize) {
+    let n = pixel_count
+        .min(src_rgba.len() / 4)
+        .min(dst_rgb565.len() / 2);
+    for i in 0..n {
+        let r = src_rgba[i * 4] as u16;
+        let g = src_rgba[i * 4 + 1] as u16;
+        let b = src_rgba[i * 4 + 2] as u16;
+        let packed = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+        let le = packed.to_le_bytes();
+        dst_rgb565[i * 2] = le[0];
+        dst_rgb565[i * 2 + 1] = le[1];
+    }
 }
 
 pub mod ui;
@@ -62,9 +80,10 @@ mod android_entry {
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
     use cairn_engine::{CairnPageEngine, extract_host};
-    use cairn_gfx::{DecodedImage, vulkan_backend_status};
+    use cairn_gfx::DecodedImage;
     use cairn_search::instant::compute_instant_answer;
     use cairn_shield::{EncryptedStore, KeyDomain, PermissionStore, inspect_phishing_risk};
+    use ndk::hardware_buffer_format::HardwareBufferFormat;
     use ndk::native_window::NativeWindow;
 
     use super::adblock::{AdBlockEngine, FILTER_SOURCES, ResourceType, is_internal_host};
@@ -231,6 +250,10 @@ mod android_entry {
 
     impl NativeBrowserApp {
         fn new(data_dir: Option<PathBuf>) -> Self {
+            eprintln!(
+                "[cairn-boot] NativeBrowserApp::new data_dir_present={}",
+                data_dir.is_some()
+            );
             let mut adblock = AdBlockEngine::new();
             let mut games = GameLibrary::with_defaults();
             let mut bookmarks = BookmarkStore::new();
@@ -312,7 +335,7 @@ mod android_entry {
             }
             let dark_mode = prefs.theme_mode.resolve_dark(true);
             let (bg_tx, bg_rx) = mpsc::channel();
-            let perf = PerfMonitor::new(16.67, format!("probe: {}", vulkan_backend_status()));
+            let perf = PerfMonitor::new(16.67, "gfx: tiny-skia (Vulkan deferred)".to_string());
             let mut app = Self {
                 tabs: vec![TabEntry::new(1, HOME_URL, "Cairn Home", false)],
                 next_tab_id: 2,
@@ -361,7 +384,9 @@ mod android_entry {
                 drag_accum: 0.0,
                 last_frame: Instant::now(),
             };
+            eprintln!("[cairn-boot] rendering initial HOME_URL");
             app.navigate_active(HOME_URL, false);
+            eprintln!("[cairn-boot] NativeBrowserApp::new complete");
             app
         }
 
@@ -2079,11 +2104,15 @@ mod android_entry {
             if !self.dirty {
                 return;
             }
-            let Some((w, h)) = self
-                .window
-                .as_ref()
-                .map(|win| (win.width().max(1) as u32, win.height().max(1) as u32))
-            else {
+            let Some((w, h)) = self.window.as_ref().and_then(|win| {
+                let ww = win.width();
+                let hh = win.height();
+                if ww > 0 && hh > 0 {
+                    Some((ww as u32, hh as u32))
+                } else {
+                    None
+                }
+            }) else {
                 return;
             };
             let t0 = Instant::now();
@@ -2364,13 +2393,35 @@ mod android_entry {
 
     /// Blit software-rasterized RGBA8888 pixels straight into `ANativeWindow` memory.
     ///
+    /// Prevents Android `RGB_565` 2x buffer-overflow `SIGSEGV` crashes by checking
+    /// `guard.format()` explicitly (handling `R8G8B8A8_UNORM`, `R8G8B8X8_UNORM`, and
+    /// `R5G6B5_UNORM`, rejecting unknown formats cleanly) and rejecting non-positive
+    /// dimensions before calling `win.lock(None)` (`ndk 0.9.0` unwraps `try_from` on them).
+    ///
     /// # Safety
-    /// Calls `ANativeWindow` buffer lock/unlock strictly scoped to the returned guard and writes
-    /// only within `stride * height * 4` bytes after validating format, pointers, and row bounds.
+    /// Calls `ANativeWindow` buffer lock/unlock strictly scoped to `guard` and writes only
+    /// inside `stride * height * bpp` bytes verified against the exact buffer format.
     fn blit_rgba_to_native_window(win: &NativeWindow, rgba: &[u8], src_w: u32, src_h: u32) -> bool {
+        if win.width() <= 0 || win.height() <= 0 || src_w == 0 || src_h == 0 {
+            return false;
+        }
         let Ok(mut guard) = win.lock(None) else {
             return false;
         };
+        let fmt = guard.format();
+        let Some(bpp) = fmt.bytes_per_pixel() else {
+            eprintln!("[cairn-boot] unsupported ANativeWindow format: {fmt:?}");
+            return false;
+        };
+        if !matches!(
+            fmt,
+            HardwareBufferFormat::R8G8B8A8_UNORM
+                | HardwareBufferFormat::R8G8B8X8_UNORM
+                | HardwareBufferFormat::R5G6B5_UNORM
+        ) {
+            eprintln!("[cairn-boot] refusing unsupported ANativeWindow format: {fmt:?}");
+            return false;
+        }
         let ptr = guard.bits() as *mut u8;
         if ptr.is_null() {
             return false;
@@ -2378,21 +2429,44 @@ mod android_entry {
         let dst_w = guard.width();
         let dst_h = guard.height();
         let stride = guard.stride().max(dst_w);
+        if dst_w == 0 || dst_h == 0 || stride == 0 {
+            return false;
+        }
+        let Some(dst_total_bytes) = stride.checked_mul(dst_h).and_then(|px| px.checked_mul(bpp))
+        else {
+            return false;
+        };
         let copy_w = dst_w.min(src_w as usize);
         let copy_h = dst_h.min(src_h as usize);
-        let row_bytes = copy_w * 4;
-        // SAFETY: `guard` holds the exclusive lock on `ANativeWindow`'s backing memory for
-        // `stride * dst_h` RGBA8888 pixels; every write stays inside `0..(y * stride + copy_w) * 4`.
+        let src_stride = (src_w as usize).saturating_mul(4);
+        // SAFETY: `guard` exclusively locks `dst_total_bytes` bytes for `stride * dst_h * bpp`
+        // pixels in verified format `fmt`; every row write checks `dst_off + dst_row_bytes <= dst_total_bytes`.
         unsafe {
-            for y in 0..copy_h {
-                let src_off = y * (src_w as usize) * 4;
-                let dst_off = y * stride * 4;
-                if src_off + row_bytes <= rgba.len() {
-                    std::ptr::copy_nonoverlapping(
-                        rgba.as_ptr().add(src_off),
-                        ptr.add(dst_off),
-                        row_bytes,
-                    );
+            let dst_slice = std::slice::from_raw_parts_mut(ptr, dst_total_bytes);
+            if bpp == 4 {
+                let row_bytes = copy_w * 4;
+                for y in 0..copy_h {
+                    let src_off = y * src_stride;
+                    let dst_off = y * stride * 4;
+                    if src_off + row_bytes <= rgba.len() && dst_off + row_bytes <= dst_slice.len() {
+                        dst_slice[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+                    }
+                }
+            } else {
+                let dst_row_bytes = copy_w * 2;
+                for y in 0..copy_h {
+                    let src_off = y * src_stride;
+                    let dst_off = y * stride * 2;
+                    if src_off + copy_w * 4 <= rgba.len()
+                        && dst_off + dst_row_bytes <= dst_slice.len()
+                    {
+                        super::rgba_to_rgb565_row(
+                            &rgba[src_off..src_off + copy_w * 4],
+                            &mut dst_slice[dst_off..dst_off + dst_row_bytes],
+                            copy_w,
+                        );
+                    }
                 }
             }
         }
@@ -3007,14 +3081,33 @@ mod android_entry {
 
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
+        std::panic::set_hook(Box::new(|info| {
+            eprintln!("[cairn-panic] {info}");
+        }));
+        eprintln!("[cairn-boot] android_main entered");
         let data_dir = app.internal_data_path();
-        let mut browser = NativeBrowserApp::new(data_dir);
+        let mut browser = Box::new(NativeBrowserApp::new(data_dir));
+        let mut logged_first_draw = false;
         let mut running = true;
 
         while running {
             app.poll_events(Some(Duration::from_millis(8)), |event| match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     browser.window = app.native_window();
+                    if let Some(ref win) = browser.window {
+                        let req = win.set_buffers_geometry(
+                            0,
+                            0,
+                            Some(HardwareBufferFormat::R8G8B8A8_UNORM),
+                        );
+                        eprintln!(
+                            "[cairn-boot] InitWindow w={} h={} fmt={:?} set_rgba={:?}",
+                            win.width(),
+                            win.height(),
+                            win.format(),
+                            req
+                        );
+                    }
                     browser.dirty = true;
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
@@ -3189,8 +3282,41 @@ mod android_entry {
 
             browser.poll_bg_jobs();
             if browser.dirty && browser.last_frame.elapsed() >= Duration::from_millis(8) {
+                if !logged_first_draw {
+                    eprintln!("[cairn-boot] first draw_frame start");
+                }
                 browser.draw_frame();
+                if !logged_first_draw && !browser.dirty {
+                    eprintln!("[cairn-boot] first draw_frame ok");
+                    logged_first_draw = true;
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod blitter_tests {
+    use super::rgba_to_rgb565_row;
+
+    #[test]
+    fn converts_rgba_to_rgb565_without_overflow() {
+        let rgba = [
+            255, 0, 0, 255, // pure red -> 0xF800
+            0, 255, 0, 255, // pure green -> 0x07E0
+            0, 0, 255, 255, // pure blue -> 0x001F
+            255, 255, 255, 255, // white -> 0xFFFF
+        ];
+        let mut out = [0u8; 8];
+        rgba_to_rgb565_row(&rgba, &mut out, 4);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0xF800);
+        assert_eq!(u16::from_le_bytes([out[2], out[3]]), 0x07E0);
+        assert_eq!(u16::from_le_bytes([out[4], out[5]]), 0x001F);
+        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 0xFFFF);
+
+        // Short destination buffer must not panic or overflow.
+        let mut short = [0u8; 2];
+        rgba_to_rgb565_row(&rgba, &mut short, 4);
+        assert_eq!(u16::from_le_bytes(short), 0xF800);
     }
 }
