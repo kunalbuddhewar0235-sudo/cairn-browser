@@ -277,7 +277,14 @@ fn wpt_graphics_media_and_honest_compat_guarantees() {
     let parsed = parse_html(r#"<div style="width:120px;height:60px;background:#34d399;">Hi</div>"#);
     let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 240.0, 120.0, true);
     let mut rast = Rasterizer::new();
-    let tree = compute_layout(&parsed.dom, &styles, 240.0, 120.0, 1.0, rast.font.as_ref());
+    let tree = compute_layout(
+        &parsed.dom,
+        &styles,
+        240.0,
+        120.0,
+        1.0,
+        rast.font.as_deref(),
+    );
     let dl = build_display_list(&tree, 0.0);
     let rgba = rast.render(&dl, 240, 120, Color::BLACK);
     let ppm = encode_ppm(&rgba, 240, 120);

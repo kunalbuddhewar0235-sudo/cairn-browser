@@ -1022,7 +1022,7 @@ globalThis.navigator.requestMediaKeySystemAccess = function(keySystem, _configs)
 };
 "#;
 
-pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
+fn register_gl_hosts(ctx: &mut Context) -> JsResult<()> {
     let reg = |ctx: &mut Context,
                n: &str,
                f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
@@ -1069,6 +1069,18 @@ pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__cairn_gl_draw_elements", host_gl_draw_elements, 4)?;
     reg(ctx, "__cairn_gl_param_str", host_gl_param_str, 2)?;
     reg(ctx, "__cairn_gl_read_pixels", host_gl_read_pixels, 5)?;
+    Ok(())
+}
+
+fn register_gpu_hosts(ctx: &mut Context) -> JsResult<()> {
+    let reg = |ctx: &mut Context,
+               n: &str,
+               f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+               l: usize|
+     -> JsResult<()> {
+        ctx.register_global_builtin_callable(js_string!(n), l, NativeFunction::from_fn_ptr(f))?;
+        Ok(())
+    };
     reg(ctx, "__cairn_gpu_probe", host_gpu_probe, 1)?;
     reg(ctx, "__cairn_gpu_create_device", host_gpu_create_device, 1)?;
     reg(ctx, "__cairn_gpu_buf_create", host_gpu_buf_create, 2)?;
@@ -1085,8 +1097,71 @@ pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__cairn_gpu_bind_canvas", host_gpu_bind_canvas, 3)?;
     reg(ctx, "__cairn_gpu_dispatch", host_gpu_dispatch, 6)?;
     reg(ctx, "__cairn_gpu_render_pass", host_gpu_render_pass, 8)?;
+    Ok(())
+}
+
+fn host_ensure_webgl(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    register_gl_hosts(ctx)?;
     ctx.eval(Source::from_bytes(WEBGL_JS))?;
+    Ok(JsValue::undefined())
+}
+
+fn host_ensure_webgpu(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    register_gpu_hosts(ctx)?;
     ctx.eval(Source::from_bytes(WEBGPU_JS))?;
+    Ok(JsValue::undefined())
+}
+
+fn host_ensure_eme(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     ctx.eval(Source::from_bytes(EME_JS))?;
+    Ok(JsValue::undefined())
+}
+
+const LAZY_SHIM_JS: &str = r#"
+(function(g) {
+  g.__cairn_make_webgl = function(id, isGl2) {
+    __cairn_ensure_webgl();
+    return g.__cairn_make_webgl(id, isGl2);
+  };
+  g.__cairn_make_webgpu_ctx = function(id) {
+    __cairn_ensure_webgpu();
+    return g.__cairn_make_webgpu_ctx(id);
+  };
+  Object.defineProperty(g.navigator, 'gpu', {
+    configurable: true, enumerable: true,
+    get() {
+      delete g.navigator.gpu;
+      __cairn_ensure_webgpu();
+      return g.navigator.gpu;
+    },
+  });
+  Object.defineProperty(g.navigator, 'requestMediaKeySystemAccess', {
+    configurable: true, enumerable: true,
+    get() {
+      delete g.navigator.requestMediaKeySystemAccess;
+      __cairn_ensure_eme();
+      return g.navigator.requestMediaKeySystemAccess;
+    },
+  });
+})(globalThis);
+"#;
+
+pub fn install_webgl_and_gpu(ctx: &mut Context) -> JsResult<()> {
+    ctx.register_global_builtin_callable(
+        js_string!("__cairn_ensure_webgl"),
+        0,
+        NativeFunction::from_fn_ptr(host_ensure_webgl),
+    )?;
+    ctx.register_global_builtin_callable(
+        js_string!("__cairn_ensure_webgpu"),
+        0,
+        NativeFunction::from_fn_ptr(host_ensure_webgpu),
+    )?;
+    ctx.register_global_builtin_callable(
+        js_string!("__cairn_ensure_eme"),
+        0,
+        NativeFunction::from_fn_ptr(host_ensure_eme),
+    )?;
+    ctx.eval(Source::from_bytes(LAZY_SHIM_JS))?;
     Ok(())
 }

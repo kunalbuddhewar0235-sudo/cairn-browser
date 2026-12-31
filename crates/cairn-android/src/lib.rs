@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.12.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.14.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`

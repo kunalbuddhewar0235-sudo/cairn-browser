@@ -422,7 +422,7 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cairn-android"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "android-activity",
  "cairn-compat",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-browser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cairn-compat",
  "cairn-css",
@@ -453,22 +453,22 @@ dependencies = [
 
 [[package]]
 name = "cairn-compat"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "cairn-css"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cairn-dom",
 ]
 
 [[package]]
 name = "cairn-dom"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "cairn-engine"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cairn-compat",
  "cairn-css",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-gfx"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cairn-css",
  "cairn-dom",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-js"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "boa_engine",
  "cairn-css",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-layout"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cairn-css",
  "cairn-dom",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-media"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aes",
  "ctr",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-net"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "brotli-decompressor",
  "cairn-search",

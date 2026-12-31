@@ -8,7 +8,7 @@
 use cairn_compat::{CompatCategory, SiteDiagnosticLog, user_agent};
 use cairn_css::{Color, StyleMap, Stylesheet, compute_styles, parse_stylesheet};
 use cairn_dom::{DomDocument, parse_html};
-use cairn_gfx::{DisplayList, Rasterizer, build_display_list, decode_image_bytes};
+use cairn_gfx::{DisplayList, Rasterizer, build_display_list_full, decode_image_bytes};
 use cairn_js::{HostState, JsRuntime};
 use cairn_layout::{LayoutTree, compute_layout};
 use cairn_media::{CodecSupport, MediaElementState, can_play_type};
@@ -326,14 +326,17 @@ impl CairnPageEngine {
         let has_scripts = !parsed.scripts.is_empty();
         if !has_scripts {
             self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
-            self.layout = Some(compute_layout(
+            let tree = compute_layout(
                 &self.dom,
                 &self.styles,
                 vw_f,
                 vh_f,
                 self.dpr,
-                self.rasterizer.font.as_ref(),
-            ));
+                self.rasterizer.font.as_deref(),
+            );
+            self.display_list = build_display_list_full(&tree);
+            self.layout = Some(tree);
+            self.rasterizer.invalidate_frame();
         }
 
         // Stage 5: Execute inline & (when allowed) external scripts in Boa JS runtime.
@@ -498,14 +501,17 @@ impl CairnPageEngine {
         }
         if !layout_ready {
             self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, self.dark_mode);
-            self.layout = Some(compute_layout(
+            let tree = compute_layout(
                 &self.dom,
                 &self.styles,
                 vw_f,
                 vh_f,
                 self.dpr,
-                self.rasterizer.font.as_ref(),
-            ));
+                self.rasterizer.font.as_deref(),
+            );
+            self.display_list = build_display_list_full(&tree);
+            self.layout = Some(tree);
+            self.rasterizer.invalidate_frame();
         }
 
         // Stage 6: Fetch and decode images within memory budget (optional).
@@ -768,14 +774,17 @@ impl CairnPageEngine {
             let vw_f = vw as f32 / dpr;
             let vh_f = vh as f32 / dpr;
             self.styles = compute_styles(&self.dom, &self.stylesheets, vw_f, vh_f, dark_mode);
-            self.layout = Some(compute_layout(
+            let tree = compute_layout(
                 &self.dom,
                 &self.styles,
                 vw_f,
                 vh_f,
                 dpr,
-                self.rasterizer.font.as_ref(),
-            ));
+                self.rasterizer.font.as_deref(),
+            );
+            self.display_list = build_display_list_full(&tree);
+            self.layout = Some(tree);
+            self.rasterizer.invalidate_frame();
         }
         self.render_current_slice()
     }
@@ -790,13 +799,17 @@ impl CairnPageEngine {
         } else {
             Color::WHITE
         };
-        if let Some(tree) = &self.layout {
-            self.display_list = build_display_list(tree, self.scroll_y);
-        } else {
+        if self.layout.is_none() {
             self.display_list = DisplayList::default();
         }
-        self.rasterizer
-            .render_reused(&self.display_list, self.viewport_w, self.viewport_h, bg)
+        self.rasterizer.render_reused_scrolled(
+            &self.display_list,
+            self.viewport_w,
+            self.viewport_h,
+            self.scroll_y,
+            bg,
+            true,
+        )
     }
 
     fn render_current(&mut self) -> Vec<u8> {

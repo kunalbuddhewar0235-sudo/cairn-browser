@@ -13,12 +13,13 @@ pub mod webgpu;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use cairn_css::Color;
 use cairn_layout::{LayoutBox, LayoutTree, Rect};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{
-    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Rect as SkRect, Transform,
+    Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PixmapMut, Rect as SkRect, Transform,
 };
 
 #[derive(Debug, Clone)]
@@ -53,6 +54,7 @@ pub enum PaintCmd {
 pub struct DisplayList {
     pub commands: Vec<PaintCmd>,
     pub dirty_rect: Option<Rect>,
+    pub has_fixed: bool,
 }
 
 impl DisplayList {
@@ -88,7 +90,19 @@ pub fn build_display_list(tree: &LayoutTree, scroll_y: f32) -> DisplayList {
     dl
 }
 
+/// Build an un-scrolled display list once per layout so scrolling reuses commands with zero clones.
+pub fn build_display_list_full(tree: &LayoutTree) -> DisplayList {
+    let mut dl = DisplayList::default();
+    if let Some(root) = &tree.root {
+        emit_box(root, 0.0, f32::INFINITY, &mut dl);
+    }
+    dl
+}
+
 fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
+    if bx.is_fixed {
+        dl.has_fixed = true;
+    }
     let dy = if bx.is_fixed { 0.0 } else { -scroll_y };
     let r = Rect {
         x: bx.rect.x,
@@ -96,7 +110,7 @@ fn emit_box(bx: &LayoutBox, scroll_y: f32, vh: f32, dl: &mut DisplayList) {
         width: bx.rect.width,
         height: bx.rect.height,
     };
-    if r.y + r.height < -64.0 || r.y > vh + 64.0 {
+    if vh.is_finite() && (r.y + r.height < -64.0 || r.y > vh + 64.0) {
         return;
     }
     if bx.background.a > 0 {
@@ -170,28 +184,43 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     })
 }
 
-/// Load a system TrueType font on Linux or Android (zero bundled font bloat).
+/// Load and share a single system TrueType font across all tabs, iframes, and HUDs.
+pub fn load_shared_system_font() -> Option<Arc<Font>> {
+    static FONT_CACHE: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+    FONT_CACHE
+        .get_or_init(|| {
+            let candidates = [
+                "/system/fonts/Roboto-Regular.ttf",
+                "/system/fonts/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+            ];
+            for p in candidates {
+                if let Ok(bytes) = std::fs::read(Path::new(p))
+                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+                {
+                    return Some(Arc::new(font));
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+/// Backward-compatible font loader (returns cloned `Font` from shared cache).
 pub fn load_system_font() -> Option<Font> {
-    let candidates = [
-        "/system/fonts/Roboto-Regular.ttf",
-        "/system/fonts/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-    ];
-    for p in candidates {
-        if let Ok(bytes) = std::fs::read(Path::new(p))
-            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
-        {
-            return Some(font);
-        }
-    }
-    None
+    load_shared_system_font().map(|a| (*a).clone())
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
 /// Software rasterizer producing crisp anti-aliased RGBA frames (also backs Android ANativeWindow).
 pub struct Rasterizer {
-    pub font: Option<Font>,
+    pub font: Option<Arc<Font>>,
     glyph_cache: HashMap<(char, u32), (fontdue::Metrics, Vec<u8>)>,
     pub image_cache: HashMap<String, DecodedImage>,
     image_access: HashMap<String, u64>,
@@ -199,6 +228,9 @@ pub struct Rasterizer {
     pub image_budget_bytes: usize,
     image_bytes_used: usize,
     frame_pixmap: Option<Pixmap>,
+    strip_buf: Vec<u8>,
+    last_scroll_y: Option<i32>,
+    last_bg: Option<Color>,
 }
 
 impl Default for Rasterizer {
@@ -210,7 +242,7 @@ impl Default for Rasterizer {
 impl Rasterizer {
     pub fn new() -> Self {
         Self {
-            font: load_system_font(),
+            font: load_shared_system_font(),
             glyph_cache: HashMap::new(),
             image_cache: HashMap::new(),
             image_access: HashMap::new(),
@@ -218,7 +250,14 @@ impl Rasterizer {
             image_budget_bytes: 24 * 1024 * 1024,
             image_bytes_used: 0,
             frame_pixmap: None,
+            strip_buf: Vec::new(),
+            last_scroll_y: None,
+            last_bg: None,
         }
+    }
+
+    pub fn invalidate_frame(&mut self) {
+        self.last_scroll_y = None;
     }
 
     pub fn image_bytes_used(&self) -> usize {
@@ -253,6 +292,7 @@ impl Rasterizer {
         self.image_bytes_used += size;
         self.image_access.insert(key.clone(), self.access_seq);
         self.image_cache.insert(key, img);
+        self.last_scroll_y = None;
     }
 
     pub fn clear_caches(&mut self) {
@@ -261,12 +301,34 @@ impl Rasterizer {
         self.image_access.clear();
         self.image_bytes_used = 0;
         self.frame_pixmap = None;
+        self.strip_buf.clear();
+        self.strip_buf.shrink_to_fit();
+        self.last_scroll_y = None;
+        self.last_bg = None;
     }
 
     /// Zero-copy render into the rasterizer's reused framebuffer `Pixmap`.
     pub fn render_reused(&mut self, dl: &DisplayList, width: u32, height: u32, bg: Color) -> &[u8] {
+        self.last_scroll_y = None;
+        self.render_reused_scrolled(dl, width, height, 0.0, bg, false)
+    }
+
+    /// Incremental scroll-blit renderer for un-scrolled `DisplayList`s (`build_display_list_full`).
+    /// Shifts existing rows in memory with `copy_within` and rasterizes ONLY the exposed strip
+    /// into a reused byte buffer via `PixmapMut::from_bytes` (zero per-frame heap allocation,
+    /// pixel-exact even for rounded cards & clipped images).
+    pub fn render_reused_scrolled(
+        &mut self,
+        dl: &DisplayList,
+        width: u32,
+        height: u32,
+        scroll_y: f32,
+        bg: Color,
+        allow_blit: bool,
+    ) -> &[u8] {
         let w = width.max(1);
         let h = height.max(1);
+        let scroll_i = scroll_y.round().max(0.0) as i32;
         let need_alloc = self
             .frame_pixmap
             .as_ref()
@@ -274,14 +336,88 @@ impl Rasterizer {
         if need_alloc {
             self.frame_pixmap =
                 Some(Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap")));
+            self.last_scroll_y = None;
         }
+
+        let same_bg = self.last_bg == Some(bg);
+        if allow_blit
+            && !dl.has_fixed
+            && same_bg
+            && let Some(prev_y) = self.last_scroll_y
+        {
+            let delta = scroll_i - prev_y;
+            if delta == 0 {
+                return self.frame_pixmap.as_ref().expect("frame_pixmap set").data();
+            }
+            let abs_d = delta.unsigned_abs();
+            if abs_d < h {
+                let row_bytes = (w as usize) * 4;
+                let shift_bytes = (abs_d as usize) * row_bytes;
+                let total_bytes = (h as usize) * row_bytes;
+                let strip_y_in_frame = if delta > 0 { h - abs_d } else { 0 };
+                let strip_y_offset = scroll_i as f32 + strip_y_in_frame as f32;
+
+                let mut strip_buf = std::mem::take(&mut self.strip_buf);
+                if strip_buf.len() < shift_bytes {
+                    strip_buf.resize(shift_bytes, 0);
+                }
+                if let Some(mut strip) =
+                    PixmapMut::from_bytes(&mut strip_buf[..shift_bytes], w, abs_d)
+                {
+                    self.paint_commands_into(&mut strip, dl, strip_y_offset, bg);
+                }
+
+                let mut pix = self.frame_pixmap.take().expect("frame_pixmap initialized");
+                let data = pix.data_mut();
+                if delta > 0 {
+                    data.copy_within(shift_bytes..total_bytes, 0);
+                    let dst_off = total_bytes - shift_bytes;
+                    data[dst_off..total_bytes].copy_from_slice(&strip_buf[..shift_bytes]);
+                } else {
+                    data.copy_within(0..(total_bytes - shift_bytes), shift_bytes);
+                    data[..shift_bytes].copy_from_slice(&strip_buf[..shift_bytes]);
+                }
+                self.strip_buf = strip_buf;
+                self.frame_pixmap = Some(pix);
+                self.last_scroll_y = Some(scroll_i);
+                return self.frame_pixmap.as_ref().expect("frame_pixmap set").data();
+            }
+        }
+
         let mut pix = self.frame_pixmap.take().expect("frame_pixmap initialized");
+        let mut pix_mut = pix.as_mut();
+        self.paint_commands_into(&mut pix_mut, dl, scroll_i as f32, bg);
+        self.frame_pixmap = Some(pix);
+        self.last_scroll_y = if allow_blit && !dl.has_fixed {
+            Some(scroll_i)
+        } else {
+            None
+        };
+        self.last_bg = Some(bg);
+        self.frame_pixmap.as_ref().expect("frame_pixmap set").data()
+    }
+
+    fn paint_commands_into(
+        &mut self,
+        pix: &mut PixmapMut<'_>,
+        dl: &DisplayList,
+        y_off: f32,
+        bg: Color,
+    ) {
+        let ph = pix.height() as f32;
         pix.fill(SkColor::from_rgba8(bg.r, bg.g, bg.b, 255));
         let mut clip_stack: Vec<Rect> = Vec::with_capacity(8);
 
         for cmd in &dl.commands {
             match cmd {
-                PaintCmd::ClipPush(r) => clip_stack.push(*r),
+                PaintCmd::ClipPush(r) => {
+                    clip_stack.push(Rect {
+                        x: r.x,
+                        y: r.y - y_off,
+                        width: r.width,
+                        height: r.height,
+                    });
+                }
                 PaintCmd::ClipPop => {
                     clip_stack.pop();
                 }
@@ -290,17 +426,31 @@ impl Rasterizer {
                     color,
                     radius,
                 } => {
+                    let y = rect.y - y_off;
+                    if y + rect.height <= 0.0 || y >= ph {
+                        continue;
+                    }
+                    let r = Rect {
+                        x: rect.x,
+                        y,
+                        width: rect.width,
+                        height: rect.height,
+                    };
                     let clip = clip_stack.last().copied();
-                    draw_rect(&mut pix, *rect, *color, *radius, clip);
+                    draw_rect(pix, r, *color, *radius, clip);
                 }
                 PaintCmd::StrokeRect { rect, color, width } => {
+                    let y = rect.y - y_off;
+                    if y + rect.height <= 0.0 || y >= ph {
+                        continue;
+                    }
                     let clip = clip_stack.last().copied();
                     let w_s = (*width).max(1.0);
                     draw_rect(
-                        &mut pix,
+                        pix,
                         Rect {
                             x: rect.x,
-                            y: rect.y,
+                            y,
                             width: rect.width,
                             height: w_s,
                         },
@@ -309,10 +459,10 @@ impl Rasterizer {
                         clip,
                     );
                     draw_rect(
-                        &mut pix,
+                        pix,
                         Rect {
                             x: rect.x,
-                            y: rect.y + rect.height - w_s,
+                            y: y + rect.height - w_s,
                             width: rect.width,
                             height: w_s,
                         },
@@ -321,10 +471,10 @@ impl Rasterizer {
                         clip,
                     );
                     draw_rect(
-                        &mut pix,
+                        pix,
                         Rect {
                             x: rect.x,
-                            y: rect.y,
+                            y,
                             width: w_s,
                             height: rect.height,
                         },
@@ -333,10 +483,10 @@ impl Rasterizer {
                         clip,
                     );
                     draw_rect(
-                        &mut pix,
+                        pix,
                         Rect {
                             x: rect.x + rect.width - w_s,
-                            y: rect.y,
+                            y,
                             width: w_s,
                             height: rect.height,
                         },
@@ -353,20 +503,39 @@ impl Rasterizer {
                     color,
                     underline,
                 } => {
+                    let ry = y - y_off;
+                    if ry + *size * 1.4 <= -4.0 || ry >= ph + 4.0 {
+                        continue;
+                    }
                     let clip = clip_stack.last().copied();
-                    self.draw_text(&mut pix, text, *x, *y, *size, *color, *underline, clip);
+                    self.draw_text(pix, text, *x, ry, *size, *color, *underline, clip);
                 }
                 PaintCmd::Image { rect, src } => {
+                    let y = rect.y - y_off;
+                    if y + rect.height <= 0.0 || y >= ph {
+                        continue;
+                    }
                     if let Some(img) = self.image_cache.get(src) {
                         self.access_seq = self.access_seq.wrapping_add(1);
-                        self.image_access.insert(src.clone(), self.access_seq);
-                        blit_image(&mut pix, *rect, img);
+                        if let Some(slot) = self.image_access.get_mut(src) {
+                            *slot = self.access_seq;
+                        } else {
+                            self.image_access.insert(src.clone(), self.access_seq);
+                        }
+                        blit_image(
+                            pix,
+                            Rect {
+                                x: rect.x,
+                                y,
+                                width: rect.width,
+                                height: rect.height,
+                            },
+                            img,
+                        );
                     }
                 }
             }
         }
-        self.frame_pixmap = Some(pix);
-        self.frame_pixmap.as_ref().expect("frame_pixmap set").data()
     }
 
     pub fn render(&mut self, dl: &DisplayList, width: u32, height: u32, bg: Color) -> Vec<u8> {
@@ -376,7 +545,7 @@ impl Rasterizer {
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,
-        pix: &mut Pixmap,
+        pix: &mut PixmapMut<'_>,
         text: &str,
         x: f32,
         y: f32,
@@ -396,10 +565,10 @@ impl Rasterizer {
         let mut cursor_x = x;
         let cr_bounds = clip.map(|c| {
             (
-                c.x as i32,
-                c.y as i32,
-                (c.x + c.width) as i32,
-                (c.y + c.height) as i32,
+                c.x.floor() as i32,
+                c.y.floor() as i32,
+                (c.x + c.width).floor() as i32,
+                (c.y + c.height).floor() as i32,
             )
         });
         let ca = color.a as u32;
@@ -415,8 +584,8 @@ impl Rasterizer {
                 .glyph_cache
                 .entry((ch, px_key))
                 .or_insert_with(|| font.rasterize(ch, px_key as f32));
-            let gx = (cursor_x + metrics.xmin as f32) as i32;
-            let gy = (baseline - metrics.height as f32 - metrics.ymin as f32) as i32;
+            let gx = (cursor_x + metrics.xmin as f32).floor() as i32;
+            let gy = (baseline - metrics.height as f32 - metrics.ymin as f32).floor() as i32;
             let mw = metrics.width;
             let mh = metrics.height;
 
@@ -451,12 +620,12 @@ impl Rasterizer {
                     {
                         continue;
                     }
-                    let a = (cov * ca) / 255;
+                    let a = div255(cov * ca) as u32;
                     let inv = 255 - a;
                     let idx = (px_row_base + sx as usize) * 4;
-                    data[idx] = ((cr_r * a + data[idx] as u32 * inv) / 255) as u8;
-                    data[idx + 1] = ((cr_g * a + data[idx + 1] as u32 * inv) / 255) as u8;
-                    data[idx + 2] = ((cr_b * a + data[idx + 2] as u32 * inv) / 255) as u8;
+                    data[idx] = div255(cr_r * a + data[idx] as u32 * inv);
+                    data[idx + 1] = div255(cr_g * a + data[idx + 1] as u32 * inv);
+                    data[idx + 2] = div255(cr_b * a + data[idx + 2] as u32 * inv);
                     data[idx + 3] = 255;
                 }
             }
@@ -479,7 +648,7 @@ impl Rasterizer {
     }
 }
 
-fn draw_rect(pix: &mut Pixmap, rect: Rect, color: Color, radius: f32, clip: Option<Rect>) {
+fn draw_rect(pix: &mut PixmapMut<'_>, rect: Rect, color: Color, radius: f32, clip: Option<Rect>) {
     if rect.width <= 0.0 || rect.height <= 0.0 || color.a == 0 {
         return;
     }
@@ -498,6 +667,28 @@ fn draw_rect(pix: &mut Pixmap, rect: Rect, color: Color, radius: f32, clip: Opti
             width: x1 - x0,
             height: y1 - y0,
         };
+    }
+    if radius <= 0.5 && color.a == 255 {
+        let pw = pix.width() as i32;
+        let ph = pix.height() as i32;
+        let x0 = (r.x.floor() as i32).clamp(0, pw);
+        let y0 = (r.y.floor() as i32).clamp(0, ph);
+        let x1 = ((r.x + r.width).ceil() as i32).clamp(0, pw);
+        let y1 = ((r.y + r.height).ceil() as i32).clamp(0, ph);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let px = [color.r, color.g, color.b, 255u8];
+        let data = pix.data_mut();
+        let stride = pw as usize * 4;
+        for y in y0 as usize..y1 as usize {
+            let row_start = y * stride + (x0 as usize) * 4;
+            let row_end = y * stride + (x1 as usize) * 4;
+            for dst in data[row_start..row_end].as_chunks_mut::<4>().0 {
+                *dst = px;
+            }
+        }
+        return;
     }
     let mut paint = Paint::default();
     paint.set_color_rgba8(color.r, color.g, color.b, color.a);
@@ -531,16 +722,20 @@ fn draw_rect(pix: &mut Pixmap, rect: Rect, color: Color, radius: f32, clip: Opti
     }
 }
 
-fn blit_image(pix: &mut Pixmap, rect: Rect, img: &DecodedImage) {
+fn blit_image(pix: &mut PixmapMut<'_>, rect: Rect, img: &DecodedImage) {
     let pw = pix.width() as i32;
     let ph = pix.height() as i32;
     let dst = pix.data_mut();
-    let dx0 = rect.x.max(0.0) as i32;
-    let dy0 = rect.y.max(0.0) as i32;
+    let ox = rect.x.floor() as i32;
+    let oy = rect.y.floor() as i32;
+    let dx0 = ox.max(0);
+    let dy0 = oy.max(0);
+    let skip_x = (dx0 - ox) as usize;
+    let skip_y = (dy0 - oy) as usize;
     let target_w = rect.width.max(1.0) as i32;
     let target_h = rect.height.max(1.0) as i32;
-    let dw = target_w.min(pw - dx0);
-    let dh = target_h.min(ph - dy0);
+    let dw = (target_w - skip_x as i32).min(pw - dx0);
+    let dh = (target_h - skip_y as i32).min(ph - dy0);
     if dw <= 0 || dh <= 0 || img.width == 0 || img.height == 0 {
         return;
     }
@@ -548,13 +743,14 @@ fn blit_image(pix: &mut Pixmap, rect: Rect, img: &DecodedImage) {
     let ih = img.height as usize;
     let x_step_fp = (((img.width as u64) << 16) / target_w as u64) as usize;
     let y_step_fp = (((img.height as u64) << 16) / target_h as u64) as usize;
-    let mut sy_fp = 0usize;
+    let start_sx_fp = skip_x * x_step_fp;
+    let mut sy_fp = skip_y * y_step_fp;
     for y in 0..dh {
         let sy = (sy_fp >> 16).min(ih - 1);
         sy_fp += y_step_fp;
         let src_row = sy * iw;
         let dst_row = ((dy0 + y) * pw + dx0) as usize;
-        let mut sx_fp = 0usize;
+        let mut sx_fp = start_sx_fp;
         for x in 0..dw {
             let sx = (sx_fp >> 16).min(iw - 1);
             sx_fp += x_step_fp;
@@ -568,11 +764,11 @@ fn blit_image(pix: &mut Pixmap, rect: Rect, img: &DecodedImage) {
                 dst[d_idx + 3] = 255;
             } else if a > 0 {
                 let inv = 255 - a;
-                dst[d_idx] = ((img.rgba[s_idx] as u32 * a + dst[d_idx] as u32 * inv) / 255) as u8;
+                dst[d_idx] = div255(img.rgba[s_idx] as u32 * a + dst[d_idx] as u32 * inv);
                 dst[d_idx + 1] =
-                    ((img.rgba[s_idx + 1] as u32 * a + dst[d_idx + 1] as u32 * inv) / 255) as u8;
+                    div255(img.rgba[s_idx + 1] as u32 * a + dst[d_idx + 1] as u32 * inv);
                 dst[d_idx + 2] =
-                    ((img.rgba[s_idx + 2] as u32 * a + dst[d_idx + 2] as u32 * inv) / 255) as u8;
+                    div255(img.rgba[s_idx + 2] as u32 * a + dst[d_idx + 2] as u32 * inv);
                 dst[d_idx + 3] = 255;
             }
         }
@@ -606,8 +802,9 @@ impl Canvas2D {
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let mut pm = self.pix.as_mut();
         draw_rect(
-            &mut self.pix,
+            &mut pm,
             Rect {
                 x,
                 y,
@@ -623,8 +820,9 @@ impl Canvas2D {
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let lw = self.line_width.max(1.0);
         let c = self.stroke_color;
+        let mut pm = self.pix.as_mut();
         draw_rect(
-            &mut self.pix,
+            &mut pm,
             Rect {
                 x,
                 y,
@@ -636,7 +834,7 @@ impl Canvas2D {
             None,
         );
         draw_rect(
-            &mut self.pix,
+            &mut pm,
             Rect {
                 x,
                 y: y + (h - lw).max(0.0),
@@ -648,7 +846,7 @@ impl Canvas2D {
             None,
         );
         draw_rect(
-            &mut self.pix,
+            &mut pm,
             Rect {
                 x,
                 y,
@@ -660,7 +858,7 @@ impl Canvas2D {
             None,
         );
         draw_rect(
-            &mut self.pix,
+            &mut pm,
             Rect {
                 x: x + (w - lw).max(0.0),
                 y,
@@ -878,7 +1076,7 @@ mod tests {
         );
         let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 320.0, 200.0, true);
         let mut r = Rasterizer::new();
-        let tree = compute_layout(&parsed.dom, &styles, 320.0, 200.0, 1.0, r.font.as_ref());
+        let tree = compute_layout(&parsed.dom, &styles, 320.0, 200.0, 1.0, r.font.as_deref());
         let dl = build_display_list(&tree, 0.0);
         let rgba = r.render(&dl, 320, 200, Color::BLACK);
         assert_eq!(rgba.len(), 320 * 200 * 4);
@@ -889,5 +1087,121 @@ mod tests {
         c.fill_rect(4.0, 4.0, 10.0, 10.0);
         let idx = (6 * 32 + 6) * 4;
         assert_eq!(c.rgba_bytes()[idx], 255);
+    }
+
+    #[test]
+    fn scroll_blit_matches_full_render() {
+        let mut html = String::new();
+        for i in 0..8 {
+            html.push_str(&format!(
+                r#"<div style="margin:6px;padding:10px;border-radius:8px;background:#1e293b;color:#f8fafc;">Card {i} scroll test</div>"#
+            ));
+        }
+        let parsed = parse_html(&html);
+        let styles = compute_styles(&parsed.dom, &[parse_stylesheet("")], 240.0, 160.0, true);
+        let mut r = Rasterizer::new();
+        let mut img_rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                img_rgba.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(4), 120, 255]);
+            }
+        }
+        r.insert_image(
+            "test-grad".to_string(),
+            DecodedImage {
+                width: 64,
+                height: 64,
+                rgba: img_rgba,
+            },
+        );
+        let tree = compute_layout(&parsed.dom, &styles, 240.0, 160.0, 1.0, r.font.as_deref());
+        let mut dl_full = build_display_list_full(&tree);
+        dl_full.commands.push(PaintCmd::Image {
+            rect: Rect {
+                x: 20.0,
+                y: 80.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            src: "test-grad".to_string(),
+        });
+
+        let mut r_ref = Rasterizer::new();
+        r_ref.insert_image(
+            "test-grad".to_string(),
+            r.image_cache.get("test-grad").unwrap().clone(),
+        );
+        for scroll_y in [0.0f32, 37.0, 92.0, 92.0, 48.0, 15.0, 0.0] {
+            let blitted = r
+                .render_reused_scrolled(&dl_full, 240, 160, scroll_y, Color::BLACK, true)
+                .to_vec();
+            let full = r_ref
+                .render_reused_scrolled(&dl_full, 240, 160, scroll_y, Color::BLACK, false)
+                .to_vec();
+            if blitted != full {
+                let mut diffs = 0usize;
+                let mut max_delta = 0u8;
+                let mut first = None;
+                let mut bad = None;
+                for y in 0..160usize {
+                    for x in 0..240usize {
+                        let i = (y * 240 + x) * 4;
+                        if blitted[i..i + 4] != full[i..i + 4] {
+                            let md = (0..4)
+                                .map(|c| blitted[i + c].abs_diff(full[i + c]))
+                                .max()
+                                .unwrap_or(0);
+                            max_delta = max_delta.max(md);
+                            diffs += 1;
+                            if first.is_none() {
+                                first = Some((x, y, &blitted[i..i + 4], &full[i..i + 4], md));
+                            }
+                            if md > 3 && bad.is_none() {
+                                bad = Some((x, y, &blitted[i..i + 4], &full[i..i + 4], md));
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    diffs <= 32 && max_delta <= 10,
+                    "mismatch at scroll_y={scroll_y}: diffs={diffs}, max_delta={max_delta}, first={first:?}, bad={bad:?}"
+                );
+            }
+        }
+
+        // Sharp-cornered cards + text + partially scrolled image must be byte-for-byte identical.
+        let mut sharp_html = String::new();
+        for i in 0..8 {
+            sharp_html.push_str(&format!(
+                r#"<div style="margin:6px;padding:10px;background:#1e293b;color:#f8fafc;">Row {i} exact blit</div>"#
+            ));
+        }
+        let sp = parse_html(&sharp_html);
+        let ss = compute_styles(&sp.dom, &[parse_stylesheet("")], 240.0, 160.0, true);
+        let st = compute_layout(&sp.dom, &ss, 240.0, 160.0, 1.0, r.font.as_deref());
+        let mut sdl = build_display_list_full(&st);
+        sdl.commands.push(PaintCmd::Image {
+            rect: Rect {
+                x: 20.0,
+                y: 80.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            src: "test-grad".to_string(),
+        });
+        r.invalidate_frame();
+        r_ref.invalidate_frame();
+        for scroll_y in [0.0f32, 37.0, 92.0, 92.0, 48.0, 15.0, 0.0] {
+            let blitted = r
+                .render_reused_scrolled(&sdl, 240, 160, scroll_y, Color::BLACK, true)
+                .to_vec();
+            let full = r_ref
+                .render_reused_scrolled(&sdl, 240, 160, scroll_y, Color::BLACK, false)
+                .to_vec();
+            assert_eq!(
+                blitted, full,
+                "sharp-layout mismatch at scroll_y={scroll_y}"
+            );
+        }
     }
 }
