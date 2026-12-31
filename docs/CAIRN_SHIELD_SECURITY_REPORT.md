@@ -1,123 +1,94 @@
-# Cairn Shield — High-Assurance Security & Architecture Report (`v0.16.0`)
+# Cairn Shield Security Report — v0.16.1
 
-- **Branch:** `feat/cairn-shield-security` (local only — NOT pushed per execution rule #44)
-- **Toolchain:** `rustc 1.102.0-beta.3 (1b0df7e23 2026-12-26)` (`rust-toolchain.toml` channel = `"beta"`)
-- **Target:** Android ARM64 (`aarch64-linux-android`, `minSdkVersion=26`, `targetSdkVersion=35`, `android:hasCode="false"`)
-- **Dependencies:** 447 total packages in `Cargo.lock` (see [SBOM_CARGO.json](SBOM_CARGO.json)); **0** new external crates added; **0** banned engines; only `android-activity 0.6.2` pulls transitive `jni`.
-- **Reference video note:** `https://youtube.com/shorts/_2tACjsJJlQ` could not be fetched directly inside this offline-restricted VM. The security principles requested from it (secret/key protection, least-privilege authorization, user-data isolation, API abuse/DoS bounds, dependency verification, Git rollback, encrypted backups, and auditing security-critical code) are applied directly to Cairn's account-free local-first browser architecture.
+Assessment of source at base commit `4835cf1667190758f48907d5a8b7ccb21b5169be` and the
+`fix/cairn-production-readiness` changes. “PASS” means directly verified; it does not imply
+browser-engine parity with Chromium, Firefox, or other mature engines.
 
----
+## 1. Architecture and threat model
 
-## 1. Architecture Assessment & Engine Resolution
+- **PASS** — Android application uses Rust `NativeActivity`; manifest declares `android:hasCode="false"`. No WebView or app-authored Java, Kotlin, C++, or JNI shell was added.
+- **PARTIAL** — Web content executes in Cairn’s custom Rust engine in the same operating-system process as the app. A compromised parser, JS engine, or graphics driver can affect the browser process.
+- **NOT IMPLEMENTED** — OS-enforced renderer process isolation / Site Isolation. Rust module boundaries are not an OS sandbox.
+- **PARTIAL** — The local device and app-private directory are the trust boundary. A rooted or unlocked device attacker who can read both the software wrapping key and encrypted files can recover browser data.
+- **NOT VERIFIED** — Physical-device startup, resource limits, crash recovery, and background behavior.
 
-| Layer | Implementation | Security Boundary Notes |
+## 2. Cryptography and key protection
+
+- **PASS** — Persistent records use `aws-lc-rs` AES-256-GCM with fresh `SystemRandom` nonces, authenticated record headers, domain-separated HKDF-SHA-512 keys, and `Zeroizing` key/plaintext buffers. Record, tamper, nonce, and domain tests pass.
+- **PASS** — New CSHB v2 backups use RustCrypto `argon2` 0.6.0 Argon2id (`m=65536 KiB`, `t=3` by default, `p=1`) followed by the Backup-domain HKDF and AES-256-GCM. KDF cost is bounded to 1–5 passes before derivation; salt is 32 random bytes; the complete versioned header is AEAD associated data.
+- **PASS** — CSHB v1 PBKDF2-HMAC-SHA512 backups remain restorable within the 100,000–2,000,000 iteration bounds. New backup export rejects PBKDF2. Tests cover new export, legacy restore, tampering, wrong passphrases, downgrade limits, private-data markers, and excessive cost.
+- **PARTIAL** — On-disk key protection is an app-private software key relying on Android File-Based Encryption. StrongBox and TEE protection are **NOT IMPLEMENTED** under the current no-Java/Kotlin/JNI architecture; no hardware-backed claim is made.
+- **PARTIAL** — Individual writes use temporary-file, fsync, and rename. Multi-record key rotation is not one crash-atomic transaction; interruption during rotation can leave records and the wrapped master key at different generations.
+- **NOT VERIFIED** — Secure deletion from flash storage and physical erasure from allocator slack, swap, or CPU registers cannot be guaranteed.
+
+## 3. Persistent data coverage
+
+| Category | Status | Evidence / boundary |
 | --- | --- | --- |
-| App Runtime | Pure-Rust `cairn-android` (`android-activity` `NativeActivity`, zero Java/Kotlin) | Single OS process; zero app-layer JNI; zero `classes.dex` |
-| Rendering / DOM / CSS | `cairn-dom`, `cairn-css`, `cairn-layout` (`taffy`), `cairn-gfx` (`tiny-skia` + optional `wgpu` Vulkan) | Pure Rust (`#![forbid(unsafe_code)]` in `cairn-net`, `cairn-shield`, `webgpu.rs`, `video.rs`, `glsl.rs`) |
-| JavaScript / Wasm | `boa_engine 0.22.0` + `wasmi 2.0.6` | Same OS process as browser UI; no OS-enforced Site Isolation |
-| Networking / TLS | `cairn-net` + `rustls 0.23.49` (`aws-lc-rs`, `prefer-post-quantum`, `tls12`) + `webpki-roots 1.0.12` | TLS 1.3/1.2 with strict cert verification, HSTS cache, SSRF redirect guard, CRLF rejection |
-| Cryptography | `cairn-shield` wrapping `aws-lc-rs 1.20.0`, `zeroize 1.9.2`, `subtle 2.6.1` | Zero custom ciphers; AES-256-GCM, HKDF-SHA-512, PBKDF2-HMAC-SHA512, ML-KEM-768, ML-DSA-65 |
-| WebGPU / WebGL | `naga 31.0.1` + optional `wgpu 31.0.1` Vulkan + GLSL ES VM | Per-device buffer/texture/shader/pipeline/workgroup/vertex budgets enforced |
-| Search | `cairn-search` pinned to exact git rev `353f81b0bddd8a88452d30638eda2a83c4d056c6` | Local-first; zero mandatory Cairn backend |
+| Preferences and serialized history/search terms | PARTIAL | Stored in encrypted `prefs.cairn.enc`; fail-closed legacy migration is implemented and tested at the Shield store layer. Android-target compilation of the integration is pending CI. |
+| Bookmarks | PARTIAL | Stored in `bookmarks.cairn.enc`; same migration and verification boundary. |
+| Search-engine settings | PARTIAL | Stored in `engines.cairn.enc`; same migration and verification boundary. |
+| Game metadata | PARTIAL | Stored in `games.cairn.enc`; same migration and verification boundary. |
+| Download metadata | PARTIAL | Stored in `downloads.cairn.enc`. Downloaded file contents are not encrypted by Shield. |
+| Tabs | NOT VERIFIED | No encrypted tab persistence integration was found; do not assume tabs are persisted. |
+| Cookies | NOT APPLICABLE | Current `CookieJar` is in-memory only; no cookie persistence path was found. |
+| Website local/session storage | PARTIAL | JS storage shims exist in runtime memory; durable encrypted persistence was not found. |
+| IndexedDB and service-worker storage | NOT IMPLEMENTED | No durable integration was found. |
+| Filter cache | NOT APPLICABLE | `adblock_cache.txt` contains downloaded filter-list data, not browsing history; it is not Shield-encrypted. |
 
-**Important architectural tradeoff (honest disclosure):**
-The Cairn Shield master prompt notes *"Prefer an actively maintained, security-patched browser engine."* Because earlier project requirements explicitly prohibit Chromium, Blink, Gecko, WebKit, Servo, Wry, Android WebView, Java, Kotlin, and C/C++ app code — and Part I #16 states to preserve the existing stack unless concretely replaced — Cairn retains its independent pure-Rust `CairnEngine` + `NativeActivity` stack. **Consequence:** Cairn does NOT have multi-process Chromium Site Isolation, zygote renderer sandboxing, Android Keystore/StrongBox JNI calls, or Android SAF (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`) intents.
+Encrypted records are authoritative. Authentication, key-store, UTF-8, or JSON failures no longer
+fall back to legacy plaintext; writes are disabled after a record-load failure. A legacy plaintext
+file is removed only after encrypted persistence and a byte-for-byte authenticated read-back.
+**PARTIAL** — Android app startup and migration behavior still require Android-target CI/runtime
+verification. Private-browsing exclusion from every backup payload is **NOT VERIFIED**; current
+generic export rejects a small set of explicit JSON field names, not an arbitrary schema.
 
----
+## 4. Browser engine and web security
 
-## 2. Cryptographic Architecture (`crates/cairn-shield`)
+- **PARTIAL** — Cairn has a custom DOM/CSS/JavaScript engine. Its security properties must not be inferred from other browsers.
+- **NOT VERIFIED** — Same-Origin Policy, CORS, CSP, CORP, COOP, COEP, Referrer Policy, mixed content, redirect handling, origin-separated page execution, and cookie isolation were not exhaustively audited for standards compliance in this change.
+- **NOT IMPLEMENTED** — OS process isolation. No Site Isolation parity is claimed.
+- **NOT IMPLEMENTED** — Durable origin-partitioned local storage, IndexedDB, and service-worker storage.
+- **NOT VERIFIED** — Full standards-compatible URL/IDNA and phishing behavior across malformed URLs, IPv4/IPv6, mixed scripts, redirects, and homographs.
 
-- **Cipher & KDF suite:** `aws-lc-rs 1.20.0` (already locked transitively via `rustls`):
-  - **Record encryption (`CSHD` v1):** `AES-256-GCM` with fresh 96-bit OS `SystemRandom` nonce per write, full 28-byte header authenticated via AAD, rollback protection (`min_version`), wrong-key/wrong-domain/tamper rejection, and atomic write (`.cairn.tmp` + `fsync` + `rename`, `0o600` on Unix).
-  - **Key derivation:** `HKDF-SHA-512` with `key_id` + domain tag separating `History`, `Bookmarks`, `Tabs`, `ReadingList`, `Preferences`, `Cookies`, `LocalStorage`, `IndexedDb`, `Downloads`, `Games`, `SearchEngines`, `Backup`, and `DeviceKeyWrap`.
-  - **Streaming chunked AEAD (`CSHS` v1):** Independently authenticated `4 KiB..=1 MiB` chunks binding `(header_sha256 || chunk_index || is_final)` in AAD with deterministic unique nonces `(nonce_prefix || chunk_index)`. Rejects reordering, truncation, duplication, and cross-file splicing.
-  - **Key rotation:** `EncryptedStore::rotate_and_reencrypt` increments `key_id`, generates fresh CSPRNG master key, encrypts all records before replacing wrapped key file and record files atomically.
-  - **Key storage honesty:** `KeyStoreProvider` defines `StrongBox`, `TeeHardwareBacked`, and `FileBasedEncryptedSoftwareFallback`. On pure-Rust `NativeActivity` (no Java/JNI), Cairn honestly reports **`fbe-software-fallback`** — app-private Android File-Based Encryption separation only; NOT StrongBox or TEE.
-  - **Account-free encrypted backup (`CSHB` v1):** Because `crates.io` returns `HTTP/2 403` in this VM and `argon2` is not vendored in the offline cache, backup KDF uses vetted `aws-lc-rs` **`PBKDF2_HMAC_SHA512`** (`600,000` default iterations per OWASP guidance, 32-byte CSPRNG salt, strict bounds `100_000..=2_000_000` against resource exhaustion). `KdfAlg::Argon2idReserved = 2` reserves the header slot for drop-in `Argon2id` later. Refuses short passphrases (`< 8` chars), `private_tabs`, `incognito_history`, and `master_key` strings.
-  - **Post-quantum pairing (NIST FIPS 203 + FIPS 204):** `ML-KEM-768` ephemeral encapsulation bound with `ML-DSA-65` transcript signature over `(context || nonces || ek || ct || responder_pk)`, `HKDF-SHA-512` session key derivation, and 6-digit Short Authentication String (SAS). Explicitly scoped to optional device pairing/transfer — does NOT encrypt databases or replace standard TLS 1.3.
-  - **Memory hygiene:** Uses `zeroize::Zeroizing` for key material and decrypted plaintext buffers, and `subtle::ConstantTimeEq` for magic checks. Limitation: OS swap, allocator slack, and LLVM register spills cannot guarantee physical DRAM erasure.
+## 5. Network and phishing
 
----
+- **PARTIAL** — The dependency graph uses `rustls` and `webpki-roots`; component tests cover selected CORS/CSP, cookie, HSTS, CRLF, and private-address redirect cases.
+- **NOT VERIFIED** — HTTPS-first, TLS 1.3-only behavior, DNS rebinding resistance, secure DNS/DoH, and complete redirect/credential-stripping behavior were not independently verified here. The configured rustls feature set also permits TLS 1.2.
+- **PARTIAL** — Local phishing heuristics and selected homograph/user-information tests exist. No continuously updated Safe Browsing feed or comprehensive malicious-domain reputation service is present.
 
-## 3. Threat Model Summary
+## 6. Android permissions, downloads, and user permissions
 
-| Threat | Boundary | Existing Protection | Remaining Exposure | Mitigation / Evidence |
-| --- | --- | --- | --- | --- |
-| Malicious website JS / XSS | Engine / UI | `esc_html` escapes `& < > " '`, CSP parsing, origin checks | Single-process runtime (no OS renderer sandbox) | `cairn-dom`, `cairn-net`, `ui.rs` tests |
-| Phishing / homographs | Navigation | Mixed-script Cyrillic/Greek, `xn--`, `@` userinfo, edit-distance-1 lookalike, deceptive login subdomain | Heuristic list (not full Safe Browsing DB) | `cairn-shield::phishing` + `navigate_active` banner |
-| Malicious downloads | Downloads / FS | `http(s)` only, path sanitization, executable warnings, magic-byte mismatch detection, zip-slip guard, collision dedup | No OS SAF picker in `NativeActivity` | `download_guard` + `src/downloads.rs` tests |
-| Network attacker / MITM | Transport | `rustls` TLS 1.3/1.2 (`webpki-roots`), `prefer-post-quantum`, HSTS cache, HTTPS-only toggle | No DoH/DoT resolver yet | `cairn-net` tests |
-| Redirect SSRF / header injection | Network | Blocks public-to-private/loopback redirects, strips `Authorization`/`Cookie` cross-origin, rejects CRLF | DNS rebinding window between lookup & connect | `cairn-net::tests::hsts_cookie_prefixes...` |
-| Cross-origin cookie theft | Storage / Cookies | `SameSite`, `Secure`, `HttpOnly`, `__Secure-`/`__Host-`, public-suffix rejection, 3p cookie toggle | Flat in-memory jar (no OS partitioning) | `cairn-net` cookie tests |
-| Local database theft (casual) | Storage | AES-256-GCM (`CSHD`) + HKDF-SHA-512 domain keys + `0o600` + `allowBackup="false"` | Rooted device / unlocked device reading both `device_kek.bin` and `.cairn.enc` | `cairn-shield::crypto` tests |
-| Backup theft / downgrade | Backup | `CSHB` envelope, PBKDF2-HMAC-SHA512 600k, salt, AAD, version & DoS bounds | User weak passphrase; Argon2id awaits crate availability | `cairn-shield::backup` tests |
-| GPU / WebGPU DoS | Graphics | 64 MiB single / 128 MiB total buffer & texture caps, 256 KiB WGSL, 65k/262k workgroups, 1M vertices, overflow checks | Single-process GPU driver bugs | `webgpu_enforces_security_budgets_and_dos_limits` |
-| Build secret leakage | CI / Packaging | Removed hardcoded `cairnpass` from `build_native_apk.sh`; uses `env:CAIRN_KS_PASS` or ephemeral CSPRNG debug cert | Operator must store release keystore securely | `tests/cairn_shield_audit.rs` |
-| Supply-chain / dependency risk | Dependencies | Pinned `Cargo.lock` (447 pkgs), SHA-256 checksums, SBOM generated, 0 banned engines | `cargo-audit`/`cargo-deny` unavailable offline | [SBOM_CARGO.json](SBOM_CARGO.json) |
-| Physical device / rooted malware | Android OS | `allowBackup="false"`, `debuggable="false"`, `usesCleartextTraffic="false"` | Unlocked/rooted OS compromises single-process software keys | Honest `fbe-software-fallback` notice in UI |
+- **PASS** — Source manifest declares only `INTERNET` and `ACCESS_NETWORK_STATE`, with cleartext disabled, app backup disabled, and `hasCode=false`.
+- **NOT IMPLEMENTED** — Android Storage Access Framework picker integration; files remain app-private under the current pure-Rust NativeActivity constraints.
+- **PARTIAL** — Download guard validates selected names, dangerous extensions, MIME/signature mismatch, and archive paths in unit tests. Complete archive extraction, all file signatures, and end-to-end download behavior are not verified.
+- **NOT VERIFIED** — Runtime website permission dashboard behavior, revocation, and unsupported-capability denial were not exercised on Android.
 
----
+## 7. Post-quantum and graphics
 
-## 4. Android Permissions & Manifest Audit
+- **PARTIAL** — ML-KEM-768 / ML-DSA-65 pairing code and a test for authenticated transcript/MITM rejection exist. This is pairing only; it does not encrypt browser databases or replace website TLS. Full QR/SAS/replay UX and production identity-key persistence were not verified.
+- **NOT VERIFIED** — ML-KEM-1024 / ML-DSA-87 profile support.
+- **PARTIAL** — Naga/wgpu validation and GPU resource budgets have component tests. Device-loss handling, Android Vulkan drivers, malicious-page workloads, and physical GPU behavior are not verified.
 
-- **Declared permissions (`android/AndroidManifest.xml`):** ONLY `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`.
-- **Forbidden permissions present:** **None** (no storage, camera, microphone, location, contacts, SMS, call logs, phone state, package listing, calendar, or accessibility).
-- **Flags:** `allowBackup="false"`, `debuggable="false"`, `hasCode="false"`, `usesCleartextTraffic="false"`, `networkSecurityConfig="@xml/network_security_config"`.
-- **Unsafe audit across entire workspace:** Only **1** `unsafe` block ([`blit_rgba_to_native_window`](../crates/cairn-android/src/lib.rs)) + `#[unsafe(no_mangle)]` `android_main`. Both `cairn-net` and `cairn-shield` enforce `#![forbid(unsafe_code)]`.
+## 8. Dependencies, build, and test evidence
 
----
+- **PARTIAL** — `argon2` 0.6.0 is pinned in the lockfile. GitHub Rust advisory queries returned no matching affected-version advisory for the selected Argon2 dependency versions; full `cargo audit` and `cargo deny` results remain pending.
+- **PASS** — GitHub Actions workflow uses immutable commit-SHA pins for checkout, Android SDK setup, and artifact upload. It installs the recorded Rust beta toolchain, Android API/build-tools/NDK, runs fmt/check/Clippy/tests/audit, builds and verifies the APK, records source SHA-256 metadata, and uploads a versioned artifact.
+- **NOT VERIFIED** — The new workflow has not yet run; remote test/build/artifact results do not exist yet.
+- **PASS** — `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings` passed after the Argon2/storage changes.
+- **PASS** — `cargo test --workspace --all-targets`: all 85 tests passed, including Argon2id/legacy backup and encrypted-migration tests.
+- **NOT VERIFIED** — Fuzzing/Proptest, `cargo audit`, `cargo deny`, Android ARM64 build from this modified source, install/startup, and physical-device tests.
 
-## 5. Production Acceptance Checklist (Explicit Statuses)
+## 9. Previously committed APK inspection
 
-| Requirement | Status | Evidence / Notes |
-| --- | --- | --- |
-| Android works without registration / login / Cairn server | PASS | Pure local-first `NativeActivity`; verified headless & Android build |
-| Normal browsing independent of cloud availability | PASS | Offline workspace tests + zero mandatory backend |
-| No unnecessary Android permissions | PASS | `cairn_shield_audit` verifies `INTERNET` + `ACCESS_NETWORK_STATE` only |
-| User-controlled storage access (SAF / Photo Picker) | NOT IMPLEMENTED | Pure-Rust `NativeActivity` has no Java/JNI intents; app-private storage only |
-| No automatic browsing-history uploads | PASS | Zero telemetry/analytics SDKs or upload paths |
-| Secure private browsing (session isolation, no history/backup) | PASS | Private tabs excluded from history, reading list, closed tabs, backups |
-| Hardware-backed encryption (StrongBox / TEE) | NOT IMPLEMENTED | Unavailable without Java/JNI Android Keystore; honest `fbe-software-fallback` |
-| Authenticated encryption of persistent browser data | PASS | `prefs`, `bookmarks`, `downloads`, `engines`, `games` use `CSHD` AES-256-GCM |
-| Secure key rotation & recovery | PASS | `rotate_and_reencrypt` verified in unit & E2E tests |
-| Encrypted user-controlled backups (Argon2id) | PARTIAL | `CSHB` PBKDF2-HMAC-SHA512 600k + AES-256-GCM passes; Argon2id awaits `crates.io` |
-| Post-quantum pairing (`ML-KEM-768` + `ML-DSA-65`) | PASS | FIPS 203 + FIPS 204 roundtrip & MITM rejection verified (`cairn-shield::pq`) |
-| Multi-process browser renderer isolation / Site Isolation | NOT IMPLEMENTED | Single-process pure-Rust `CairnEngine` architecture |
-| Same-origin / CORS / CSP / HSTS / Cookie protections | PASS | `cairn-net` unit + `wpt_compat` tests (incl. `__Host-`, `__Secure-`, SSRF, CRLF) |
-| TLS 1.3/1.2 & strict certificate validation | PASS | `rustls` + `webpki-roots` + `aws-lc-rs` (`prefer-post-quantum`) |
-| Download protection (magic sniff, mismatch, zip-slip, dedup) | PASS | `cairn-shield::download_guard` + `src/downloads.rs` tests |
-| Website permission isolation & dashboard | PASS | `cairn-shield::permissions` + `cairn://permissions` view |
-| Tracking & fingerprinting protections | PARTIAL | 25-source adblocker, GPC/DNT, param strip, anti-FP toggle; canvas/audio noise not WPT-audited |
-| WebGPU security validation & DoS caps | PASS | Budget, WGSL size, workgroup, vertex, overflow tests (`cairn-gfx`) |
-| Memory zeroization & crash-safe atomic writes | PARTIAL | `Zeroizing` + `.tmp`+`fsync`+`rename`; OS physical RAM wipe not guaranteed |
-| Dependency security audit (`cargo audit` / `cargo deny`) | NOT VERIFIED | Tools absent & `crates.io` HTTP 403 in VM; manual SBOM generated |
-| Automated unit/integration tests | PASS | **84/84** workspace (incl. `blitter_tests`), **10/10** `gpu-vulkan`, **4/4** `graphics_media_v12` |
-| Android physical-device testing (Nothing Phone 3a, etc.) | NOT VERIFIED | `NO_KVM`, `adb devices` empty in VM |
-| Release artifact inspected (`v0.16.1` APK) | PASS | `19,874,396` B (`SHA-256 f051cddd…51fc`), 8 entries, zero `classes.dex`, 16 KB `PT_LOAD` (`0x4000`), `DATA_OFF=16384`, `zipalign` OK, v2+v3 signed (ephemeral RSA-3072 debug key) |
-| Rollback & upgrade procedure documented | PASS | Branch `feat/cairn-v10-upgrade` (`7d2074e`) preserved intact as prior baseline |
-| Unresolved vulnerabilities / limits documented | PASS | Clearly listed in Sections 1–3 & 6 |
+The separate `apk/v0.16.1-native-arm64` branch contains a 19,874,396-byte APK.
 
----
+- **PASS** — Independently calculated SHA-256: `f051cddd6c793c553a3e2c5c65ad7960f98b1c83595f07d5160f02cee74351fc`.
+- **PASS** — APK archive contains `lib/arm64-v8a/libcairn_browser.so`; ELF identifies as 64-bit AArch64. No `classes.dex` entry is present.
+- **PASS** — Extracted shared object has `PT_LOAD` alignment `0x4000`; APK library data begins at offset 16,384 (16-KiB aligned).
+- **PARTIAL** — `jarsigner -verify` verifies the archive’s JAR v1 signature. The signer is a self-signed development certificate; Java reports trust-chain and JAR stream-order warnings. Android `apksigner` v2/v3 verification, packaged manifest/package/version/permissions, and embedded-secret scan are **NOT VERIFIED** because Android build tools are unavailable locally.
+- **NOT VERIFIED** — The existing artifact was not rebuilt from this working branch and is not a release artifact for these source changes.
 
-## 6. Remaining Limitations & Rollback
+## 10. Production limitations
 
-1. **Rollback checkpoint:** Previous verified pushed release remains untouched at `feat/cairn-v10-upgrade` (`7d2074e`, `v0.15.0`, `versionCode=16`). Note Android does not permit in-place package downgrade across `versionCode` without uninstalling (export backup first).
-2. **Offline build environment limits:** `cargo audit`, `cargo deny`, `cargo fuzz`, `miri`, and adding `argon2` from `crates.io` were blocked (`HTTP/2 403` / missing CLI tools). Run `cargo audit && cargo deny check && cargo fuzz` from an online CI runner before public distribution.
-3. **Pure-Rust `NativeActivity` OS boundaries:** Android Keystore/StrongBox/TEE, SAF document pickers, `FLAG_SECURE` screenshot blocking, OS runtime camera/mic/location prompts, OS PiP, and proprietary DRM (`Widevine`/`PlayReady`/`FairPlay`) require Java/Kotlin Binder/JNI APIs intentionally omitted here.
-4. **Physical hardware:** Nothing Phone 3a, Snapdragon/Dimensity/Exynos/Tensor SoCs, and Adreno/Mali GPUs remain untested.
-5. **Android build artifacts:** Built with `CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY=1` (ephemeral RSA-3072 self-signed debug key with in-memory CSPRNG password; never stored in git). For production releases, set `CAIRN_KS_PASS` (and optionally `CAIRN_KEY_PASS`, `CAIRN_KEY_ALIAS`, `CAIRN_KEYSTORE`) outside the repository.
-6. **Legacy warnings:** `crates/cairn-android/src/lib.rs` retains 2 dead-code warnings on Android target for superseded helpers `render_tabs_html` and `render_downloads_html`.
-
----
-
-## 7. Modified / Added Files (`v0.16.0`)
-
-- Added: `crates/cairn-shield/{Cargo.toml,src/lib.rs,src/crypto.rs,src/backup.rs,src/pq.rs,src/phishing.rs,src/permissions.rs,src/download_guard.rs}`
-- Added: `android/res/xml/network_security_config.xml`
-- Added: `tests/cairn_shield_audit.rs`
-- Added: `docs/SBOM_CARGO.json`, `docs/CAIRN_SHIELD_SECURITY_REPORT.md`
-- Modified: `Cargo.toml`, `Cargo.lock` (workspace crate versions + `cairn-shield` only), `android/AndroidManifest.xml`, `android/build_native_apk.sh`
-- Modified: `crates/cairn-net/src/{lib.rs,cookies.rs}`
-- Modified: `crates/cairn-gfx/src/webgpu.rs`
-- Modified: `crates/cairn-android/{Cargo.toml,src/lib.rs,src/ui.rs}`
-- Modified: `src/{bookmarks.rs,downloads.rs,state.rs}`
+Do not treat this assessment as a production-readiness approval. Outstanding work includes Android-target CI success and artifact provenance, verified APK signature/manifest, physical-device testing, complete encryption coverage for durable website storage and download files, crash-atomic key rotation, hardware-backed keys, OS-enforced renderer isolation, standards-level browser security review, complete permission/download tests, and end-to-end backup/private-mode validation.

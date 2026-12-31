@@ -5,17 +5,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$ROOT_DIR/android"
 BUILD_DIR="$ANDROID_DIR/build"
-SDK_DIR="${ANDROID_HOME:-/opt/android-sdk}"
-BUILD_TOOLS="$SDK_DIR/build-tools/35.0.0"
-PLATFORM_JAR="$SDK_DIR/platforms/android-35/android.jar"
-NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/29.0.14206865}"
+SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS_VERSION:-35.0.0}"
+ANDROID_API_LEVEL="${ANDROID_API_LEVEL:-35}"
+NDK_VERSION="${ANDROID_NDK_VERSION:-29.0.14206865}"
+BUILD_TOOLS="$SDK_DIR/build-tools/$BUILD_TOOLS_VERSION"
+PLATFORM_JAR="$SDK_DIR/platforms/android-$ANDROID_API_LEVEL/android.jar"
+NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/$NDK_VERSION}"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
 KEYSTORE="${CAIRN_KEYSTORE:-$ANDROID_DIR/cairn-release.keystore}"
 OUT_APK="$BUILD_DIR/CairnBrowser-v0.16.1-native-arm64.apk"
 
 echo "==> 1. Building pure-Rust ARM64 NativeActivity binary (libcairn_browser.so)"
-export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
-export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export PATH="$CARGO_HOME/bin:$PATH"
 export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android26-clang"
 export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android26-clang++"
@@ -23,9 +26,17 @@ export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 export CMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake"
 export ANDROID_ABI="arm64-v8a"
-export ANDROID_PLATFORM="android-26"
+export ANDROID_PLATFORM="android-${ANDROID_MIN_SDK_LEVEL:-26}"
 export AWS_LC_SYS_NO_JITTER_ENTROPY=1
-export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384"
+
+for tool in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/apksigner" \
+  "$PLATFORM_JAR" "$TOOLCHAIN/bin/aarch64-linux-android26-clang"; do
+  if [ ! -e "$tool" ]; then
+    echo "ERROR: required Android SDK/NDK file not found: $tool" >&2
+    exit 1
+  fi
+done
 
 cargo build \
   -p cairn-android \
@@ -72,7 +83,7 @@ if [ -n "${CAIRN_KS_PASS:-}" ] && [ -f "$KEYSTORE" ]; then
 elif [ "${CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY:-0}" = "1" ]; then
   # Ephemeral self-signed debug certificate (never saved to repo; unique CSPRNG password in memory).
   TMP_KS="$BUILD_DIR/ephemeral-debug.keystore"
-  EPHEM_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+  EPHEM_PASS="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
   export EPHEM_PASS
   keytool -genkeypair -noprompt \
     -keystore "$TMP_KS" \

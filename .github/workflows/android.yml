@@ -1,0 +1,121 @@
+name: Android ARM64
+
+on:
+  push:
+    branches:
+      - feat/cairn-shield-security
+      - fix/cairn-production-readiness
+  pull_request:
+    branches:
+      - feat/cairn-shield-security
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.102.0-beta.3
+  ANDROID_API_LEVEL: 35
+  ANDROID_BUILD_TOOLS_VERSION: 35.0.0
+  ANDROID_NDK_VERSION: 29.0.14206865
+
+jobs:
+  verify-and-build:
+    name: Verify source and build NativeActivity APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install Android SDK and NDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: |-
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;29.0.14206865
+
+      - name: Install pinned Rust toolchain and Android target
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component rustfmt --component clippy \
+            --target aarch64-linux-android
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets
+
+      - name: Install dependency audit tools
+        run: |
+          cargo install cargo-audit --version 0.21.2 --locked
+          cargo install cargo-deny --version 0.18.3 --locked
+
+      - name: Audit dependencies
+        run: |
+          cargo audit
+          cargo deny check
+
+      - name: Build and verify signed APK
+        env:
+          CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY: "1"
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION:$PATH"
+          ./android/build_native_apk.sh
+          apk="android/build/CairnBrowser-v0.16.1-native-arm64.apk"
+          aapt dump badging "$apk" | tee /tmp/cairn-apk-badging.txt
+          grep -q "package: name='dev.cairn.browser' versionCode='18' versionName='0.16.1'" /tmp/cairn-apk-badging.txt
+          aapt dump permissions "$apk" | tee /tmp/cairn-apk-permissions.txt
+          python3 -c '
+          text = open("/tmp/cairn-apk-permissions.txt", encoding="utf-8").read()
+          quote = chr(39)
+          marker = "name=" + quote
+          found = {
+              line.split(marker, 1)[1].split(quote, 1)[0]
+              for line in text.splitlines()
+              if "uses-permission: name=" in line
+          }
+          expected = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"}
+          assert found == expected, found
+          '
+          apksigner verify --verbose --print-certs "$apk"
+          zipalign -c -P 16 4 "$apk"
+          unzip -Z1 "$apk" | grep -qx 'lib/arm64-v8a/libcairn_browser.so'
+          if unzip -Z1 "$apk" | grep -qE '(^|/)classes[0-9]*[.]dex$'; then
+            echo "Unexpected DEX bytecode in pure-Rust NativeActivity APK" >&2
+            exit 1
+          fi
+          llvm_readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          unzip -p "$apk" lib/arm64-v8a/libcairn_browser.so > /tmp/libcairn_browser.so
+          "$llvm_readelf" -h /tmp/libcairn_browser.so | grep -q 'AArch64'
+          "$llvm_readelf" -lW /tmp/libcairn_browser.so | python3 -c '
+          import sys
+          loads = [line.split()[-1] for line in sys.stdin if line.lstrip().startswith("LOAD ")]
+          assert loads and all(int(value, 16) >= 0x4000 for value in loads), loads
+          '
+          sha256sum "$apk" | tee android/build/SHA256SUMS
+          printf 'source_commit=%s\n' "$(git rev-parse HEAD)" > android/build/BUILD-METADATA.txt
+          printf 'workflow_run=%s\n' "$GITHUB_RUN_ID" >> android/build/BUILD-METADATA.txt
+          printf 'package=dev.cairn.browser\nversion=0.16.1\nabi=arm64-v8a\n' >> android/build/BUILD-METADATA.txt
+
+      - name: Publish versioned APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cairn-browser-v0.16.1-android-arm64-${{ github.sha }}
+          path: |
+            android/build/CairnBrowser-v0.16.1-native-arm64.apk
+            android/build/SHA256SUMS
+            android/build/BUILD-METADATA.txt
+          if-no-files-found: error
+          retention-days: 30
