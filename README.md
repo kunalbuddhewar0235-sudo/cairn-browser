@@ -1,6 +1,6 @@
-# Cairn Browser v0.17.0
+# Cairn Browser v0.18.0
 
-Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack and a Rune-inspired pure-Rust design system (`crates/cairn-android/src/rune_design.rs`). It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
+Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack, integrated asynchronous Cairn Search with click learning, and a Safari-inspired pure-Rust dark/light UI (`crates/cairn-android/src/ui.rs`). It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
 
 ## Build and run
 
@@ -32,7 +32,8 @@ The GitHub Actions workflow in `.github/workflows/android.yml` installs the Andr
 ## Architecture
 
 - Custom Rust DOM/CSS/layout engine with DPR-scaled display lists, anti-aliased rounded borders, and safe-area edge-to-edge insets.
-- Rune-inspired pure-Rust design system (obsidian dark / paper light tonal hierarchy, `rune_design.rs`).
+- Safari-inspired pure-Rust OLED dark/light UI with Compact/Bottom/Top toolbars, Tab Grid/List overview, modular Start Page, customizable Page Menu, and Web Gaming Hub (`ui.rs`).
+- Integrated asynchronous Cairn Search (`cairn-search` with query-keyed live result caching, instant answers, spell suggestions, related queries, and WAL-persisted click learning).
 - Boa-based JavaScript runtime (lazily skipped on scriptless internal pages).
 - rustls TLS with strict certificate validation, origin-partitioned cache, CORS preflight, and CSP enforcement.
 - Naga/wgpu Vulkan rendering.
