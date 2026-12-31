@@ -747,13 +747,14 @@ impl GameLibrary {
     }
 
     pub fn load(path: &Path) -> Self {
-        if !path.exists() {
-            return Self::with_defaults();
-        }
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::with_defaults();
         };
-        let Ok(json) = Json::parse(&raw) else {
+        Self::load_json(&raw)
+    }
+
+    pub fn load_json(raw: &str) -> Self {
+        let Ok(json) = Json::parse(raw) else {
             return Self::with_defaults();
         };
         let next_id = json.get("next_id").and_then(Json::as_u64).unwrap_or(1);

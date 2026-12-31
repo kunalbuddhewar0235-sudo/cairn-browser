@@ -182,7 +182,11 @@ impl DownloadManagerState {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let Ok(root) = Json::parse(&text) else {
+        Self::load_json(&text)
+    }
+
+    pub fn load_json(text: &str) -> Self {
+        let Ok(root) = Json::parse(text) else {
             return Self::default();
         };
         let mut state = Self::default();

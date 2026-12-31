@@ -1460,7 +1460,7 @@ pub fn render_security_center_html(
                 <div style="font-weight:bold;margin-bottom:4px;">Transport &amp; Post-Quantum Security</div>
                 <div style="font-size:12px;color:{};">Websites: rustls TLS 1.3/1.2 + HSTS + X25519MLKEM768 preference</div>
                 <div style="font-size:11px;color:{};margin-top:4px;">Device Pairing: {pq_badge}</div>
-                <div style="font-size:11px;color:{};margin-top:4px;">Backup Format: CSHB (PBKDF2-HMAC-SHA512 600k + AES-256-GCM; Argon2id reserved offline)</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">Backup Format: CSHB v2 (Argon2id 64 MiB / 3 passes + AES-256-GCM; v1 PBKDF2 backups can be restored)</div>
             </div>
             <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
                 <div style="font-weight:bold;margin-bottom:4px;">Zero-Account Privacy &amp; Least Privilege</div>

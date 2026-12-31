@@ -268,27 +268,72 @@ mod android_entry {
                 if ab_path.exists() {
                     let _ = adblock.load_cache(&ab_path);
                 }
-                shield_store = EncryptedStore::open(dir).ok();
-                let load_or_legacy =
-                    |enc_name: &str, legacy_name: &str, domain: KeyDomain| -> Option<String> {
-                        if let Some(store) = &shield_store {
-                            let enc_path = dir.join(enc_name);
-                            if enc_path.exists() {
-                                return store
-                                    .load_domain(&enc_path, domain)
-                                    .ok()
-                                    .and_then(|pt| String::from_utf8(pt.to_vec()).ok());
-                            }
-                        }
-                        std::fs::read_to_string(dir.join(legacy_name)).ok()
+                shield_store = match EncryptedStore::open(dir) {
+                    Ok(store) => Some(store),
+                    Err(error) => {
+                        eprintln!(
+                            "[cairn-security] encrypted storage initialization failed; refusing plaintext fallback: {error}"
+                        );
+                        None
+                    }
+                };
+                let mut storage_load_failed = false;
+                for scratch in [
+                    ".prefs_migrate.tmp",
+                    ".engines_migrate.tmp",
+                    ".games_migrate.tmp",
+                    ".bookmarks_migrate.tmp",
+                    ".downloads_migrate.tmp",
+                ] {
+                    let scratch_path = dir.join(scratch);
+                    if scratch_path.exists()
+                        && let Err(error) = std::fs::remove_file(&scratch_path)
+                    {
+                        storage_load_failed = true;
+                        eprintln!(
+                            "[cairn-security] could not remove stale plaintext migration file: {error}"
+                        );
+                    }
+                }
+                let mut load_or_legacy = |enc_name: &str, legacy_name: &str, domain: KeyDomain| {
+                    let Some(store) = &shield_store else {
+                        return None;
                     };
+                    let enc_path = dir.join(enc_name);
+                    let legacy_path = dir.join(legacy_name);
+                    match store.load_or_migrate_legacy(&enc_path, &legacy_path, domain) {
+                        Ok(Some(pt)) => {
+                            let Ok(text) = std::str::from_utf8(&pt) else {
+                                storage_load_failed = true;
+                                eprintln!(
+                                    "[cairn-security] encrypted record is not valid UTF-8: {enc_name}"
+                                );
+                                return None;
+                            };
+                            if cairn_search::json::Json::parse(text).is_err() {
+                                storage_load_failed = true;
+                                eprintln!(
+                                    "[cairn-security] encrypted record has invalid JSON: {enc_name}"
+                                );
+                                return None;
+                            }
+                            Some(pt)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            storage_load_failed = true;
+                            eprintln!(
+                                "[cairn-security] could not load encrypted record {enc_name}: {error}"
+                            );
+                            None
+                        }
+                    }
+                };
                 if let Some(raw) =
                     load_or_legacy("prefs.cairn.enc", "prefs.json", KeyDomain::Preferences)
                 {
-                    let tmp = dir.join(".prefs_migrate.tmp");
-                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
-                        prefs.load_prefs(&tmp);
-                        let _ = std::fs::remove_file(&tmp);
+                    if let Ok(text) = std::str::from_utf8(&raw) {
+                        prefs.load_prefs_json(text);
                     }
                 }
                 if let Some(raw) = load_or_legacy(
@@ -296,18 +341,14 @@ mod android_entry {
                     "engines.json",
                     KeyDomain::SearchEngines,
                 ) {
-                    let tmp = dir.join(".engines_migrate.tmp");
-                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
-                        engines = SearchEngineRegistry::load(&tmp);
-                        let _ = std::fs::remove_file(&tmp);
+                    if let Ok(text) = std::str::from_utf8(&raw) {
+                        engines = SearchEngineRegistry::load_json(text);
                     }
                 }
                 if let Some(raw) = load_or_legacy("games.cairn.enc", "games.json", KeyDomain::Games)
                 {
-                    let tmp = dir.join(".games_migrate.tmp");
-                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
-                        games = GameLibrary::load(&tmp);
-                        let _ = std::fs::remove_file(&tmp);
+                    if let Ok(text) = std::str::from_utf8(&raw) {
+                        games = GameLibrary::load_json(text);
                     }
                 }
                 if let Some(raw) = load_or_legacy(
@@ -315,10 +356,8 @@ mod android_entry {
                     "bookmarks.json",
                     KeyDomain::Bookmarks,
                 ) {
-                    let tmp = dir.join(".bookmarks_migrate.tmp");
-                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
-                        bookmarks = BookmarkStore::load(&tmp);
-                        let _ = std::fs::remove_file(&tmp);
+                    if let Ok(text) = std::str::from_utf8(&raw) {
+                        bookmarks = BookmarkStore::load_json(text);
                     }
                 }
                 if let Some(raw) = load_or_legacy(
@@ -326,11 +365,16 @@ mod android_entry {
                     "downloads.json",
                     KeyDomain::Downloads,
                 ) {
-                    let tmp = dir.join(".downloads_migrate.tmp");
-                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
-                        downloads = DownloadManagerState::load(&tmp);
-                        let _ = std::fs::remove_file(&tmp);
+                    if let Ok(text) = std::str::from_utf8(&raw) {
+                        downloads = DownloadManagerState::load_json(text);
                     }
+                }
+                drop(load_or_legacy);
+                if storage_load_failed {
+                    shield_store = None;
+                    eprintln!(
+                        "[cairn-security] encrypted storage is unavailable; persistent writes are disabled"
+                    );
                 }
             }
             let dark_mode = prefs.theme_mode.resolve_dark(true);
@@ -422,13 +466,15 @@ mod android_entry {
             if let Some(dir) = &self.data_dir {
                 let raw = self.prefs.prefs_json_string();
                 if let Some(store) = &self.shield_store {
-                    let _ = store.save_domain(
+                    if let Err(error) = store.save_domain(
                         &dir.join("prefs.cairn.enc"),
                         KeyDomain::Preferences,
                         raw.as_bytes(),
-                    );
-                } else {
-                    let _ = self.prefs.save_prefs(&dir.join("prefs.json"));
+                    ) {
+                        eprintln!(
+                            "[cairn-security] could not persist encrypted preferences: {error}"
+                        );
+                    }
                 }
             }
         }
@@ -437,13 +483,15 @@ mod android_entry {
             if let Some(dir) = &self.data_dir {
                 let raw = self.engines.to_json().to_pretty_string();
                 if let Some(store) = &self.shield_store {
-                    let _ = store.save_domain(
+                    if let Err(error) = store.save_domain(
                         &dir.join("engines.cairn.enc"),
                         KeyDomain::SearchEngines,
                         raw.as_bytes(),
-                    );
-                } else {
-                    let _ = self.engines.save(&dir.join("engines.json"));
+                    ) {
+                        eprintln!(
+                            "[cairn-security] could not persist encrypted search engines: {error}"
+                        );
+                    }
                 }
             }
         }
@@ -452,13 +500,15 @@ mod android_entry {
             if let Some(dir) = &self.data_dir {
                 let raw = self.bookmarks.to_json().to_string();
                 if let Some(store) = &self.shield_store {
-                    let _ = store.save_domain(
+                    if let Err(error) = store.save_domain(
                         &dir.join("bookmarks.cairn.enc"),
                         KeyDomain::Bookmarks,
                         raw.as_bytes(),
-                    );
-                } else {
-                    let _ = self.bookmarks.save(&dir.join("bookmarks.json"));
+                    ) {
+                        eprintln!(
+                            "[cairn-security] could not persist encrypted bookmarks: {error}"
+                        );
+                    }
                 }
             }
         }
@@ -467,13 +517,15 @@ mod android_entry {
             if let Some(dir) = &self.data_dir {
                 let raw = self.downloads.to_json().to_pretty_string();
                 if let Some(store) = &self.shield_store {
-                    let _ = store.save_domain(
+                    if let Err(error) = store.save_domain(
                         &dir.join("downloads.cairn.enc"),
                         KeyDomain::Downloads,
                         raw.as_bytes(),
-                    );
-                } else {
-                    let _ = self.downloads.save(&dir.join("downloads.json"));
+                    ) {
+                        eprintln!(
+                            "[cairn-security] could not persist encrypted downloads: {error}"
+                        );
+                    }
                 }
             }
         }
@@ -482,13 +534,13 @@ mod android_entry {
             if let Some(dir) = &self.data_dir {
                 let raw = self.games.to_json().to_pretty_string();
                 if let Some(store) = &self.shield_store {
-                    let _ = store.save_domain(
+                    if let Err(error) = store.save_domain(
                         &dir.join("games.cairn.enc"),
                         KeyDomain::Games,
                         raw.as_bytes(),
-                    );
-                } else {
-                    let _ = self.games.save(&dir.join("games.json"));
+                    ) {
+                        eprintln!("[cairn-security] could not persist encrypted games: {error}");
+                    }
                 }
             }
         }
