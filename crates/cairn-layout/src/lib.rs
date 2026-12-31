@@ -725,7 +725,11 @@ pub fn measure_text_width(text: &str, font_size: f32, font: Option<&fontdue::Fon
     if let Some(f) = font {
         let mut w = 0.0_f32;
         for ch in text.chars() {
-            w += f.metrics(ch, font_size).advance_width;
+            let adv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f.metrics(ch, font_size).advance_width
+            }))
+            .unwrap_or(font_size * 0.56);
+            w += adv;
         }
         return w;
     }

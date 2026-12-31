@@ -200,7 +200,14 @@ pub fn load_shared_system_font() -> Option<Arc<Font>> {
                 if let Ok(bytes) = std::fs::read(Path::new(p))
                     && let Ok(Ok(font)) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            Font::from_bytes(bytes, FontSettings::default())
+                            let f = Font::from_bytes(bytes, FontSettings::default())?;
+                            // Smoke-test printable ASCII + UI punctuation so broken or
+                            // unsupported variable fonts fall through instead of panicking on first paint.
+                            for ch in (' '..='~').chain(['•', '…', '—']) {
+                                let _ = f.metrics(ch, 16.0);
+                                let _ = f.rasterize(ch, 16.0);
+                            }
+                            Ok::<Font, &'static str>(f)
                         }))
                 {
                     return Some(Arc::new(font));
@@ -583,10 +590,20 @@ impl Rasterizer {
             if self.glyph_cache.len() > 2048 {
                 self.glyph_cache.clear();
             }
-            let (metrics, bitmap) = self
-                .glyph_cache
-                .entry((ch, px_key))
-                .or_insert_with(|| font.rasterize(ch, px_key as f32));
+            let (metrics, bitmap) = self.glyph_cache.entry((ch, px_key)).or_insert_with(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    font.rasterize(ch, px_key as f32)
+                }))
+                .unwrap_or_else(|_| {
+                    (
+                        fontdue::Metrics {
+                            advance_width: px_key as f32 * 0.56,
+                            ..fontdue::Metrics::default()
+                        },
+                        Vec::new(),
+                    )
+                })
+            });
             let gx = (cursor_x + metrics.xmin as f32).floor() as i32;
             let gy = (baseline - metrics.height as f32 - metrics.ymin as f32).floor() as i32;
             let mw = metrics.width;

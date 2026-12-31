@@ -340,18 +340,20 @@ impl CairnPageEngine {
         }
 
         // Stage 5: Execute inline & (when allowed) external scripts in Boa JS runtime.
-        let ua = user_agent(self.is_mobile);
-        let mut js_host = HostState::new(self.dom.clone(), url, ua);
-        if allow_network {
-            let temp_net = std::mem::replace(
-                &mut self.network,
-                BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
-            );
-            js_host.network = Some(temp_net);
-        }
-
+        // Skip booting Boa entirely on scriptless pages (such as internal cairn:// UI views)
+        // to eliminate unnecessary cold-start latency, heap usage, and stack pressure.
         let mut layout_ready = !has_scripts;
-        if allow_scripts {
+        self.js = None;
+        if allow_scripts && has_scripts {
+            let ua = user_agent(self.is_mobile);
+            let mut js_host = HostState::new(self.dom.clone(), url, ua);
+            if allow_network {
+                let temp_net = std::mem::replace(
+                    &mut self.network,
+                    BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
+                );
+                js_host.network = Some(temp_net);
+            }
             match JsRuntime::new(js_host) {
                 Ok(mut rt) => {
                     let inline_allowed = csp.is_none_or(CspPolicy::allows_inline_script);
@@ -956,6 +958,13 @@ impl CairnPageEngine {
             }
             _ => return,
         };
+        if self.js.is_none() && !self.media_elements.is_empty() {
+            let ua = user_agent(self.is_mobile);
+            let host = HostState::new(self.dom.clone(), &self.url, ua);
+            if let Ok(rt) = JsRuntime::new(host) {
+                self.js = Some(rt);
+            }
+        }
         if let Some(js) = self.js.as_mut() {
             let _ = js.eval_script(code);
             let _ = js.pump_event_loop(4);
@@ -1106,5 +1115,29 @@ mod tests {
                 .iter()
                 .any(|p| p[2] > 180 && p[0] < 60)
         );
+    }
+
+    #[test]
+    fn scriptless_page_skips_js_runtime_and_fits_small_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut engine = CairnPageEngine::new(true, true, false);
+                let html = r#"<!doctype html><html><head><title>Cairn Home</title>
+                    <style>body{margin:0;background:#000;color:#fff;}</style></head>
+                    <body><div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
+                    <a href="cairn://games" style="padding:12px;background:#34d399;color:#000;border-radius:12px;">Games</a>
+                    <a href="cairn://tabs" style="padding:12px;background:#121720;color:#fff;border-radius:12px;">Tabs</a>
+                    </div></body></html>"#;
+                let res = engine.load_html("cairn://home", html, 1080, 2200, 2.0, true, false, |_, _| true);
+                assert!(engine.js.is_none(), "scriptless page must not boot boa_engine");
+                assert_eq!(res.title, "Cairn Home");
+                assert_eq!(res.scripts_executed, 0);
+                assert!(res.rgba.len() >= 1080 * 2200 * 4);
+            })
+            .expect("spawn 1 MiB stack test thread");
+        handle
+            .join()
+            .expect("1 MiB stack scriptless render must not overflow");
     }
 }

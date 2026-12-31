@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.1.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.2.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -260,6 +260,7 @@ mod android_entry {
             let mut downloads = DownloadManagerState::default();
             let mut engines = SearchEngineRegistry::with_defaults();
             let mut prefs = BrowserState::new(data_dir.clone().unwrap_or_default());
+            eprintln!("[cairn-boot] core stores initialized");
             let mut shield_store = None;
             let permissions = PermissionStore::new();
             if let Some(dir) = &data_dir {
@@ -268,7 +269,18 @@ mod android_entry {
                 if ab_path.exists() {
                     let _ = adblock.load_cache(&ab_path);
                 }
-                shield_store = EncryptedStore::open(dir).ok();
+                match EncryptedStore::open(dir) {
+                    Ok(st) => {
+                        eprintln!(
+                            "[cairn-boot] shield_store ok level={}",
+                            st.security_level().as_str()
+                        );
+                        shield_store = Some(st);
+                    }
+                    Err(e) => {
+                        eprintln!("[cairn-boot] shield_store fallback (err={e})");
+                    }
+                }
                 let load_or_legacy =
                     |enc_name: &str, legacy_name: &str, domain: KeyDomain| -> Option<String> {
                         if let Some(store) = &shield_store {
@@ -336,8 +348,14 @@ mod android_entry {
             let dark_mode = prefs.theme_mode.resolve_dark(true);
             let (bg_tx, bg_rx) = mpsc::channel();
             let perf = PerfMonitor::new(16.67, "gfx: tiny-skia (Vulkan deferred)".to_string());
+            let first_tab = TabEntry::new(1, HOME_URL, "Cairn Home", false);
+            eprintln!(
+                "[cairn-boot] first tab ok font_loaded={} shield_active={}",
+                first_tab.engine.rasterizer.font.is_some(),
+                shield_store.is_some()
+            );
             let mut app = Self {
-                tabs: vec![TabEntry::new(1, HOME_URL, "Cairn Home", false)],
+                tabs: vec![first_tab],
                 next_tab_id: 2,
                 active: 0,
                 dark_mode,
