@@ -60,6 +60,369 @@ impl HandMode {
     }
 }
 
+/// Toolbar layout inspired by Safari iOS 26 (Compact / Bottom / Top).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarLayout {
+    Compact,
+    Bottom,
+    Top,
+}
+
+impl ToolbarLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "compact" => Self::Compact,
+            "top" => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+}
+
+/// Appearance mode supporting Dark, Light, and System preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "System",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "light" => Self::Light,
+            "system" => Self::System,
+            _ => Self::Dark,
+        }
+    }
+
+    pub fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::Light => false,
+            Self::System => system_dark,
+        }
+    }
+}
+
+/// User-selectable accent color presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentColor {
+    Emerald,
+    Sky,
+    Amber,
+    Violet,
+    Rose,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 5] = [
+        Self::Emerald,
+        Self::Sky,
+        Self::Amber,
+        Self::Violet,
+        Self::Rose,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Emerald => "emerald",
+            Self::Sky => "sky",
+            Self::Amber => "amber",
+            Self::Violet => "violet",
+            Self::Rose => "rose",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Emerald => "Emerald",
+            Self::Sky => "Sky",
+            Self::Amber => "Amber",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+        }
+    }
+
+    pub fn hex(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (Self::Emerald, true) => "#34d399",
+            (Self::Emerald, false) => "#059669",
+            (Self::Sky, true) => "#38bdf8",
+            (Self::Sky, false) => "#0284c7",
+            (Self::Amber, true) => "#fbbf24",
+            (Self::Amber, false) => "#d97706",
+            (Self::Violet, true) => "#a78bfa",
+            (Self::Violet, false) => "#7c3aed",
+            (Self::Rose, true) => "#fb7185",
+            (Self::Rose, false) => "#e11d48",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "sky" => Self::Sky,
+            "amber" => Self::Amber,
+            "violet" => Self::Violet,
+            "rose" => Self::Rose,
+            _ => Self::Emerald,
+        }
+    }
+}
+
+/// Start Page background presets (high contrast, zero expensive real-time blur).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeBgPreset {
+    Oled,
+    Midnight,
+    Slate,
+    EmeraldMist,
+    PaperLight,
+}
+
+impl HomeBgPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Oled,
+        Self::Midnight,
+        Self::Slate,
+        Self::EmeraldMist,
+        Self::PaperLight,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oled => "oled",
+            Self::Midnight => "midnight",
+            Self::Slate => "slate",
+            Self::EmeraldMist => "emerald_mist",
+            Self::PaperLight => "paper_light",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oled => "Pure OLED",
+            Self::Midnight => "Midnight",
+            Self::Slate => "Slate",
+            Self::EmeraldMist => "Emerald Tint",
+            Self::PaperLight => "Paper",
+        }
+    }
+
+    pub fn bg_hex(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (Self::Oled, true) => "#000000",
+            (Self::Midnight, true) => "#070d19",
+            (Self::Slate, true) => "#0f172a",
+            (Self::EmeraldMist, true) => "#041511",
+            (Self::PaperLight, true) => "#121316",
+            (Self::Oled, false) => "#ffffff",
+            (Self::Midnight, false) => "#eff6ff",
+            (Self::Slate, false) => "#f1f5f9",
+            (Self::EmeraldMist, false) => "#ecfdf5",
+            (Self::PaperLight, false) => "#faf8f4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "midnight" => Self::Midnight,
+            "slate" => Self::Slate,
+            "emerald_mist" => Self::EmeraldMist,
+            "paper_light" => Self::PaperLight,
+            _ => Self::Oled,
+        }
+    }
+}
+
+/// Customizable Start Page sections inspired by Safari Start Page + Opera Speed Dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeSection {
+    Favorites,
+    FrequentlyVisited,
+    ReadingList,
+    QuickLinks,
+    PrivacyReport,
+    Gaming,
+    RecentlyClosed,
+    Downloads,
+}
+
+impl HomeSection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::FrequentlyVisited => "frequently_visited",
+            Self::ReadingList => "reading_list",
+            Self::QuickLinks => "quick_links",
+            Self::PrivacyReport => "privacy_report",
+            Self::Gaming => "gaming",
+            Self::RecentlyClosed => "recently_closed",
+            Self::Downloads => "downloads",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Favorites => "Favorites / Speed Dial",
+            Self::FrequentlyVisited => "Frequently Visited",
+            Self::ReadingList => "Reading List",
+            Self::QuickLinks => "Quick Actions",
+            Self::PrivacyReport => "Privacy Report",
+            Self::Gaming => "Web Gaming Hub",
+            Self::RecentlyClosed => "Recently Closed Tabs",
+            Self::Downloads => "Downloads",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "favorites" => Some(Self::Favorites),
+            "frequently_visited" => Some(Self::FrequentlyVisited),
+            "reading_list" => Some(Self::ReadingList),
+            "quick_links" => Some(Self::QuickLinks),
+            "privacy_report" => Some(Self::PrivacyReport),
+            "gaming" => Some(Self::Gaming),
+            "recently_closed" => Some(Self::RecentlyClosed),
+            "downloads" => Some(Self::Downloads),
+            _ => None,
+        }
+    }
+
+    pub fn default_layout() -> Vec<(Self, bool)> {
+        vec![
+            (Self::QuickLinks, true),
+            (Self::Favorites, true),
+            (Self::Gaming, true),
+            (Self::PrivacyReport, true),
+            (Self::FrequentlyVisited, true),
+            (Self::ReadingList, true),
+            (Self::RecentlyClosed, true),
+            (Self::Downloads, true),
+        ]
+    }
+}
+
+pub const DEFAULT_MENU_PINS: [&str; 6] = [
+    "reader",
+    "bookmark",
+    "reading_list",
+    "desktop",
+    "shield",
+    "video_assistant",
+];
+
+pub const ALL_MENU_ACTIONS: [(&str, &str, &str); 12] = [
+    ("reader", "Reader Mode", "cairn://reader"),
+    ("zoom_out", "Zoom Out -", "cairn://zoom/out"),
+    ("zoom_in", "Zoom In +", "cairn://zoom/in"),
+    ("desktop", "Desktop / Mobile", "cairn://toggle-desktop-mode"),
+    ("bookmark", "Bookmark Page", "cairn://bookmark-current"),
+    (
+        "reading_list",
+        "Save to Reading List",
+        "cairn://reading-add",
+    ),
+    ("favorite", "Add to Favorites", "cairn://favorite-current"),
+    (
+        "video_assistant",
+        "Video Assistant",
+        "cairn://video-assistant",
+    ),
+    ("shield", "Ad & Tracker Shield", "cairn://shield"),
+    ("pin_tab", "Pin / Unpin Tab", "cairn://pin-active-tab"),
+    ("dup_tab", "Duplicate Tab", "cairn://dup-active-tab"),
+    ("compat", "Page Diagnostics", "cairn://compat"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingListItem {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabRecord {
+    pub url: String,
+    pub title: String,
+    pub group: String,
+    pub is_game: bool,
+    pub game_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FavoriteSite {
+    pub url: String,
+    pub title: String,
+    pub monogram: String,
+}
+
+impl FavoriteSite {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self {
+                url: "https://stradagame.com/".to_string(),
+                title: "StradaGame".to_string(),
+                monogram: "SG".to_string(),
+            },
+            Self {
+                url: "https://en.wikipedia.org/".to_string(),
+                title: "Wikipedia".to_string(),
+                monogram: "W".to_string(),
+            },
+            Self {
+                url: "https://github.com/".to_string(),
+                title: "GitHub".to_string(),
+                monogram: "GH".to_string(),
+            },
+            Self {
+                url: "https://m.youtube.com/".to_string(),
+                title: "YouTube".to_string(),
+                monogram: "YT".to_string(),
+            },
+        ]
+    }
+}
+
 /// Browser tab state with per-tab navigation history and stale-callback sequence tracking.
 #[derive(Debug, Clone)]
 pub struct Tab {
@@ -68,6 +431,9 @@ pub struct Tab {
     pub url: String,
     pub history: Vec<String>,
     pub history_index: usize,
+    pub group: String,
+    pub pinned: bool,
+    pub locked: bool,
     pub is_game: bool,
     pub game_id: Option<u64>,
     pub is_private: bool,
@@ -86,6 +452,9 @@ impl Tab {
             title: title.into(),
             history: vec![u.clone()],
             history_index: 0,
+            group: "Default".to_string(),
+            pinned: false,
+            locked: false,
             url: u,
             is_game: false,
             game_id: None,
@@ -266,6 +635,16 @@ pub struct BrowserState {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub theme: Theme,
+    pub theme_mode: ThemeMode,
+    pub accent: AccentColor,
+    pub toolbar_layout: ToolbarLayout,
+    pub auto_hide_toolbar: bool,
+    pub translucent_chrome: bool,
+    pub home_bg: HomeBgPreset,
+    pub home_sections: Vec<(HomeSection, bool)>,
+    pub menu_pins: Vec<String>,
+    pub page_zoom_pct: u16,
+    pub tab_grid_view: bool,
     pub hand_mode: HandMode,
     pub one_hand_bottom_bar: bool,
     pub smooth_120fps: bool,
@@ -277,6 +656,12 @@ pub struct BrowserState {
     pub game_mode_open: bool,
     pub fullscreen: bool,
     pub recent_searches: Vec<String>,
+    pub history_log: Vec<HistoryEntry>,
+    pub reading_list: Vec<ReadingListItem>,
+    pub next_reading_id: u64,
+    pub favorites: Vec<FavoriteSite>,
+    pub closed_tabs: Vec<ClosedTabRecord>,
+    pub tab_groups: Vec<String>,
 }
 
 impl BrowserState {
@@ -287,6 +672,16 @@ impl BrowserState {
             tabs: vec![initial],
             active_tab: 0,
             theme: Theme::PureDark,
+            theme_mode: ThemeMode::Dark,
+            accent: AccentColor::Emerald,
+            toolbar_layout: ToolbarLayout::Bottom,
+            auto_hide_toolbar: true,
+            translucent_chrome: true,
+            home_bg: HomeBgPreset::Oled,
+            home_sections: HomeSection::default_layout(),
+            menu_pins: DEFAULT_MENU_PINS.iter().map(|s| s.to_string()).collect(),
+            page_zoom_pct: 100,
+            tab_grid_view: true,
             hand_mode: HandMode::Right,
             one_hand_bottom_bar: true,
             smooth_120fps: true,
@@ -298,6 +693,17 @@ impl BrowserState {
             game_mode_open: false,
             fullscreen: false,
             recent_searches: Vec::new(),
+            history_log: Vec::new(),
+            reading_list: Vec::new(),
+            next_reading_id: 1,
+            favorites: FavoriteSite::defaults(),
+            closed_tabs: Vec::new(),
+            tab_groups: vec![
+                "Default".to_string(),
+                "Gaming".to_string(),
+                "Work".to_string(),
+                "Reading".to_string(),
+            ],
         }
     }
 
@@ -386,6 +792,19 @@ impl BrowserState {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return false;
         };
+        if self.tabs[idx].locked {
+            return false;
+        }
+        let closing = &self.tabs[idx];
+        if !closing.is_private && closing.url != HOME_URL {
+            self.push_closed_tab(ClosedTabRecord {
+                url: closing.url.clone(),
+                title: closing.title.clone(),
+                group: closing.group.clone(),
+                is_game: closing.is_game,
+                game_id: closing.game_id,
+            });
+        }
         if self.tabs.len() == 1 {
             self.tabs[0] = Tab::new(self.tabs[0].id, HOME_URL, "Cairn Home");
             self.active_tab = 0;
@@ -396,6 +815,220 @@ impl BrowserState {
             self.active_tab = self.tabs.len() - 1;
         }
         true
+    }
+
+    pub fn push_closed_tab(&mut self, rec: ClosedTabRecord) {
+        self.closed_tabs.retain(|c| c.url != rec.url);
+        self.closed_tabs.insert(0, rec);
+        self.closed_tabs.truncate(16);
+    }
+
+    pub fn restore_last_closed_tab(&mut self) -> Option<u64> {
+        let rec = self.closed_tabs.first()?.clone();
+        self.closed_tabs.remove(0);
+        let id = self.open_tab(rec.url, rec.title);
+        let t = self.active_mut();
+        t.group = rec.group;
+        t.is_game = rec.is_game;
+        t.game_id = rec.game_id;
+        Some(id)
+    }
+
+    pub fn duplicate_active_tab(&mut self) -> u64 {
+        let src = self.active().clone();
+        let id = self.open_tab(src.url, src.title);
+        let t = self.active_mut();
+        t.history = src.history;
+        t.history_index = src.history_index;
+        t.group = src.group;
+        t.is_private = src.is_private;
+        t.is_game = src.is_game;
+        t.game_id = src.game_id;
+        id
+    }
+
+    pub fn toggle_pin_tab(&mut self, tab_id: u64) -> Option<bool> {
+        let t = self.tabs.iter_mut().find(|t| t.id == tab_id)?;
+        t.pinned = !t.pinned;
+        Some(t.pinned)
+    }
+
+    pub fn toggle_lock_tab(&mut self, tab_id: u64) -> Option<bool> {
+        let t = self.tabs.iter_mut().find(|t| t.id == tab_id)?;
+        t.locked = !t.locked;
+        Some(t.locked)
+    }
+
+    pub fn close_other_tabs(&mut self) -> usize {
+        let keep_id = self.active().id;
+        let before = self.tabs.len();
+        let closed: Vec<ClosedTabRecord> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned && !t.locked && !t.is_private)
+            .filter(|t| t.url != HOME_URL)
+            .map(|t| ClosedTabRecord {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                group: t.group.clone(),
+                is_game: t.is_game,
+                game_id: t.game_id,
+            })
+            .collect();
+        for rec in closed {
+            self.push_closed_tab(rec);
+        }
+        self.tabs
+            .retain(|t| t.id == keep_id || t.pinned || t.locked);
+        self.active_tab = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+        before.saturating_sub(self.tabs.len())
+    }
+
+    pub fn close_all_unlocked_tabs(&mut self) -> usize {
+        let before = self.tabs.len();
+        self.tabs.retain(|t| t.pinned || t.locked);
+        if self.tabs.is_empty() {
+            let id = self.next_tab_id;
+            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            self.tabs.push(Tab::new(id, HOME_URL, "Cairn Home"));
+        }
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        before.saturating_sub(self.tabs.len())
+    }
+
+    pub fn ensure_tab_group(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty()
+            && !self
+                .tab_groups
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(trimmed))
+        {
+            self.tab_groups.push(trimmed.to_string());
+        }
+    }
+
+    pub fn record_history(&mut self, url: &str, title: &str) {
+        if self.active().is_private || url.starts_with("cairn://") {
+            return;
+        }
+        if let Some(idx) = self.history_log.iter().position(|h| h.url == url) {
+            let mut item = self.history_log.remove(idx);
+            item.visits = item.visits.saturating_add(1);
+            if !title.trim().is_empty() {
+                item.title = title.trim().to_string();
+            }
+            self.history_log.insert(0, item);
+        } else {
+            self.history_log.insert(
+                0,
+                HistoryEntry {
+                    url: url.to_string(),
+                    title: if title.trim().is_empty() {
+                        url.to_string()
+                    } else {
+                        title.trim().to_string()
+                    },
+                    visits: 1,
+                },
+            );
+        }
+        self.history_log.truncate(60);
+    }
+
+    pub fn frequently_visited(&self, limit: usize) -> Vec<&HistoryEntry> {
+        let mut items: Vec<&HistoryEntry> = self.history_log.iter().collect();
+        items.sort_by_key(|e| std::cmp::Reverse(e.visits));
+        items.truncate(limit);
+        items
+    }
+
+    pub fn add_reading_list(&mut self, url: &str, title: &str) -> bool {
+        if self.active().is_private || !url.starts_with("http") {
+            return false;
+        }
+        if self.reading_list.iter().any(|r| r.url == url) {
+            return false;
+        }
+        let id = self.next_reading_id;
+        self.next_reading_id = self.next_reading_id.saturating_add(1);
+        self.reading_list.insert(
+            0,
+            ReadingListItem {
+                id,
+                url: url.to_string(),
+                title: if title.trim().is_empty() {
+                    url.to_string()
+                } else {
+                    title.trim().to_string()
+                },
+            },
+        );
+        self.reading_list.truncate(40);
+        true
+    }
+
+    pub fn remove_reading_list(&mut self, id: u64) -> bool {
+        let before = self.reading_list.len();
+        self.reading_list.retain(|r| r.id != id);
+        self.reading_list.len() < before
+    }
+
+    pub fn toggle_favorite_site(&mut self, url: &str, title: &str) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|f| f.url == url) {
+            self.favorites.remove(pos);
+            return false;
+        }
+        let mono: String = title
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        self.favorites.push(FavoriteSite {
+            url: url.to_string(),
+            title: title.trim().to_string(),
+            monogram: if mono.is_empty() {
+                "S".to_string()
+            } else {
+                mono
+            },
+        });
+        true
+    }
+
+    pub fn toggle_home_section(&mut self, section: HomeSection) {
+        if let Some((_, vis)) = self.home_sections.iter_mut().find(|(s, _)| *s == section) {
+            *vis = !*vis;
+        }
+    }
+
+    pub fn move_home_section(&mut self, idx: usize, up: bool) {
+        if up && idx > 0 && idx < self.home_sections.len() {
+            self.home_sections.swap(idx, idx - 1);
+        } else if !up && idx + 1 < self.home_sections.len() {
+            self.home_sections.swap(idx, idx + 1);
+        }
+    }
+
+    pub fn toggle_menu_pin(&mut self, id: &str) {
+        if let Some(pos) = self.menu_pins.iter().position(|p| p == id) {
+            self.menu_pins.remove(pos);
+        } else if ALL_MENU_ACTIONS.iter().any(|(aid, _, _)| *aid == id) {
+            self.menu_pins.push(id.to_string());
+        }
+    }
+
+    pub fn adjust_zoom(&mut self, delta: i16) -> u16 {
+        let next = (self.page_zoom_pct as i16 + delta).clamp(80, 160);
+        self.page_zoom_pct = next as u16;
+        self.page_zoom_pct
+    }
+
+    pub fn clear_browsing_history(&mut self) {
+        self.history_log.clear();
+        self.recent_searches.clear();
+        self.closed_tabs.clear();
     }
 
     /// Close all private tabs and return their removed tab IDs (for WebView cleanup).
@@ -433,6 +1066,43 @@ impl BrowserState {
         let mut o = Json::object();
         o.insert("theme", Json::String(self.theme.as_str().to_string()));
         o.insert(
+            "theme_mode",
+            Json::String(self.theme_mode.as_str().to_string()),
+        );
+        o.insert("accent", Json::String(self.accent.as_str().to_string()));
+        o.insert(
+            "toolbar_layout",
+            Json::String(self.toolbar_layout.as_str().to_string()),
+        );
+        o.insert("auto_hide_toolbar", Json::Bool(self.auto_hide_toolbar));
+        o.insert("translucent_chrome", Json::Bool(self.translucent_chrome));
+        o.insert("home_bg", Json::String(self.home_bg.as_str().to_string()));
+        o.insert(
+            "home_sections",
+            Json::Array(
+                self.home_sections
+                    .iter()
+                    .map(|(s, vis)| {
+                        let mut so = Json::object();
+                        so.insert("id", Json::String(s.as_str().to_string()));
+                        so.insert("visible", Json::Bool(*vis));
+                        so
+                    })
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "menu_pins",
+            Json::Array(
+                self.menu_pins
+                    .iter()
+                    .map(|p| Json::String(p.clone()))
+                    .collect(),
+            ),
+        );
+        o.insert("page_zoom_pct", Json::Number(self.page_zoom_pct as f64));
+        o.insert("tab_grid_view", Json::Bool(self.tab_grid_view));
+        o.insert(
             "hand_mode",
             Json::String(self.hand_mode.as_str().to_string()),
         );
@@ -449,6 +1119,60 @@ impl BrowserState {
                 self.recent_searches
                     .iter()
                     .map(|s| Json::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "history_log",
+            Json::Array(
+                self.history_log
+                    .iter()
+                    .map(|h| {
+                        let mut ho = Json::object();
+                        ho.insert("url", Json::String(h.url.clone()));
+                        ho.insert("title", Json::String(h.title.clone()));
+                        ho.insert("visits", Json::Number(h.visits as f64));
+                        ho
+                    })
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "reading_list",
+            Json::Array(
+                self.reading_list
+                    .iter()
+                    .map(|r| {
+                        let mut ro = Json::object();
+                        ro.insert("id", Json::Number(r.id as f64));
+                        ro.insert("url", Json::String(r.url.clone()));
+                        ro.insert("title", Json::String(r.title.clone()));
+                        ro
+                    })
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "favorites",
+            Json::Array(
+                self.favorites
+                    .iter()
+                    .map(|f| {
+                        let mut fo = Json::object();
+                        fo.insert("url", Json::String(f.url.clone()));
+                        fo.insert("title", Json::String(f.title.clone()));
+                        fo.insert("monogram", Json::String(f.monogram.clone()));
+                        fo
+                    })
+                    .collect(),
+            ),
+        );
+        o.insert(
+            "tab_groups",
+            Json::Array(
+                self.tab_groups
+                    .iter()
+                    .map(|g| Json::String(g.clone()))
                     .collect(),
             ),
         );
@@ -475,6 +1199,57 @@ impl BrowserState {
             } else {
                 Theme::PureDark
             };
+        }
+        if let Some(tm) = json.get("theme_mode").and_then(Json::as_str) {
+            self.theme_mode = ThemeMode::parse(tm);
+        }
+        if let Some(ac) = json.get("accent").and_then(Json::as_str) {
+            self.accent = AccentColor::parse(ac);
+        }
+        if let Some(tl) = json.get("toolbar_layout").and_then(Json::as_str) {
+            self.toolbar_layout = ToolbarLayout::parse(tl);
+        }
+        if let Some(v) = json.get("auto_hide_toolbar").and_then(Json::as_bool) {
+            self.auto_hide_toolbar = v;
+        }
+        if let Some(v) = json.get("translucent_chrome").and_then(Json::as_bool) {
+            self.translucent_chrome = v;
+        }
+        if let Some(bg) = json.get("home_bg").and_then(Json::as_str) {
+            self.home_bg = HomeBgPreset::parse(bg);
+        }
+        if let Some(arr) = json.get("home_sections").and_then(Json::as_array) {
+            let mut loaded = Vec::new();
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(Json::as_str)
+                    && let Some(sec) = HomeSection::parse(id)
+                {
+                    let vis = item.get("visible").and_then(Json::as_bool).unwrap_or(true);
+                    if !loaded.iter().any(|(s, _)| *s == sec) {
+                        loaded.push((sec, vis));
+                    }
+                }
+            }
+            for (sec, vis) in HomeSection::default_layout() {
+                if !loaded.iter().any(|(s, _)| *s == sec) {
+                    loaded.push((sec, vis));
+                }
+            }
+            self.home_sections = loaded;
+        }
+        if let Some(arr) = json.get("menu_pins").and_then(Json::as_array) {
+            self.menu_pins = arr
+                .iter()
+                .filter_map(Json::as_str)
+                .filter(|id| ALL_MENU_ACTIONS.iter().any(|(aid, _, _)| aid == id))
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(z) = json.get("page_zoom_pct").and_then(Json::as_f64) {
+            self.page_zoom_pct = (z.round() as u16).clamp(80, 160);
+        }
+        if let Some(v) = json.get("tab_grid_view").and_then(Json::as_bool) {
+            self.tab_grid_view = v;
         }
         if let Some(h) = json.get("hand_mode").and_then(Json::as_str) {
             self.hand_mode = HandMode::parse(h);
@@ -508,6 +1283,76 @@ impl BrowserState {
                 .take(12)
                 .collect();
         }
+        if let Some(arr) = json.get("history_log").and_then(Json::as_array) {
+            self.history_log = arr
+                .iter()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(Json::as_str)?.to_string();
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or(&url)
+                        .to_string();
+                    let visits = item
+                        .get("visits")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1.0)
+                        .max(1.0) as u32;
+                    Some(HistoryEntry { url, title, visits })
+                })
+                .take(60)
+                .collect();
+        }
+        if let Some(arr) = json.get("reading_list").and_then(Json::as_array) {
+            let mut max_id = 0u64;
+            self.reading_list = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Json::as_f64).unwrap_or(1.0) as u64;
+                    max_id = max_id.max(id);
+                    let url = item.get("url").and_then(Json::as_str)?.to_string();
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or(&url)
+                        .to_string();
+                    Some(ReadingListItem { id, url, title })
+                })
+                .take(40)
+                .collect();
+            self.next_reading_id = max_id.saturating_add(1);
+        }
+        if let Some(arr) = json.get("favorites").and_then(Json::as_array) {
+            let loaded: Vec<FavoriteSite> = arr
+                .iter()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(Json::as_str)?.to_string();
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or(&url)
+                        .to_string();
+                    let monogram = item
+                        .get("monogram")
+                        .and_then(Json::as_str)
+                        .unwrap_or("S")
+                        .to_string();
+                    Some(FavoriteSite {
+                        url,
+                        title,
+                        monogram,
+                    })
+                })
+                .collect();
+            if !loaded.is_empty() {
+                self.favorites = loaded;
+            }
+        }
+        if let Some(arr) = json.get("tab_groups").and_then(Json::as_array) {
+            for g in arr.iter().filter_map(Json::as_str) {
+                self.ensure_tab_group(g);
+            }
+        }
     }
 
     pub fn tabs_json(&self) -> Json {
@@ -520,6 +1365,9 @@ impl BrowserState {
                     o.insert("id", Json::Number(t.id as f64));
                     o.insert("title", Json::String(t.title.clone()));
                     o.insert("url", Json::String(t.url.clone()));
+                    o.insert("group", Json::String(t.group.clone()));
+                    o.insert("pinned", Json::Bool(t.pinned));
+                    o.insert("locked", Json::Bool(t.locked));
                     o.insert("active", Json::Bool(idx == self.active_tab));
                     o.insert("is_game", Json::Bool(t.is_game));
                     o.insert("is_private", Json::Bool(t.is_private));
@@ -832,5 +1680,65 @@ mod tests {
         assert_eq!(st.back_action(false), BackOutcome::ExitFullscreen);
         assert!(!st.fullscreen);
         assert!(st.tabs.iter().any(|t| t.id == tab2 && t.url == HOME_URL));
+    }
+
+    #[test]
+    fn safari_layout_tabs_home_reading_list_and_persistence() {
+        let mut st = BrowserState::new(PathBuf::from("/tmp"));
+        st.toolbar_layout = ToolbarLayout::Compact;
+        st.accent = AccentColor::Sky;
+        st.theme_mode = ThemeMode::System;
+        st.home_bg = HomeBgPreset::Midnight;
+        st.adjust_zoom(15);
+        assert_eq!(st.page_zoom_pct, 115);
+        st.toggle_home_section(HomeSection::Downloads);
+        st.move_home_section(2, true);
+        st.toggle_menu_pin("zoom_in");
+        st.ensure_tab_group("Research");
+
+        let t2 = st.open_tab("https://example.org/article", "Article");
+        st.active_mut().group = "Research".to_string();
+        st.record_history("https://example.org/article", "Article");
+        st.record_history("https://example.org/article", "Article");
+        assert_eq!(st.frequently_visited(1)[0].visits, 2);
+        assert!(st.add_reading_list("https://example.org/article", "Article"));
+        assert!(!st.add_reading_list("https://example.org/article", "Article"));
+
+        // Locked tab cannot be accidentally closed.
+        assert_eq!(st.toggle_lock_tab(t2), Some(true));
+        assert!(!st.close_tab(t2));
+        assert_eq!(st.toggle_lock_tab(t2), Some(false));
+        let dup = st.duplicate_active_tab();
+        assert_eq!(st.tabs.len(), 3);
+        assert!(st.close_tab(dup));
+        assert_eq!(st.closed_tabs.len(), 1);
+        assert!(st.restore_last_closed_tab().is_some());
+        assert_eq!(st.tabs.len(), 3);
+        assert_eq!(st.close_other_tabs(), 2);
+
+        // Private tabs never record history or reading list.
+        let _ = st.open_private_tab();
+        st.record_history("https://secret.test/", "Secret");
+        assert!(!st.add_reading_list("https://secret.test/", "Secret"));
+        assert!(
+            !st.history_log
+                .iter()
+                .any(|h| h.url == "https://secret.test/")
+        );
+
+        // Round-trip persistence check.
+        let tmp = std::env::temp_dir().join("cairn_state_v15_test.json");
+        st.save_prefs(&tmp).unwrap();
+        let mut st2 = BrowserState::new(PathBuf::from("/tmp"));
+        st2.load_prefs(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(st2.toolbar_layout, ToolbarLayout::Compact);
+        assert_eq!(st2.accent, AccentColor::Sky);
+        assert_eq!(st2.theme_mode, ThemeMode::System);
+        assert_eq!(st2.home_bg, HomeBgPreset::Midnight);
+        assert_eq!(st2.page_zoom_pct, 115);
+        assert_eq!(st2.reading_list.len(), 1);
+        assert!(st2.tab_groups.iter().any(|g| g == "Research"));
+        assert!(st2.menu_pins.iter().any(|p| p == "zoom_in"));
     }
 }

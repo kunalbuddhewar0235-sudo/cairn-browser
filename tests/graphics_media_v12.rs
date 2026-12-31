@@ -205,3 +205,66 @@ fn simulated_android_viewport_keyboard_and_lifecycle_pipeline() {
         Some(true)
     );
 }
+
+#[test]
+fn reader_mode_media_controls_and_webgpu_lifecycle_end_to_end() {
+    let mut eng = CairnPageEngine::new(true, true, false);
+    let html = r#"<!doctype html><html><head><title>Article</title></head><body>
+        <nav>Skip Nav Menu</nav>
+        <h1>Main Heading</h1>
+        <h2>Sub Heading</h2>
+        <p>Clean body paragraph extracted without clutter.</p>
+        <script>
+          const out = [];
+          navigator.gpu.requestAdapter({ forceFallbackAdapter: true }).then(async a => {
+            const dev = await a.requestDevice();
+            const b = dev.createBuffer({ size: 16, usage: 0 });
+            const bgl = dev.createBindGroupLayout({ entries: [] });
+            const _pl = dev.createPipelineLayout({ bindGroupLayouts: [bgl] });
+            const bg = dev.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: b } }] });
+            const cs = dev.createShaderModule({ code: '@compute @workgroup_size(1) fn main() {}' });
+            const pipe = dev.createComputePipeline({ compute: { module: cs, entryPoint: 'main' } });
+            const enc = dev.createCommandEncoder();
+            const pass = enc.beginComputePass();
+            pass.setPipeline(pipe);
+            pass.setBindGroup(0, bg);
+            pass.end();
+            const t = dev.createTexture({ size: [8, 8] });
+            b.destroy();
+            t.destroy();
+            const lostPromise = dev.lost.then(info => console.log('LOST=' + info.reason));
+            dev.destroy();
+            await lostPromise;
+            console.log('BG_ID=' + (bg._id > 0));
+          });
+        </script>
+    </body></html>"#;
+    let res = eng.load_html(
+        "https://example.invalid/post",
+        html,
+        720,
+        1280,
+        2.0,
+        true,
+        false,
+        |_, _| true,
+    );
+    let logs = res.console_logs.join(" | ");
+    assert!(
+        logs.contains("LOST=destroyed"),
+        "device.lost failed: {logs}"
+    );
+    assert!(
+        logs.contains("BG_ID=true"),
+        "createBindGroup failed: {logs}"
+    );
+
+    let reader = eng.extract_reader_html(true, "#34d399");
+    assert!(reader.contains("Main Heading"));
+    assert!(reader.contains("Clean body paragraph"));
+    assert!(reader.contains("Contents"));
+    assert!(!reader.contains("Skip Nav Menu"));
+
+    eng.dispatch_media_control("speed_15");
+    eng.dispatch_media_control("mute");
+}

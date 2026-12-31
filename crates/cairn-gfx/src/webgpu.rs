@@ -12,9 +12,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+fn hash_wgsl(code: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    code.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgslDiagnostic {
@@ -123,19 +131,31 @@ pub struct GpuTexture {
     pub rgba: Vec<u8>,
 }
 
-/// Real Rust-backed WebGPU device holding buffers, textures, WGSL shaders, and pipelines.
+/// Real Rust-backed WebGPU device holding buffers, textures, bind groups, cached WGSL shaders & pipelines.
 pub struct WebGpuDevice {
     pub adapter: GpuAdapterInfo,
     next_id: u32,
     buffers: HashMap<u32, Vec<u8>>,
     textures: HashMap<u32, GpuTexture>,
     shaders: HashMap<u32, (String, Vec<WgslDiagnostic>)>,
+    shader_hash_index: HashMap<u64, u32>,
     pub compute_pipelines: HashMap<u32, (u32, String)>,
+    compute_pipe_index: HashMap<(u32, String), u32>,
     pub render_pipelines: HashMap<u32, (u32, String, String)>,
+    render_pipe_index: HashMap<(u32, String, String), u32>,
+    pub bind_groups: HashMap<u32, Vec<(u32, u32)>>,
+    pub shader_cache_hits: usize,
+    pub pipeline_cache_hits: usize,
+    pub lost_reason: Option<String>,
+    pub destroyed: bool,
     canvas_texture: Option<u32>,
     pub submitted_commands: usize,
     #[cfg(feature = "gpu-vulkan")]
     wgpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+    #[cfg(feature = "gpu-vulkan")]
+    wgpu_compute_cache: HashMap<u32, (wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    #[cfg(feature = "gpu-vulkan")]
+    wgpu_render_cache: HashMap<u32, wgpu::RenderPipeline>,
 }
 
 impl WebGpuDevice {
@@ -166,11 +186,21 @@ impl WebGpuDevice {
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
                 shaders: HashMap::new(),
+                shader_hash_index: HashMap::new(),
                 compute_pipelines: HashMap::new(),
+                compute_pipe_index: HashMap::new(),
                 render_pipelines: HashMap::new(),
+                render_pipe_index: HashMap::new(),
+                bind_groups: HashMap::new(),
+                shader_cache_hits: 0,
+                pipeline_cache_hits: 0,
+                lost_reason: None,
+                destroyed: false,
                 canvas_texture: None,
                 submitted_commands: 0,
                 wgpu_ctx,
+                wgpu_compute_cache: HashMap::new(),
+                wgpu_render_cache: HashMap::new(),
             });
         }
 
@@ -183,12 +213,24 @@ impl WebGpuDevice {
             buffers: HashMap::new(),
             textures: HashMap::new(),
             shaders: HashMap::new(),
+            shader_hash_index: HashMap::new(),
             compute_pipelines: HashMap::new(),
+            compute_pipe_index: HashMap::new(),
             render_pipelines: HashMap::new(),
+            render_pipe_index: HashMap::new(),
+            bind_groups: HashMap::new(),
+            shader_cache_hits: 0,
+            pipeline_cache_hits: 0,
+            lost_reason: None,
+            destroyed: false,
             canvas_texture: None,
             submitted_commands: 0,
             #[cfg(feature = "gpu-vulkan")]
             wgpu_ctx: None,
+            #[cfg(feature = "gpu-vulkan")]
+            wgpu_compute_cache: HashMap::new(),
+            #[cfg(feature = "gpu-vulkan")]
+            wgpu_render_cache: HashMap::new(),
         })
     }
 
@@ -249,6 +291,38 @@ impl WebGpuDevice {
         self.buffers.remove(&id);
     }
 
+    pub fn destroy_texture(&mut self, id: u32) {
+        self.textures.remove(&id);
+        if self.canvas_texture == Some(id) {
+            self.canvas_texture = None;
+        }
+    }
+
+    pub fn create_bind_group(&mut self, entries: Vec<(u32, u32)>) -> u32 {
+        let id = self.alloc_id();
+        self.bind_groups.insert(id, entries);
+        id
+    }
+
+    pub fn simulate_device_loss(&mut self, reason: &str) {
+        self.lost_reason = Some(reason.to_string());
+        self.destroy();
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+        self.buffers.clear();
+        self.textures.clear();
+        self.bind_groups.clear();
+        self.canvas_texture = None;
+        #[cfg(feature = "gpu-vulkan")]
+        {
+            self.wgpu_compute_cache.clear();
+            self.wgpu_render_cache.clear();
+            self.wgpu_ctx = None;
+        }
+    }
+
     pub fn create_texture(&mut self, width: u32, height: u32) -> u32 {
         let w = width.clamp(1, 2048);
         let h = height.clamp(1, 2048);
@@ -306,9 +380,18 @@ impl WebGpuDevice {
     }
 
     pub fn create_shader_module(&mut self, wgsl_code: String) -> (u32, Vec<WgslDiagnostic>) {
+        let h = hash_wgsl(&wgsl_code);
+        if let Some(&existing) = self.shader_hash_index.get(&h)
+            && let Some((src, diags)) = self.shaders.get(&existing)
+            && src == &wgsl_code
+        {
+            self.shader_cache_hits = self.shader_cache_hits.saturating_add(1);
+            return (existing, diags.clone());
+        }
         let diags = validate_wgsl(&wgsl_code);
         let id = self.alloc_id();
         self.shaders.insert(id, (wgsl_code, diags.clone()));
+        self.shader_hash_index.insert(h, id);
         (id, diags)
     }
 
@@ -320,8 +403,14 @@ impl WebGpuDevice {
     }
 
     pub fn create_compute_pipeline(&mut self, shader_id: u32, entry: String) -> u32 {
+        let key = (shader_id, entry.clone());
+        if let Some(&existing) = self.compute_pipe_index.get(&key) {
+            self.pipeline_cache_hits = self.pipeline_cache_hits.saturating_add(1);
+            return existing;
+        }
         let id = self.alloc_id();
         self.compute_pipelines.insert(id, (shader_id, entry));
+        self.compute_pipe_index.insert(key, id);
         id
     }
 
@@ -331,20 +420,29 @@ impl WebGpuDevice {
         vs_entry: String,
         fs_entry: String,
     ) -> u32 {
+        let key = (shader_id, vs_entry.clone(), fs_entry.clone());
+        if let Some(&existing) = self.render_pipe_index.get(&key) {
+            self.pipeline_cache_hits = self.pipeline_cache_hits.saturating_add(1);
+            return existing;
+        }
         let id = self.alloc_id();
         self.render_pipelines
             .insert(id, (shader_id, vs_entry, fs_entry));
+        self.render_pipe_index.insert(key, id);
         id
     }
 
     /// Execute a real WGSL `@compute` shader bound at `@group(0) @binding(0)` (`read_write`
-    /// storage buffer) on `wgpu` Vulkan and read results back into `storage_buf_id`.
+    /// storage buffer) on `wgpu` Vulkan (reusing compiled pipelines) and read results back.
     pub fn dispatch_compute(
         &mut self,
         pipeline_id: u32,
         storage_buf_id: u32,
         workgroups: (u32, u32, u32),
     ) -> Result<bool, String> {
+        if self.destroyed || self.lost_reason.is_some() {
+            return Err("WebGPU device is lost or destroyed".into());
+        }
         let Some((shader_id, entry)) = self.compute_pipelines.get(&pipeline_id).cloned() else {
             return Err("invalid compute pipeline id".into());
         };
@@ -366,10 +464,43 @@ impl WebGpuDevice {
 
         #[cfg(feature = "gpu-vulkan")]
         if let Some((device, queue)) = self.wgpu_ctx.as_ref() {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("cairn-webgpu-compute"),
-                source: wgpu::ShaderSource::Wgsl(wgsl_code.into()),
-            });
+            let (bgl, pipeline) = self
+                .wgpu_compute_cache
+                .entry(pipeline_id)
+                .or_insert_with(|| {
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("cairn-webgpu-compute"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl_code.into()),
+                    });
+                    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("cairn-compute-bgl"),
+                        entries: &[wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        }],
+                    });
+                    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("cairn-compute-pl"),
+                        bind_group_layouts: &[Some(&bgl)],
+                        immediate_size: 0,
+                    });
+                    let pipeline =
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("cairn-compute-pipe"),
+                            layout: Some(&pl),
+                            module: &shader,
+                            entry_point: Some(&entry),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                    (bgl, pipeline)
+                });
             let storage = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cairn-storage"),
                 size: input.len() as u64,
@@ -385,35 +516,9 @@ impl WebGpuDevice {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("cairn-compute-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("cairn-compute-pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("cairn-compute-pipe"),
-                layout: Some(&pl),
-                module: &shader,
-                entry_point: Some(&entry),
-                compilation_options: Default::default(),
-                cache: None,
-            });
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cairn-compute-bg"),
-                layout: &bgl,
+                layout: bgl,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: storage.as_entire_binding(),
@@ -427,7 +532,7 @@ impl WebGpuDevice {
                     label: Some("cairn-compute-pass"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(&pipeline);
+                cpass.set_pipeline(pipeline);
                 cpass.set_bind_group(0, &bg, &[]);
                 cpass.dispatch_workgroups(
                     workgroups.0.max(1),
@@ -454,9 +559,7 @@ impl WebGpuDevice {
         Err("no Vulkan compute device active on this host".into())
     }
 
-    /// Execute a real WGSL `@vertex` + `@fragment` render pass into `tex_id`.
-    /// Returns `Ok(true)` when executed on `wgpu` Vulkan, or `Ok(false)` when only
-    /// software clear ran (no Vulkan backend active).
+    /// Execute a real WGSL `@vertex` + `@fragment` render pass into `tex_id` (reusing cached pipelines).
     pub fn render_pass(
         &mut self,
         pipeline_id: u32,
@@ -464,6 +567,9 @@ impl WebGpuDevice {
         clear: [f64; 4],
         vertex_count: u32,
     ) -> Result<bool, String> {
+        if self.destroyed || self.lost_reason.is_some() {
+            return Err("WebGPU device is lost or destroyed".into());
+        }
         let Some((shader_id, vs_entry, fs_entry)) =
             self.render_pipelines.get(&pipeline_id).cloned()
         else {
@@ -482,40 +588,45 @@ impl WebGpuDevice {
 
         #[cfg(feature = "gpu-vulkan")]
         if let Some((device, queue)) = self.wgpu_ctx.as_ref() {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("cairn-webgpu-render"),
-                source: wgpu::ShaderSource::Wgsl(wgsl_code.into()),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("cairn-render-pl"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("cairn-render-pipe"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(&vs_entry),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(&fs_entry),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+            let pipeline = self
+                .wgpu_render_cache
+                .entry(pipeline_id)
+                .or_insert_with(|| {
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("cairn-webgpu-render"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl_code.into()),
+                    });
+                    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("cairn-render-pl"),
+                        bind_group_layouts: &[],
+                        immediate_size: 0,
+                    });
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("cairn-render-pipe"),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &shader,
+                            entry_point: Some(&vs_entry),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some(&fs_entry),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                });
             let size = wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -566,7 +677,7 @@ impl WebGpuDevice {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rpass.set_pipeline(&pipeline);
+                rpass.set_pipeline(pipeline);
                 rpass.draw(0..vertex_count, 0..1);
             }
             enc.copy_texture_to_buffer(
@@ -641,6 +752,27 @@ mod tests {
         let img = dev.canvas_decoded_image().unwrap();
         assert_eq!(img.width, 4);
         assert!(img.rgba[1] > 180);
+
+        // Shader/pipeline cache deduplication + bind group + destroy + device-loss recovery check.
+        let wgsl = "@compute @workgroup_size(1) fn main() {}";
+        let (s1, _) = dev.create_shader_module(wgsl.into());
+        let (s2, _) = dev.create_shader_module(wgsl.into());
+        assert_eq!(s1, s2);
+        assert_eq!(dev.shader_cache_hits, 1);
+        let p1 = dev.create_compute_pipeline(s1, "main".into());
+        let p2 = dev.create_compute_pipeline(s1, "main".into());
+        assert_eq!(p1, p2);
+        assert_eq!(dev.pipeline_cache_hits, 1);
+        let bg = dev.create_bind_group(vec![(0, b1)]);
+        assert!(dev.bind_groups.contains_key(&bg));
+        dev.destroy_buffer(b1);
+        assert!(dev.read_buffer(b1).is_empty());
+        dev.destroy_texture(t);
+        assert!(dev.canvas_decoded_image().is_none());
+        dev.simulate_device_loss("context-lost");
+        assert!(dev.destroyed);
+        assert_eq!(dev.lost_reason.as_deref(), Some("context-lost"));
+        assert!(dev.dispatch_compute(p1, b2, (1, 1, 1)).is_err());
     }
 
     #[cfg(feature = "gpu-vulkan")]
@@ -676,6 +808,17 @@ mod tests {
             .map(|&b| u32::from_le_bytes(b))
             .collect();
         assert_eq!(out, vec![9, 11, 13, 27]);
+
+        // Second dispatch reuses cached wgpu::ComputePipeline cleanly.
+        assert!(dev.dispatch_compute(cp, buf, (4, 1, 1)).unwrap());
+        let out2: Vec<u32> = dev
+            .read_buffer(buf)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect();
+        assert_eq!(out2, vec![25, 29, 33, 61]);
 
         // 2. Real WGSL fullscreen triangle render pass into RGBA8 texture.
         let render_wgsl = r#"

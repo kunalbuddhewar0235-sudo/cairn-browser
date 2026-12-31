@@ -761,6 +761,48 @@ fn host_gpu_bind_canvas(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     Ok(JsValue::undefined())
 }
 
+fn host_gpu_buf_destroy(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (did, bid) = (uarg(args, 0, ctx), uarg(args, 1, ctx));
+    with_host(|h| {
+        if let Some(d) = h.gpu_devices.get_mut(&did) {
+            d.destroy_buffer(bid);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gpu_tex_destroy(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (did, tid) = (uarg(args, 0, ctx), uarg(args, 1, ctx));
+    with_host(|h| {
+        if let Some(d) = h.gpu_devices.get_mut(&did) {
+            d.destroy_texture(tid);
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
+fn host_gpu_bind_group(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (did, binding, res_id) = (uarg(args, 0, ctx), uarg(args, 1, ctx), uarg(args, 2, ctx));
+    let bg_id = with_host(|h| {
+        h.gpu_devices
+            .get_mut(&did)
+            .map(|d| d.create_bind_group(vec![(binding, res_id)]))
+    })
+    .flatten()
+    .unwrap_or(0);
+    Ok(JsValue::from(bg_id as i32))
+}
+
+fn host_gpu_device_destroy(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let did = uarg(args, 0, ctx);
+    with_host(|h| {
+        if let Some(d) = h.gpu_devices.get_mut(&did) {
+            d.destroy();
+        }
+    });
+    Ok(JsValue::undefined())
+}
+
 fn host_gpu_dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let (did, pid, bid, wx, wy, wz) = (
         uarg(args, 0, ctx),
@@ -885,7 +927,7 @@ function __cairn_gpu_mk_buf(did, desc) {
     getMappedRange() { return new Uint8Array(__cairn_gpu_buf_read(did, bid)).buffer; },
     mapAsync() { return Promise.resolve(); },
     unmap() {},
-    destroy() {},
+    destroy() { __cairn_gpu_buf_destroy(did, bid); },
   };
 }
 function __cairn_gpu_mk_tex(did, desc) {
@@ -897,13 +939,19 @@ function __cairn_gpu_mk_tex(did, desc) {
     _id: tid, width: w, height: h,
     createView() { return { _texId: tid }; },
     readPixels() { return __cairn_gpu_tex_read(did, tid); },
-    destroy() {},
+    destroy() { __cairn_gpu_tex_destroy(did, tid); },
   };
 }
 function __cairn_gpu_mk_device(did, info) {
+  let resolveLost = null;
+  const lost = new Promise(res => { resolveLost = res; });
   return {
     _id: did,
     label: info.hasVulkanCompute ? 'cairn-wgpu-vulkan-device' : 'cairn-software-fallback-device',
+    features: new Set(),
+    limits: { maxTextureDimension2D: info.maxTextureDimension2D || 2048 },
+    lost,
+    onuncapturederror: null,
     queue: {
       writeBuffer(buf, off, data) {
         const u8 = data && data.buffer ? new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength) : new Uint8Array(data || 0);
@@ -914,6 +962,16 @@ function __cairn_gpu_mk_device(did, info) {
     },
     createBuffer(desc) { return __cairn_gpu_mk_buf(did, desc); },
     createTexture(desc) { return __cairn_gpu_mk_tex(did, desc); },
+    createBindGroupLayout(desc) { return { _entries: (desc && desc.entries) || [] }; },
+    createPipelineLayout(desc) { return { _layouts: (desc && desc.bindGroupLayouts) || [] }; },
+    createBindGroup(desc) {
+      const entries = (desc && desc.entries) || [];
+      const first = entries[0] || {};
+      const res = first.resource || {};
+      const rid = (res.buffer && res.buffer._id) || res._texId || 0;
+      const bgId = __cairn_gpu_bind_group(did, first.binding | 0, rid | 0);
+      return { _id: bgId, _firstBufId: (res.buffer && res.buffer._id) || 0 };
+    },
     createShaderModule(desc) {
       const code = String((desc && desc.code) || '');
       const sid = __cairn_gpu_shader_create(did, code);
@@ -943,10 +1001,19 @@ function __cairn_gpu_mk_device(did, info) {
     createCommandEncoder() {
       let curPipe = 0;
       let curTex = 0;
+      let curBuf = 0;
       let curClear = [0, 0, 0, 1];
       return {
         copyBufferToBuffer(src, so, dst, dof, sz) { __cairn_gpu_buf_copy(did, src._id, so | 0, dst._id, dof | 0, sz | 0); },
         clearBuffer(buf, off, sz) { __cairn_gpu_buf_clear(did, buf._id, off | 0, (sz === undefined ? buf.size : sz) | 0); },
+        beginComputePass() {
+          return {
+            setPipeline(p) { curPipe = p._id; },
+            setBindGroup(_idx, bg) { if (bg && bg._firstBufId) curBuf = bg._firstBufId; },
+            dispatchWorkgroups(x, y, z) { if (curPipe && curBuf) __cairn_gpu_dispatch(did, curPipe, curBuf, x || 1, y || 1, z || 1); },
+            end() {},
+          };
+        },
         beginRenderPass(rpDesc) {
           const ca = rpDesc && rpDesc.colorAttachments && rpDesc.colorAttachments[0];
           curTex = (ca && ca.view && ca.view._texId) || 0;
@@ -954,6 +1021,7 @@ function __cairn_gpu_mk_device(did, info) {
           if (cv) curClear = [cv.r || 0, cv.g || 0, cv.b || 0, cv.a === undefined ? 1 : cv.a];
           return {
             setPipeline(p) { curPipe = p._id; },
+            setBindGroup() {},
             draw(vc) { if (curPipe && curTex) __cairn_gpu_render_pass(did, curPipe, curTex, curClear[0], curClear[1], curClear[2], curClear[3], vc | 0); },
             end() {},
           };
@@ -961,7 +1029,14 @@ function __cairn_gpu_mk_device(did, info) {
         finish() { return {}; },
       };
     },
-    destroy() {},
+    destroy() {
+      __cairn_gpu_device_destroy(did);
+      if (resolveLost) {
+        const fn = resolveLost;
+        resolveLost = null;
+        fn({ reason: 'destroyed', message: 'GPUDevice.destroy() called' });
+      }
+    },
   };
 }
 globalThis.__cairn_make_webgpu_ctx = function(canvasId) {
@@ -1088,13 +1163,22 @@ fn register_gpu_hosts(ctx: &mut Context) -> JsResult<()> {
     reg(ctx, "__cairn_gpu_buf_copy", host_gpu_buf_copy, 6)?;
     reg(ctx, "__cairn_gpu_buf_clear", host_gpu_buf_clear, 4)?;
     reg(ctx, "__cairn_gpu_buf_read", host_gpu_buf_read, 2)?;
+    reg(ctx, "__cairn_gpu_buf_destroy", host_gpu_buf_destroy, 2)?;
     reg(ctx, "__cairn_gpu_shader_create", host_gpu_shader_create, 2)?;
     reg(ctx, "__cairn_gpu_shader_diags", host_gpu_shader_diags, 2)?;
     reg(ctx, "__cairn_gpu_pipe_compute", host_gpu_pipe_compute, 3)?;
     reg(ctx, "__cairn_gpu_pipe_render", host_gpu_pipe_render, 4)?;
     reg(ctx, "__cairn_gpu_tex_create", host_gpu_tex_create, 3)?;
     reg(ctx, "__cairn_gpu_tex_read", host_gpu_tex_read, 2)?;
+    reg(ctx, "__cairn_gpu_tex_destroy", host_gpu_tex_destroy, 2)?;
+    reg(ctx, "__cairn_gpu_bind_group", host_gpu_bind_group, 3)?;
     reg(ctx, "__cairn_gpu_bind_canvas", host_gpu_bind_canvas, 3)?;
+    reg(
+        ctx,
+        "__cairn_gpu_device_destroy",
+        host_gpu_device_destroy,
+        1,
+    )?;
     reg(ctx, "__cairn_gpu_dispatch", host_gpu_dispatch, 6)?;
     reg(ctx, "__cairn_gpu_render_pass", host_gpu_render_pass, 8)?;
     Ok(())

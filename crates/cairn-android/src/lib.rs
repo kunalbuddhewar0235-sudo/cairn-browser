@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.14.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.15.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -20,6 +20,8 @@ pub fn android_backend_info() -> String {
     )
 }
 
+pub mod ui;
+
 #[cfg(target_os = "android")]
 #[allow(dead_code)]
 #[path = "../../../src/adblock.rs"]
@@ -34,6 +36,11 @@ mod bookmarks;
 #[allow(dead_code)]
 #[path = "../../../src/downloads.rs"]
 mod downloads;
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+#[path = "../../../src/engines.rs"]
+mod engines;
 
 #[cfg(target_os = "android")]
 #[allow(dead_code)]
@@ -55,17 +62,23 @@ mod android_entry {
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
     use cairn_engine::{CairnPageEngine, extract_host};
-    use cairn_gfx::vulkan_backend_status;
+    use cairn_gfx::{DecodedImage, vulkan_backend_status};
     use cairn_search::instant::compute_instant_answer;
     use ndk::native_window::NativeWindow;
 
     use super::adblock::{AdBlockEngine, FILTER_SOURCES, ResourceType, is_internal_host};
     use super::bookmarks::BookmarkStore;
     use super::downloads::DownloadManagerState;
+    use super::engines::SearchEngineRegistry;
     use super::games::{
         GameLibrary, GamePreview, PerfMonitor, PerfProfile, normalize_safe_game_url,
     };
-    use super::state::{HOME_URL, OmniboxAction, apply_navigation_safety, classify_omnibox};
+    use super::state::{
+        ALL_MENU_ACTIONS, AccentColor, BrowserState, ClosedTabRecord, HOME_URL, HomeBgPreset,
+        HomeSection, OmniboxAction, ThemeMode, ToolbarLayout, apply_navigation_safety,
+        classify_omnibox,
+    };
+    use super::ui::{self, DownloadCardView, HomeSectionData, TabCardView, ToolbarSpec, UiPalette};
 
     const MAX_TABS: usize = 12;
 
@@ -76,6 +89,8 @@ mod android_entry {
         AddGameUrl,
         SearchGames,
         SetGameLogo(u64),
+        AddEngine,
+        SearchTabs,
     }
 
     impl InputMode {
@@ -86,6 +101,8 @@ mod android_entry {
                 Self::AddGameUrl => "Paste game HTTPS URL",
                 Self::SearchGames => "Filter gaming hub",
                 Self::SetGameLogo(_) => "Manual logo HTTPS URL",
+                Self::AddEngine => "Name|https://site/search?q={query}",
+                Self::SearchTabs => "Filter open tabs",
             }
         }
     }
@@ -104,11 +121,16 @@ mod android_entry {
         title: String,
         history: Vec<String>,
         history_idx: usize,
+        group: String,
+        pinned: bool,
+        locked: bool,
         is_private: bool,
         is_game: bool,
         game_id: Option<u64>,
         saved_search_query: Option<String>,
+        thumb: Option<DecodedImage>,
         nav_seq: u64,
+        loading: bool,
         engine: CairnPageEngine,
     }
 
@@ -120,11 +142,16 @@ mod android_entry {
                 title: title.to_string(),
                 history: vec![url.to_string()],
                 history_idx: 0,
+                group: "Default".to_string(),
+                pinned: false,
+                locked: false,
                 is_private,
                 is_game: false,
                 game_id: None,
                 saved_search_query: None,
+                thumb: None,
                 nav_seq: 1,
+                loading: false,
                 engine: CairnPageEngine::new(true, true, is_private),
             }
         }
@@ -147,6 +174,7 @@ mod android_entry {
             self.is_game = false;
             self.game_id = None;
             self.saved_search_query = None;
+            self.loading = false;
             self.bump_nav_seq();
         }
     }
@@ -161,6 +189,10 @@ mod android_entry {
         desktop_viewport: bool,
         gamepad_open: bool,
         overlay_open: bool,
+        toolbar_collapsed: bool,
+        scroll_hide_accum: f32,
+        tab_group_filter: String,
+        tab_search_query: String,
         game_search_query: String,
         game_category: String,
         game_favs_only: bool,
@@ -169,6 +201,8 @@ mod android_entry {
         bg_tx: Sender<BgJobResult>,
         bg_rx: Receiver<BgJobResult>,
         status_banner: Option<String>,
+        prefs: BrowserState,
+        engines: SearchEngineRegistry,
         adblock: AdBlockEngine,
         bookmarks: BookmarkStore,
         downloads: DownloadManagerState,
@@ -183,6 +217,7 @@ mod android_entry {
         height: u32,
         dirty: bool,
         hud_dirty: bool,
+        composed_buf: Vec<u8>,
         hud_engine: CairnPageEngine,
         pad_engine: CairnPageEngine,
         last_touch_y: Option<f32>,
@@ -197,28 +232,37 @@ mod android_entry {
             let mut games = GameLibrary::with_defaults();
             let mut bookmarks = BookmarkStore::new();
             let mut downloads = DownloadManagerState::default();
+            let mut engines = SearchEngineRegistry::with_defaults();
+            let mut prefs = BrowserState::new(data_dir.clone().unwrap_or_default());
             if let Some(dir) = &data_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let ab_path = dir.join("adblock_cache.txt");
                 if ab_path.exists() {
                     let _ = adblock.load_cache(&ab_path);
                 }
+                prefs.load_prefs(&dir.join("prefs.json"));
+                engines = SearchEngineRegistry::load(&dir.join("engines.json"));
                 games = GameLibrary::load(&dir.join("games.json"));
                 bookmarks = BookmarkStore::load(&dir.join("bookmarks.json"));
                 downloads = DownloadManagerState::load(&dir.join("downloads.json"));
             }
+            let dark_mode = prefs.theme_mode.resolve_dark(true);
             let (bg_tx, bg_rx) = mpsc::channel();
             let perf = PerfMonitor::new(16.67, format!("probe: {}", vulkan_backend_status()));
             let mut app = Self {
                 tabs: vec![TabEntry::new(1, HOME_URL, "Cairn Home", false)],
                 next_tab_id: 2,
                 active: 0,
-                dark_mode: true,
+                dark_mode,
                 fullscreen: false,
                 game_mode_open: false,
                 desktop_viewport: false,
                 gamepad_open: false,
                 overlay_open: false,
+                toolbar_collapsed: false,
+                scroll_hide_accum: 0.0,
+                tab_group_filter: "All".to_string(),
+                tab_search_query: String::new(),
                 game_search_query: String::new(),
                 game_category: String::new(),
                 game_favs_only: false,
@@ -227,6 +271,8 @@ mod android_entry {
                 bg_tx,
                 bg_rx,
                 status_banner: None,
+                prefs,
+                engines,
                 adblock,
                 bookmarks,
                 downloads,
@@ -241,6 +287,7 @@ mod android_entry {
                 height: 2200,
                 dirty: true,
                 hud_dirty: true,
+                composed_buf: Vec::new(),
                 hud_engine: CairnPageEngine::new(false, true, false),
                 pad_engine: CairnPageEngine::new(false, true, false),
                 last_touch_y: None,
@@ -278,6 +325,74 @@ mod android_entry {
             {
                 let _ = AdBlockEngine::write_cache_atomic(&dir.join("adblock_cache.txt"), &payload);
             }
+        }
+
+        fn save_prefs(&self) {
+            if let Some(dir) = &self.data_dir {
+                let _ = self.prefs.save_prefs(&dir.join("prefs.json"));
+            }
+        }
+
+        fn save_engines(&self) {
+            if let Some(dir) = &self.data_dir {
+                let _ = self.engines.save(&dir.join("engines.json"));
+            }
+        }
+
+        fn ui_palette(&self) -> UiPalette<'_> {
+            let bg = self.prefs.home_bg.bg_hex(self.dark_mode);
+            let accent = self.prefs.accent.hex(self.dark_mode);
+            UiPalette::build(self.dark_mode, bg, accent, self.prefs.translucent_chrome)
+        }
+
+        fn toolbar_spec<'a>(&'a self, url: &'a str, host: &'a str) -> ToolbarSpec<'a> {
+            let idx = self.active_idx();
+            let t = &self.tabs[idx];
+            ToolbarSpec {
+                layout: self.prefs.toolbar_layout.as_str(),
+                tab_count: self.tabs.len(),
+                active_url: url,
+                active_host: host,
+                is_https: url.starts_with("https://"),
+                loading: t.loading,
+                can_back: t.history_idx > 0 || t.saved_search_query.is_some(),
+                can_forward: t.history_idx + 1 < t.history.len(),
+                fullscreen: self.fullscreen,
+                desktop_vp: self.desktop_viewport,
+                gamepad_open: self.gamepad_open,
+                collapsed: self.toolbar_collapsed,
+                zoom_pct: self.prefs.page_zoom_pct,
+            }
+        }
+
+        fn capture_active_thumb(&mut self) {
+            let idx = self.active_idx();
+            let (tw, th) = (96u32, 64u32);
+            let t = &mut self.tabs[idx];
+            let vw = t.engine.viewport_w.max(1);
+            let vh = t.engine.viewport_h.max(1);
+            let src = t
+                .engine
+                .render_frame_slice(vw, vh, t.engine.dpr.max(1.0), self.dark_mode);
+            let needed = (vw as usize) * (vh as usize) * 4;
+            if src.len() < needed {
+                return;
+            }
+            let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+            for dy in 0..th as usize {
+                let sy = (dy * vh as usize) / th as usize;
+                for dx in 0..tw as usize {
+                    let sx = (dx * vw as usize) / tw as usize;
+                    let si = (sy * vw as usize + sx) * 4;
+                    let di = (dy * tw as usize + dx) * 4;
+                    out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            t.thumb = Some(DecodedImage {
+                width: tw,
+                height: th,
+                rgba: out,
+            });
         }
 
         fn game_exception_host(&self, tab_idx: usize) -> Option<String> {
@@ -345,12 +460,14 @@ mod android_entry {
                 self.status_banner = Some("Tab limit reached (12)".to_string());
                 return;
             }
+            self.capture_active_thumb();
             let id = self.next_tab_id;
             self.next_tab_id = self.next_tab_id.saturating_add(1);
             self.tabs.push(TabEntry::new(id, url, title, is_private));
             self.active = self.tabs.len() - 1;
             self.overlay_open = false;
             self.game_mode_open = false;
+            self.toolbar_collapsed = false;
             self.navigate_active(url, false);
         }
 
@@ -579,9 +696,370 @@ mod android_entry {
                     self.render_internal_page("cairn://games");
                     return;
                 }
+                "cairn://restore-toolbar" => {
+                    self.toolbar_collapsed = false;
+                    self.scroll_hide_accum = 0.0;
+                    self.hud_dirty = true;
+                    self.dirty = true;
+                    return;
+                }
+                "cairn://forward" => {
+                    let next = {
+                        let t = self.active_tab();
+                        if t.history_idx + 1 < t.history.len() {
+                            t.history_idx += 1;
+                            Some(t.history[t.history_idx].clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(u) = next {
+                        self.hud_dirty = true;
+                        self.navigate_active(&u, false);
+                    }
+                    return;
+                }
+                "cairn://reload" => {
+                    let cur = self.tabs[self.active_idx()].url.clone();
+                    self.hud_dirty = true;
+                    self.navigate_active(&cur, false);
+                    return;
+                }
+                "cairn://stop" => {
+                    self.active_tab().loading = false;
+                    self.hud_dirty = true;
+                    self.dirty = true;
+                    return;
+                }
+                "cairn://toggle-auto-hide" => {
+                    self.prefs.auto_hide_toolbar = !self.prefs.auto_hide_toolbar;
+                    self.toolbar_collapsed = false;
+                    self.save_prefs();
+                    self.render_internal_page("cairn://settings");
+                    return;
+                }
+                "cairn://toggle-translucent" => {
+                    self.prefs.translucent_chrome = !self.prefs.translucent_chrome;
+                    self.hud_dirty = true;
+                    self.save_prefs();
+                    self.render_internal_page("cairn://settings");
+                    return;
+                }
+                "cairn://toggle-tab-view" => {
+                    self.prefs.tab_grid_view = !self.prefs.tab_grid_view;
+                    self.save_prefs();
+                    self.render_internal_page("cairn://tabs");
+                    return;
+                }
+                "cairn://pin-active-tab" => {
+                    let t = self.active_tab();
+                    t.pinned = !t.pinned;
+                    self.status_banner = Some(if t.pinned {
+                        "Tab pinned".to_string()
+                    } else {
+                        "Tab unpinned".to_string()
+                    });
+                    self.render_internal_page("cairn://tabs");
+                    return;
+                }
+                "cairn://dup-active-tab" => {
+                    let src = &self.tabs[self.active_idx()];
+                    let (u, ti, priv_f, grp) = (
+                        src.url.clone(),
+                        src.title.clone(),
+                        src.is_private,
+                        src.group.clone(),
+                    );
+                    self.open_tab(&u, &ti, priv_f);
+                    self.active_tab().group = grp;
+                    return;
+                }
+                "cairn://restore-closed" => {
+                    if let Some(rec) = self.prefs.closed_tabs.first().cloned() {
+                        self.prefs.closed_tabs.remove(0);
+                        self.open_tab(&rec.url, &rec.title, false);
+                        let t = self.active_tab();
+                        t.group = rec.group;
+                        t.is_game = rec.is_game;
+                        t.game_id = rec.game_id;
+                    }
+                    return;
+                }
+                "cairn://close-other-tabs" => {
+                    let keep_id = self.tabs[self.active_idx()].id;
+                    let mut saved = Vec::new();
+                    self.tabs.retain(|t| {
+                        let keep = t.id == keep_id || t.pinned || t.locked;
+                        if !keep && !t.is_private && t.url != HOME_URL {
+                            saved.push(ClosedTabRecord {
+                                url: t.url.clone(),
+                                title: t.title.clone(),
+                                group: t.group.clone(),
+                                is_game: t.is_game,
+                                game_id: t.game_id,
+                            });
+                        }
+                        keep
+                    });
+                    for rec in saved {
+                        self.prefs.push_closed_tab(rec);
+                    }
+                    self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+                    self.render_internal_page("cairn://tabs");
+                    return;
+                }
+                "cairn://close-all-tabs" => {
+                    self.tabs.retain(|t| t.pinned || t.locked);
+                    if self.tabs.is_empty() {
+                        let id = self.next_tab_id;
+                        self.next_tab_id = self.next_tab_id.saturating_add(1);
+                        self.tabs
+                            .push(TabEntry::new(id, HOME_URL, "Cairn Home", false));
+                    }
+                    self.active = self.active.min(self.tabs.len() - 1);
+                    self.render_internal_page(HOME_URL);
+                    return;
+                }
+                "cairn://reading-add" => {
+                    let idx = self.active_idx();
+                    let u = self.tabs[idx].url.clone();
+                    let ti = self.tabs[idx].title.clone();
+                    let priv_t = self.tabs[idx].is_private;
+                    if priv_t {
+                        self.status_banner =
+                            Some("Private tabs are not saved to Reading List".into());
+                    } else if self.prefs.add_reading_list(&u, &ti) {
+                        self.save_prefs();
+                        self.status_banner = Some(format!("Saved '{ti}' to Reading List"));
+                    } else {
+                        self.status_banner = Some("Open a web page not already saved".into());
+                    }
+                    self.render_internal_page("cairn://reading-list");
+                    return;
+                }
+                "cairn://favorite-current" => {
+                    let idx = self.active_idx();
+                    let u = self.tabs[idx].url.clone();
+                    let ti = self.tabs[idx].title.clone();
+                    if u.starts_with("http") {
+                        let added = self.prefs.toggle_favorite_site(&u, &ti);
+                        self.save_prefs();
+                        self.status_banner = Some(if added {
+                            format!("Added '{ti}' to Favorites")
+                        } else {
+                            format!("Removed '{ti}' from Favorites")
+                        });
+                    }
+                    self.render_internal_page("cairn://menu");
+                    return;
+                }
+                "cairn://clear-history" => {
+                    self.prefs.clear_browsing_history();
+                    self.save_prefs();
+                    self.status_banner =
+                        Some("History, recent searches & closed tabs cleared".into());
+                    self.render_internal_page("cairn://history");
+                    return;
+                }
+                "cairn://clear-caches" => {
+                    for t in &mut self.tabs {
+                        t.engine.rasterizer.clear_caches();
+                        t.engine.network.clear_ephemeral_caches();
+                    }
+                    self.status_banner = Some("Cleared page and image caches".into());
+                    self.render_internal_page("cairn://settings");
+                    return;
+                }
+                "cairn://dl-clear-done" => {
+                    let n = self.downloads.clear_finished();
+                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                    self.status_banner = Some(format!("Cleared {n} finished download(s)"));
+                    self.render_internal_page("cairn://downloads");
+                    return;
+                }
                 _ => {}
             }
 
+            if let Some(lay) = target.strip_prefix("cairn://layout/") {
+                self.prefs.toolbar_layout = ToolbarLayout::parse(lay);
+                self.toolbar_collapsed = false;
+                self.hud_dirty = true;
+                self.save_prefs();
+                self.render_internal_page("cairn://settings");
+                return;
+            }
+            if let Some(ac) = target.strip_prefix("cairn://accent/") {
+                self.prefs.accent = AccentColor::parse(ac);
+                self.hud_dirty = true;
+                self.save_prefs();
+                self.render_internal_page("cairn://settings");
+                return;
+            }
+            if let Some(tm) = target.strip_prefix("cairn://theme-mode/") {
+                self.prefs.theme_mode = ThemeMode::parse(tm);
+                self.dark_mode = self.prefs.theme_mode.resolve_dark(true);
+                self.hud_dirty = true;
+                self.save_prefs();
+                self.render_internal_page("cairn://settings");
+                return;
+            }
+            if let Some(z) = target.strip_prefix("cairn://zoom/") {
+                match z {
+                    "in" => {
+                        let v = self.prefs.adjust_zoom(10);
+                        self.status_banner = Some(format!("Zoom: {v}%"));
+                    }
+                    "out" => {
+                        let v = self.prefs.adjust_zoom(-10);
+                        self.status_banner = Some(format!("Zoom: {v}%"));
+                    }
+                    "reset" => {
+                        self.prefs.page_zoom_pct = 100;
+                        self.status_banner = Some("Zoom reset to 100%".into());
+                    }
+                    _ => {}
+                }
+                self.hud_dirty = true;
+                self.save_prefs();
+                self.render_internal_page("cairn://menu");
+                return;
+            }
+            if let Some(pv) = target.strip_prefix("cairn://privacy-toggle/") {
+                match pv {
+                    "https" => self.prefs.https_only = !self.prefs.https_only,
+                    "tracking" => self.prefs.strip_tracking = !self.prefs.strip_tracking,
+                    "cookies" => self.prefs.reject_cookies = !self.prefs.reject_cookies,
+                    "fp" => self.prefs.anti_fingerprint = !self.prefs.anti_fingerprint,
+                    "news" => self.prefs.hide_newsletters = !self.prefs.hide_newsletters,
+                    _ => {}
+                }
+                self.save_prefs();
+                self.render_internal_page("cairn://settings");
+                return;
+            }
+            if let Some(sec_s) = target.strip_prefix("cairn://home-toggle/")
+                && let Some(sec) = HomeSection::parse(sec_s)
+            {
+                self.prefs.toggle_home_section(sec);
+                self.save_prefs();
+                self.render_internal_page("cairn://home-edit");
+                return;
+            }
+            if let Some(mv) = target.strip_prefix("cairn://home-move/")
+                && let Some((idx_s, dir)) = mv.split_once('/')
+                && let Ok(idx) = idx_s.parse::<usize>()
+            {
+                self.prefs.move_home_section(idx, dir == "up");
+                self.save_prefs();
+                self.render_internal_page("cairn://home-edit");
+                return;
+            }
+            if let Some(bg) = target.strip_prefix("cairn://home-bg/") {
+                self.prefs.home_bg = HomeBgPreset::parse(bg);
+                self.save_prefs();
+                self.render_internal_page("cairn://home-edit");
+                return;
+            }
+            if let Some(pin) = target.strip_prefix("cairn://menu-pin/") {
+                self.prefs.toggle_menu_pin(pin);
+                self.save_prefs();
+                self.render_internal_page("cairn://menu-edit");
+                return;
+            }
+            if let Some(eid) = target.strip_prefix("cairn://set-engine/") {
+                if self.engines.set_default(eid) {
+                    self.save_engines();
+                    self.status_banner =
+                        Some(format!("Default search: {}", self.engines.active().name));
+                }
+                self.render_internal_page("cairn://engines");
+                return;
+            }
+            if let Some(eid) = target.strip_prefix("cairn://del-engine/") {
+                if self.engines.remove_custom(eid) {
+                    self.save_engines();
+                    self.status_banner = Some("Removed custom search engine".into());
+                }
+                self.render_internal_page("cairn://engines");
+                return;
+            }
+            if let Some(act) = target.strip_prefix("cairn://media/") {
+                self.active_tab().engine.dispatch_media_control(act);
+                self.status_banner = Some(format!("Dispatched media action: {act}"));
+                self.render_internal_page("cairn://video-assistant");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://reading-del/")
+                && let Ok(rid) = id_s.parse::<u64>()
+            {
+                self.prefs.remove_reading_list(rid);
+                self.save_prefs();
+                self.render_internal_page("cairn://reading-list");
+                return;
+            }
+            if let Some(grp) = target.strip_prefix("cairn://tab-group/") {
+                self.tab_group_filter = grp.to_string();
+                self.render_internal_page("cairn://tabs");
+                return;
+            }
+            if let Some(idx_s) = target.strip_prefix("cairn://pin-tab/")
+                && let Ok(idx) = idx_s.parse::<usize>()
+                && idx < self.tabs.len()
+            {
+                self.tabs[idx].pinned = !self.tabs[idx].pinned;
+                self.render_internal_page("cairn://tabs");
+                return;
+            }
+            if let Some(idx_s) = target.strip_prefix("cairn://lock-tab/")
+                && let Ok(idx) = idx_s.parse::<usize>()
+                && idx < self.tabs.len()
+            {
+                self.tabs[idx].locked = !self.tabs[idx].locked;
+                self.render_internal_page("cairn://tabs");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://dl-pause/")
+                && let Ok(did) = id_s.parse::<u64>()
+            {
+                if self.downloads.pause(did) {
+                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                }
+                self.render_internal_page("cairn://downloads");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://dl-resume/")
+                && let Ok(did) = id_s.parse::<u64>()
+            {
+                if self.downloads.resume(did) {
+                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                }
+                self.render_internal_page("cairn://downloads");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://dl-cancel/")
+                && let Ok(did) = id_s.parse::<u64>()
+            {
+                let _ = self.downloads.cancel(did);
+                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.render_internal_page("cairn://downloads");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://dl-retry/")
+                && let Ok(did) = id_s.parse::<u64>()
+            {
+                let _ = self.downloads.reset_for_retry(did);
+                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.render_internal_page("cairn://downloads");
+                return;
+            }
+            if let Some(id_s) = target.strip_prefix("cairn://dl-del/")
+                && let Ok(did) = id_s.parse::<u64>()
+            {
+                let _ = self.downloads.remove(did);
+                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.render_internal_page("cairn://downloads");
+                return;
+            }
             if let Some(cat) = target.strip_prefix("cairn://game-cat/") {
                 self.game_category = if cat == "All" {
                     String::new()
@@ -618,8 +1096,11 @@ mod android_entry {
                 && let Ok(idx) = idx_s.parse::<usize>()
                 && idx < self.tabs.len()
             {
+                self.capture_active_thumb();
                 self.active = idx;
                 self.overlay_open = false;
+                self.toolbar_collapsed = false;
+                self.hud_dirty = true;
                 self.dirty = true;
                 return;
             }
@@ -627,7 +1108,22 @@ mod android_entry {
                 && let Ok(idx) = idx_s.parse::<usize>()
                 && idx < self.tabs.len()
             {
+                if self.tabs[idx].locked {
+                    self.status_banner = Some("Tab is locked — unlock before closing".into());
+                    self.render_internal_page("cairn://tabs");
+                    return;
+                }
                 let tab_id = self.tabs[idx].id;
+                let closing = &self.tabs[idx];
+                if !closing.is_private && closing.url != HOME_URL {
+                    self.prefs.push_closed_tab(ClosedTabRecord {
+                        url: closing.url.clone(),
+                        title: closing.title.clone(),
+                        group: closing.group.clone(),
+                        is_game: closing.is_game,
+                        game_id: closing.game_id,
+                    });
+                }
                 self.adblock.clear_tab_stats(tab_id);
                 if self.tabs.len() == 1 {
                     self.tabs[0].go_home();
@@ -649,10 +1145,12 @@ mod android_entry {
                 self.game_mode_open = true;
                 self.overlay_open = false;
                 self.fullscreen = true;
+                self.toolbar_collapsed = false;
                 self.desktop_viewport = entry.desktop_first;
                 let t = self.active_tab();
                 t.is_game = true;
                 t.game_id = Some(gid);
+                t.group = "Gaming".to_string();
                 self.navigate_active(&entry.url, true);
                 return;
             }
@@ -716,9 +1214,21 @@ mod android_entry {
             }
 
             if target.starts_with("cairn://") {
+                if target == "cairn://tabs" {
+                    self.capture_active_thumb();
+                }
                 if matches!(
                     target,
                     "cairn://tabs"
+                        | "cairn://menu"
+                        | "cairn://menu-edit"
+                        | "cairn://reader"
+                        | "cairn://video-assistant"
+                        | "cairn://settings"
+                        | "cairn://home-edit"
+                        | "cairn://engines"
+                        | "cairn://history"
+                        | "cairn://reading-list"
                         | "cairn://shield"
                         | "cairn://compat"
                         | "cairn://bookmarks"
@@ -748,7 +1258,11 @@ mod android_entry {
                 return;
             }
 
-            let safe_url = match apply_navigation_safety(target, true, true) {
+            let safe_url = match apply_navigation_safety(
+                target,
+                self.prefs.https_only,
+                self.prefs.strip_tracking,
+            ) {
                 Ok((u, _)) => u,
                 Err(e) => {
                     self.status_banner = Some(format!("Blocked unsafe URL: {e}"));
@@ -757,18 +1271,21 @@ mod android_entry {
                 }
             };
             self.overlay_open = false;
+            self.toolbar_collapsed = false;
             let idx = self.active_idx();
             let game_exc = self.game_exception_host(idx);
             let dark = self.dark_mode;
+            let zoom = (self.prefs.page_zoom_pct as f32 / 100.0).clamp(0.8, 1.6);
             let (vw, vh, dpr) = if self.desktop_viewport {
-                (1280, 720, 1.0)
+                (1280, 720, zoom)
             } else {
-                (self.width.max(100), self.height.max(100), 2.0)
+                (self.width.max(100), self.height.max(100), 2.0 * zoom)
             };
             let tab_id = self.tabs[idx].id;
             let is_private = self.tabs[idx].is_private;
             let seq = self.tabs[idx].bump_nav_seq();
             self.tabs[idx].url = safe_url.clone();
+            self.tabs[idx].loading = true;
             if push_history {
                 let t = &mut self.tabs[idx];
                 t.history.truncate(t.history_idx + 1);
@@ -800,10 +1317,15 @@ mod android_entry {
             let load_res = self.tabs[idx]
                 .engine
                 .load_url(&safe_url, vw, vh, dpr, dark, allow_fn);
+            self.tabs[idx].loading = false;
             match load_res {
                 Ok(res) => {
                     if !self.tabs[idx].is_stale_nav(seq) {
-                        self.tabs[idx].title = res.title;
+                        self.tabs[idx].title = res.title.clone();
+                        if !is_private {
+                            self.prefs.record_history(&safe_url, &res.title);
+                            self.save_prefs();
+                        }
                     }
                 }
                 Err(err) => {
@@ -823,6 +1345,7 @@ mod android_entry {
                     }
                 }
             }
+            self.hud_dirty = true;
             self.perf
                 .record_load_ms(t0.elapsed().as_secs_f64() * 1000.0);
             self.dirty = true;
@@ -836,25 +1359,192 @@ mod android_entry {
             let tab_count = self.tabs.len();
             let active_idx = self.active_idx();
             let active_url = self.tabs[active_idx].url.clone();
+            let active_host = extract_host(&active_url);
             let active_tab_id = self.tabs[active_idx].id;
             let is_private = self.tabs[active_idx].is_private;
-            let tabs_snapshot: Vec<(usize, String, String, bool, bool)> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (i, t.title.clone(), t.url.clone(), t.is_private, t.is_game))
-                .collect();
+            let total_blocked = self.adblock.total_blocked_count();
+            let thumb_pairs: Vec<(String, DecodedImage)> = if page == "cairn://tabs" {
+                self.tabs
+                    .iter()
+                    .filter_map(|t| {
+                        t.thumb
+                            .as_ref()
+                            .map(|img| (format!("cairn-thumb://{}", t.id), img.clone()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let p = self.ui_palette();
+            let spec = self.toolbar_spec(&active_url, &active_host);
+            let top_bar = ui::render_top_hud(&p, &spec);
+            let bottom_dock = ui::render_bottom_dock(&p, &spec);
 
             let mut html = if page == HOME_URL {
-                render_home_html(
-                    dark,
+                let quick_games: Vec<(u64, &str, &str)> = self
+                    .games
+                    .games
+                    .iter()
+                    .take(4)
+                    .map(|g| (g.id, g.monogram.as_str(), g.title.as_str()))
+                    .collect();
+                let favs: Vec<(&str, &str, &str)> = self
+                    .prefs
+                    .favorites
+                    .iter()
+                    .map(|f| (f.url.as_str(), f.monogram.as_str(), f.title.as_str()))
+                    .collect();
+                let freq: Vec<(&str, &str, u32)> = self
+                    .prefs
+                    .frequently_visited(4)
+                    .into_iter()
+                    .map(|e| (e.url.as_str(), e.title.as_str(), e.visits))
+                    .collect();
+                let rlist: Vec<(u64, &str, &str)> = self
+                    .prefs
+                    .reading_list
+                    .iter()
+                    .map(|r| (r.id, r.url.as_str(), r.title.as_str()))
+                    .collect();
+                let closed: Vec<(&str, &str)> = self
+                    .prefs
+                    .closed_tabs
+                    .iter()
+                    .map(|c| (c.url.as_str(), c.title.as_str()))
+                    .collect();
+                let secs: Vec<(&str, bool)> = self
+                    .prefs
+                    .home_sections
+                    .iter()
+                    .map(|(s, v)| (s.as_str(), *v))
+                    .collect();
+                let hdata = HomeSectionData {
                     tab_count,
                     is_private,
-                    &self.games,
+                    active_engine_name: &self.engines.active().name,
+                    filter_source_count: FILTER_SOURCES.len(),
+                    total_blocked,
+                    game_count: self.games.games.len(),
+                    download_count: self.downloads.items.len(),
+                    bookmark_count: self.bookmarks.list().len(),
+                    quick_games: &quick_games,
+                    favorites: &favs,
+                    frequently_visited: &freq,
+                    reading_list: &rlist,
+                    closed_tabs: &closed,
+                    sections: &secs,
+                };
+                ui::render_home_v15(
+                    &p,
+                    &top_bar,
+                    &bottom_dock,
                     self.status_banner.as_deref(),
+                    &hdata,
                 )
             } else if page == "cairn://tabs" {
-                render_tabs_html(dark, &tabs_snapshot, active_idx)
+                let cards: Vec<TabCardView<'_>> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| TabCardView {
+                        idx: i,
+                        id: t.id,
+                        title: &t.title,
+                        url: &t.url,
+                        group: &t.group,
+                        is_active: i == active_idx,
+                        is_private: t.is_private,
+                        is_game: t.is_game,
+                        pinned: t.pinned,
+                        locked: t.locked,
+                        has_thumb: t.thumb.is_some(),
+                    })
+                    .collect();
+                ui::render_tabs_overview(
+                    &p,
+                    &cards,
+                    &self.prefs.tab_groups,
+                    &self.tab_group_filter,
+                    self.prefs.tab_grid_view,
+                    self.prefs.closed_tabs.len(),
+                    &self.tab_search_query,
+                )
+            } else if page == "cairn://menu" {
+                ui::render_page_menu(
+                    &p,
+                    &active_host,
+                    active_url.starts_with("https://"),
+                    self.prefs.page_zoom_pct,
+                    self.desktop_viewport,
+                    &self.prefs.menu_pins,
+                    &ALL_MENU_ACTIONS,
+                )
+            } else if page == "cairn://menu-edit" {
+                ui::render_menu_editor(&p, &self.prefs.menu_pins, &ALL_MENU_ACTIONS)
+            } else if page == "cairn://reader" {
+                self.tabs[active_idx]
+                    .engine
+                    .extract_reader_html(dark, self.prefs.accent.hex(dark))
+            } else if page == "cairn://video-assistant" {
+                ui::render_video_assistant(&p, &active_host, self.status_banner.as_deref())
+            } else if page == "cairn://settings" {
+                ui::render_settings_html(
+                    &p,
+                    self.prefs.toolbar_layout.as_str(),
+                    self.prefs.theme_mode.as_str(),
+                    self.prefs.accent.as_str(),
+                    self.prefs.auto_hide_toolbar,
+                    self.prefs.translucent_chrome,
+                    self.prefs.https_only,
+                    self.prefs.strip_tracking,
+                    self.prefs.reject_cookies,
+                    self.prefs.anti_fingerprint,
+                    self.prefs.hide_newsletters,
+                    &self.engines.active().name,
+                    self.status_banner.as_deref(),
+                )
+            } else if page == "cairn://home-edit" {
+                let secs: Vec<(&str, &str, bool)> = self
+                    .prefs
+                    .home_sections
+                    .iter()
+                    .map(|(s, v)| (s.as_str(), s.label(), *v))
+                    .collect();
+                let bgs: Vec<(&str, &str)> = HomeBgPreset::ALL
+                    .iter()
+                    .map(|b| (b.as_str(), b.label()))
+                    .collect();
+                ui::render_home_editor(&p, &secs, self.prefs.home_bg.as_str(), &bgs)
+            } else if page == "cairn://engines" {
+                let list: Vec<(String, String, String, bool)> = self
+                    .engines
+                    .engines
+                    .iter()
+                    .map(|e| (e.id.clone(), e.name.clone(), e.bang.clone(), e.builtin))
+                    .collect();
+                ui::render_search_engines_html(
+                    &p,
+                    &self.engines.default_id,
+                    &list,
+                    self.status_banner.as_deref(),
+                )
+            } else if page == "cairn://history" {
+                let rows: Vec<(&str, &str, u32)> = self
+                    .prefs
+                    .history_log
+                    .iter()
+                    .map(|e| (e.url.as_str(), e.title.as_str(), e.visits))
+                    .collect();
+                ui::render_history_html(&p, &rows, self.status_banner.as_deref())
+            } else if page == "cairn://reading-list" {
+                let rows: Vec<(u64, &str, &str)> = self
+                    .prefs
+                    .reading_list
+                    .iter()
+                    .map(|r| (r.id, r.url.as_str(), r.title.as_str()))
+                    .collect();
+                ui::render_reading_list_html(&p, &rows, self.status_banner.as_deref())
             } else if page == "cairn://games" {
                 render_games_html(
                     dark,
@@ -877,12 +1567,13 @@ mod android_entry {
             {
                 render_game_settings_html(dark, tab_count, &self.games, gid)
             } else if page == "cairn://shield" {
-                let host = extract_host(&active_url);
-                let stats = self.adblock.stats_json_for_site(Some(&host), active_tab_id);
+                let stats = self
+                    .adblock
+                    .stats_json_for_site(Some(&active_host), active_tab_id);
                 render_shield_html(
                     dark,
                     tab_count,
-                    &host,
+                    &active_host,
                     &stats.to_pretty_string(),
                     self.adblock.enabled,
                     FILTER_SOURCES.len(),
@@ -896,7 +1587,20 @@ mod android_entry {
                     self.status_banner.as_deref(),
                 )
             } else if page == "cairn://downloads" {
-                render_downloads_html(dark, tab_count, &self.downloads)
+                let items: Vec<DownloadCardView<'_>> = self
+                    .downloads
+                    .items
+                    .iter()
+                    .map(|d| DownloadCardView {
+                        id: d.id,
+                        filename: &d.filename,
+                        status: d.status.as_str(),
+                        bytes_done: d.downloaded_bytes,
+                        bytes_total: (d.total_bytes > 0).then_some(d.total_bytes),
+                        speed_bps: 0,
+                    })
+                    .collect();
+                ui::render_downloads_enhanced(&p, &items, self.status_banner.as_deref())
             } else if page == "cairn://compat" {
                 render_compat_html(dark, tab_count)
             } else if let Some(q) = page.strip_prefix("cairn://search?q=") {
@@ -912,11 +1616,47 @@ mod android_entry {
             };
 
             if self.input_mode != InputMode::None {
+                let mut sugs = Vec::new();
+                if self.input_mode == InputMode::Omnibox && !self.omnibox_buf.trim().is_empty() {
+                    let ql = self.omnibox_buf.trim().to_ascii_lowercase();
+                    for (i, t) in self.tabs.iter().enumerate() {
+                        if t.title.to_ascii_lowercase().contains(&ql)
+                            || t.url.to_ascii_lowercase().contains(&ql)
+                        {
+                            sugs.push((
+                                "Tab".to_string(),
+                                t.title.clone(),
+                                format!("cairn://switch-tab/{i}"),
+                            ));
+                        }
+                    }
+                    for b in self.bookmarks.search(&ql).into_iter().take(2) {
+                        sugs.push(("Mark".to_string(), b.title.clone(), b.url.clone()));
+                    }
+                    for h in self.prefs.history_log.iter() {
+                        if h.title.to_ascii_lowercase().contains(&ql)
+                            || h.url.to_ascii_lowercase().contains(&ql)
+                        {
+                            sugs.push(("Hist".to_string(), h.title.clone(), h.url.clone()));
+                        }
+                    }
+                    for s in &self.prefs.recent_searches {
+                        if s.to_ascii_lowercase().contains(&ql) {
+                            sugs.push((
+                                "Search".to_string(),
+                                s.clone(),
+                                format!("cairn://search?q={}", s.replace(' ', "+")),
+                            ));
+                        }
+                    }
+                }
+                let sug_html = ui::render_omnibox_suggestions(&p, &self.omnibox_buf, &sugs);
                 let input_bar = format!(
-                    r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;border-bottom:2px solid #34d399;">
+                    r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;border-bottom:2px solid {};">
                         <div style="flex-grow:1;color:#ecfdf5;font-size:14px;">{}: {}|</div>
                         <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;">Cancel</a>
-                    </div>"#,
+                    </div>{sug_html}"#,
+                    self.prefs.accent.hex(true),
                     self.input_mode.label(),
                     esc_html(&self.omnibox_buf)
                 );
@@ -957,6 +1697,9 @@ mod android_entry {
 
             let t = self.active_tab();
             let seq = t.bump_nav_seq();
+            for (k, img) in thumb_pairs {
+                t.engine.rasterizer.insert_image(k, img);
+            }
             let res = t
                 .engine
                 .load_html(page, &html, w, h, 2.0, dark, false, |_, _| true);
@@ -993,7 +1736,8 @@ mod android_entry {
         fn suspend_background_tabs(&mut self) {
             let active = self.active_idx();
             for (i, t) in self.tabs.iter_mut().enumerate() {
-                if i != active {
+                // Never suspend active tab, active game sessions, pinned, or locked tabs.
+                if i != active && !t.is_game && !t.pinned && !t.locked {
                     t.engine.suspend();
                 }
             }
@@ -1009,57 +1753,58 @@ mod android_entry {
             if !self.is_active_external() || h < 320 {
                 return (0, 0);
             }
-            let top = if self.fullscreen { 104 } else { 128 }.min(h / 4);
-            let bot = if self.gamepad_open && self.fullscreen {
-                148
-            } else if self.perf.enabled {
-                64
-            } else {
-                0
+            if self.fullscreen {
+                let top = 104u32.min(h / 4);
+                let bot = if self.gamepad_open {
+                    148
+                } else if self.perf.enabled {
+                    64
+                } else {
+                    0
+                }
+                .min(h / 4);
+                return (top, bot);
             }
-            .min(h / 4);
-            (top, bot)
+            if self.toolbar_collapsed {
+                let top = 48u32.min(h / 6);
+                let bot = if self.perf.enabled { 56 } else { 0 };
+                return (top, bot);
+            }
+            let (base_top, base_bot) = match self.prefs.toolbar_layout {
+                ToolbarLayout::Compact => (10, 108),
+                ToolbarLayout::Top => (124, 96),
+                ToolbarLayout::Bottom => (52, 168),
+            };
+            let bot_perf = if self.perf.enabled { 56 } else { 0 };
+            (base_top.min(h / 4), (base_bot + bot_perf).min(h / 3))
         }
 
         fn refresh_external_hud(&mut self, w: u32, top_h: u32, bot_h: u32) {
             let dark = self.dark_mode;
-            let tab_count = self.tabs.len();
-            let bar = if self.input_mode != InputMode::None {
-                format!(
-                    r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;">
-                        <div style="flex-grow:1;color:#ecfdf5;font-size:14px;">{}: {}|</div>
-                        <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;">Cancel</a>
-                    </div>"#,
-                    self.input_mode.label(),
-                    esc_html(&self.omnibox_buf)
-                )
-            } else {
-                top_nav_html(
-                    dark,
-                    tab_count,
-                    self.fullscreen,
-                    self.desktop_viewport,
-                    self.gamepad_open,
-                )
-            };
-            let hud_html = format!(
-                r#"<!doctype html><html><body style="margin:0;background:#090b0f;">{bar}</body></html>"#
-            );
-            let _ = self.hud_engine.load_html(
-                "cairn://hud",
-                &hud_html,
-                w,
-                top_h.max(40),
-                2.0,
-                dark,
-                false,
-                |_, _| true,
-            );
-
-            if bot_h > 0 {
-                let mut bot_body = String::new();
-                if self.gamepad_open && self.fullscreen {
-                    bot_body.push_str(
+            let idx = self.active_idx();
+            let url = self.tabs[idx].url.clone();
+            let host = extract_host(&url);
+            let (hud_html, pad_html) = {
+                let p = self.ui_palette();
+                let spec = self.toolbar_spec(&url, &host);
+                let bar = if self.input_mode != InputMode::None {
+                    format!(
+                        r#"<div style="display:flex;flex-direction:row;gap:8px;padding:12px;background:#0d1f18;">
+                            <div style="flex-grow:1;color:#ecfdf5;font-size:14px;">{}: {}|</div>
+                            <a href="cairn://cancel-input" style="color:#f87171;padding:4px 8px;">Cancel</a>
+                        </div>"#,
+                        self.input_mode.label(),
+                        esc_html(&self.omnibox_buf)
+                    )
+                } else {
+                    ui::render_top_hud(&p, &spec)
+                };
+                let top_html = format!(
+                    r#"<!doctype html><html><body style="margin:0;background:{};">{bar}</body></html>"#,
+                    p.bg
+                );
+                let bot_html = if bot_h > 0 {
+                    let mut bot_body = if self.fullscreen && self.gamepad_open {
                         r#"<div style="display:flex;flex-direction:row;gap:10px;padding:8px 10px;background:#090b0f;">
                             <a href="cairn://vkey/left" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&lt;</a>
                             <a href="cairn://vkey/up" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">^</a>
@@ -1067,19 +1812,41 @@ mod android_entry {
                             <a href="cairn://vkey/right" style="padding:10px 14px;background:#1f2937;color:#f8fafc;border-radius:8px;">&gt;</a>
                             <a href="cairn://vkey/space" style="padding:10px 14px;background:#34d399;color:#000000;border-radius:8px;">Jump</a>
                             <a href="cairn://vkey/enter" style="padding:10px 14px;background:#1e40af;color:#ffffff;border-radius:8px;">OK</a>
-                        </div>"#,
-                    );
-                }
-                if self.perf.enabled {
-                    let snap = self.perf.snapshot();
-                    bot_body.push_str(&format!(
-                        r#"<div style="padding:4px 10px;background:#061a14;color:#34d399;font-size:11px;">PERF | {:.1} FPS | {:.2} ms | drop {} | {}</div>"#,
-                        snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
-                    ));
-                }
-                let pad_html = format!(
-                    r#"<!doctype html><html><body style="margin:0;background:#090b0f;">{bot_body}</body></html>"#
-                );
+                        </div>"#
+                            .to_string()
+                    } else if !self.fullscreen {
+                        ui::render_bottom_dock(&p, &spec)
+                    } else {
+                        String::new()
+                    };
+                    if self.perf.enabled {
+                        let snap = self.perf.snapshot();
+                        bot_body.push_str(&format!(
+                            r#"<div style="padding:4px 10px;background:#061a14;color:#34d399;font-size:11px;">PERF | {:.1} FPS | {:.2} ms | drop {} | {}</div>"#,
+                            snap.current_fps, snap.frame_time_ms, snap.dropped_frames, snap.gpu_info
+                        ));
+                    }
+                    Some(format!(
+                        r#"<!doctype html><html><body style="margin:0;background:{};">{bot_body}</body></html>"#,
+                        p.bg
+                    ))
+                } else {
+                    None
+                };
+                (top_html, bot_html)
+            };
+
+            let _ = self.hud_engine.load_html(
+                "cairn://hud",
+                &hud_html,
+                w,
+                top_h.max(10),
+                2.0,
+                dark,
+                false,
+                |_, _| true,
+            );
+            if let Some(pad_html) = pad_html {
                 let _ = self.pad_engine.load_html(
                     "cairn://pad",
                     &pad_html,
@@ -1112,7 +1879,7 @@ mod android_entry {
             let idx = self.active_idx();
             let (top_h, bot_h) = self.external_hud_heights(h);
             let content_h = h.saturating_sub(top_h + bot_h).max(1);
-            if top_h > 0 && self.hud_dirty {
+            if (top_h > 0 || bot_h > 0) && self.hud_dirty {
                 self.refresh_external_hud(w, top_h, bot_h);
             }
             let blitted = if let Some(win) = self.window.as_ref() {
@@ -1120,32 +1887,46 @@ mod android_entry {
                     let rgba = self.tabs[idx].engine.render_frame_slice(w, h, 2.0, dark);
                     blit_rgba_to_native_window(win, rgba, w, h)
                 } else {
-                    let mut composed = vec![0u8; (w as usize) * (h as usize) * 4];
-                    let row_stride = (w as usize) * 4;
-                    let top_rgba = self.hud_engine.render_frame_slice(w, top_h, 2.0, dark);
-                    let top_bytes = (top_h as usize) * row_stride;
-                    if top_rgba.len() >= top_bytes {
-                        composed[..top_bytes].copy_from_slice(&top_rgba[..top_bytes]);
+                    let total_bytes = (w as usize) * (h as usize) * 4;
+                    if self.composed_buf.len() != total_bytes {
+                        self.composed_buf.resize(total_bytes, 0);
                     }
-                    let mid_dpr = if self.desktop_viewport { 1.0 } else { 2.0 };
+                    let row_stride = (w as usize) * 4;
+                    let top_bytes = (top_h as usize) * row_stride;
+                    if top_h > 0 {
+                        let top_rgba = self.hud_engine.render_frame_slice(w, top_h, 2.0, dark);
+                        if top_rgba.len() >= top_bytes {
+                            self.composed_buf[..top_bytes].copy_from_slice(&top_rgba[..top_bytes]);
+                        }
+                    }
+                    let zoom = (self.prefs.page_zoom_pct as f32 / 100.0).clamp(0.8, 1.6);
+                    let mid_dpr = if self.desktop_viewport {
+                        zoom
+                    } else {
+                        2.0 * zoom
+                    };
                     let mid_rgba = self.tabs[idx]
                         .engine
                         .render_frame_slice(w, content_h, mid_dpr, dark);
                     let mid_bytes = (content_h as usize) * row_stride;
-                    if mid_rgba.len() >= mid_bytes && top_bytes + mid_bytes <= composed.len() {
-                        composed[top_bytes..top_bytes + mid_bytes]
+                    if mid_rgba.len() >= mid_bytes
+                        && top_bytes + mid_bytes <= self.composed_buf.len()
+                    {
+                        self.composed_buf[top_bytes..top_bytes + mid_bytes]
                             .copy_from_slice(&mid_rgba[..mid_bytes]);
                     }
                     if bot_h > 0 {
                         let bot_rgba = self.pad_engine.render_frame_slice(w, bot_h, 2.0, dark);
                         let bot_off = top_bytes + mid_bytes;
                         let bot_bytes = (bot_h as usize) * row_stride;
-                        if bot_rgba.len() >= bot_bytes && bot_off + bot_bytes <= composed.len() {
-                            composed[bot_off..bot_off + bot_bytes]
+                        if bot_rgba.len() >= bot_bytes
+                            && bot_off + bot_bytes <= self.composed_buf.len()
+                        {
+                            self.composed_buf[bot_off..bot_off + bot_bytes]
                                 .copy_from_slice(&bot_rgba[..bot_bytes]);
                         }
                     }
-                    blit_rgba_to_native_window(win, &composed, w, h)
+                    blit_rgba_to_native_window(win, &self.composed_buf, w, h)
                 }
             } else {
                 false
@@ -1187,6 +1968,18 @@ mod android_entry {
                     "cairn://search-games" => {
                         self.input_mode = InputMode::SearchGames;
                         self.omnibox_buf = self.game_search_query.clone();
+                        self.render_internal_page(&self.last_internal_page.clone());
+                        app.show_soft_input(true);
+                    }
+                    "cairn://add-engine" => {
+                        self.input_mode = InputMode::AddEngine;
+                        self.omnibox_buf.clear();
+                        self.render_internal_page(&self.last_internal_page.clone());
+                        app.show_soft_input(true);
+                    }
+                    "cairn://search-tabs" => {
+                        self.input_mode = InputMode::SearchTabs;
+                        self.omnibox_buf = self.tab_search_query.clone();
                         self.render_internal_page(&self.last_internal_page.clone());
                         app.show_soft_input(true);
                     }
@@ -1272,10 +2065,21 @@ mod android_entry {
                 InputMode::Omnibox if !raw.is_empty() => match classify_omnibox(&raw) {
                     OmniboxAction::Navigate(u) => self.navigate_active(&u, true),
                     OmniboxAction::Search(q) => {
-                        self.navigate_active(
-                            &format!("cairn://search?q={}", q.replace(' ', "+")),
-                            true,
-                        );
+                        if !self.tabs[self.active_idx()].is_private {
+                            self.prefs.push_recent_search(&q);
+                            self.save_prefs();
+                        }
+                        let dest = {
+                            let (eng, clean_q) = self.engines.resolve_query(&q);
+                            if eng.is_cairn {
+                                format!("cairn://search?q={}", clean_q.replace(' ', "+"))
+                            } else {
+                                eng.build_url(clean_q).unwrap_or_else(|| {
+                                    format!("cairn://search?q={}", q.replace(' ', "+"))
+                                })
+                            }
+                        };
+                        self.navigate_active(&dest, true);
                     }
                     OmniboxAction::Internal(dest) => self.navigate_active(dest, dest != HOME_URL),
                     OmniboxAction::Blocked(reason) => {
@@ -1283,6 +2087,32 @@ mod android_entry {
                         self.render_internal_page(HOME_URL);
                     }
                 },
+                InputMode::AddEngine if !raw.is_empty() => {
+                    if let Some((name, tpl)) = raw.split_once('|') {
+                        let bang: String = name
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(4)
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        match self.engines.add_custom(name.trim(), &bang, tpl.trim()) {
+                            Ok(entry) => {
+                                self.save_engines();
+                                self.status_banner =
+                                    Some(format!("Added search engine '{}'", entry.name));
+                            }
+                            Err(e) => self.status_banner = Some(format!("Engine rejected: {e}")),
+                        }
+                    } else {
+                        self.status_banner =
+                            Some("Use format: Name|https://site/search?q={query}".into());
+                    }
+                    self.render_internal_page("cairn://engines");
+                }
+                InputMode::SearchTabs => {
+                    self.tab_search_query = raw;
+                    self.render_internal_page("cairn://tabs");
+                }
                 InputMode::AddGameUrl if !raw.is_empty() => {
                     match normalize_safe_game_url(&raw) {
                         Ok(safe) => {
@@ -1986,6 +2816,7 @@ mod android_entry {
                 PollEvent::Main(MainEvent::LowMemory) | PollEvent::Main(MainEvent::Pause) => {
                     browser.suspend_background_tabs();
                     browser.save_adblock_if_dirty();
+                    browser.save_prefs();
                 }
                 PollEvent::Main(MainEvent::Resume { .. }) => {
                     browser.active_tab().engine.resume();
@@ -1993,6 +2824,7 @@ mod android_entry {
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     browser.save_adblock_if_dirty();
+                    browser.save_prefs();
                     running = false;
                 }
                 _ => {}
@@ -2019,6 +2851,26 @@ mod android_entry {
                                         let dy = py - p.y();
                                         browser.drag_accum += dy.abs();
                                         browser.active_tab().engine.scroll_by(dy / 2.0);
+                                        if browser.prefs.auto_hide_toolbar
+                                            && !browser.fullscreen
+                                            && !browser.game_mode_open
+                                            && browser.is_active_external()
+                                        {
+                                            browser.scroll_hide_accum = (browser.scroll_hide_accum
+                                                + dy)
+                                                .clamp(-120.0, 120.0);
+                                            if browser.scroll_hide_accum > 64.0
+                                                && !browser.toolbar_collapsed
+                                            {
+                                                browser.toolbar_collapsed = true;
+                                                browser.hud_dirty = true;
+                                            } else if browser.scroll_hide_accum < -24.0
+                                                && browser.toolbar_collapsed
+                                            {
+                                                browser.toolbar_collapsed = false;
+                                                browser.hud_dirty = true;
+                                            }
+                                        }
                                         browser.dirty = true;
                                     }
                                     browser.last_touch_y = Some(p.y());

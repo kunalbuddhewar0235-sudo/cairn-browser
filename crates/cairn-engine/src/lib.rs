@@ -837,6 +837,130 @@ impl CairnPageEngine {
         let host = extract_host(&self.url);
         self.diagnostics.summary_for(&host)
     }
+
+    /// Extract a clean Safari-inspired Reader Mode document from the active DOM (skips nav/ads/scripts).
+    pub fn extract_reader_html(&self, dark_mode: bool, accent_hex: &str) -> String {
+        let bg = if dark_mode { "#0b0d11" } else { "#faf8f4" };
+        let fg = if dark_mode { "#e5e7eb" } else { "#1f2937" };
+        let muted = if dark_mode { "#94a3b8" } else { "#64748b" };
+        let mut blocks = Vec::new();
+        let mut toc = Vec::new();
+        let mut word_count = 0usize;
+
+        // Walk document order so headings and paragraphs stay sequenced accurately.
+        let mut stack = vec![cairn_dom::NodeId(0)];
+        while let Some(nid) = stack.pop() {
+            if let Some(el) = self.dom.element(nid) {
+                let tag = el.tag.as_str();
+                if matches!(
+                    tag,
+                    "script" | "style" | "nav" | "header" | "footer" | "aside" | "noscript" | "svg"
+                ) {
+                    continue;
+                }
+                if matches!(tag, "h1" | "h2" | "h3" | "p" | "blockquote" | "li" | "pre") {
+                    let txt = self.dom.text_content(nid);
+                    let clean = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        word_count += clean.split_whitespace().count();
+                        let esc = clean
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        if matches!(tag, "h1" | "h2" | "h3") {
+                            toc.push(format!(
+                                r#"<div style="color:{accent_hex};font-size:12px;">• {esc}</div>"#
+                            ));
+                            blocks.push(format!(
+                                r#"<{tag} style="color:{accent_hex};margin:14px 0 6px 0;">{esc}</{tag}>"#
+                            ));
+                        } else if tag == "blockquote" {
+                            blocks.push(format!(
+                                r#"<blockquote style="border-left:3px solid {accent_hex};padding-left:12px;color:{muted};margin:8px 0;">{esc}</blockquote>"#
+                            ));
+                        } else if tag == "pre" {
+                            blocks.push(format!(
+                                r#"<pre style="padding:10px;background:#111827;color:#e5e7eb;border-radius:8px;font-size:11px;">{esc}</pre>"#
+                            ));
+                        } else {
+                            blocks.push(format!(
+                                r#"<p style="line-height:1.55;margin:8px 0;font-size:15px;">{esc}</p>"#
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(node) = self.dom.node(nid) {
+                for &child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        let read_mins = word_count.div_ceil(200).max(1);
+        let body = if blocks.is_empty() {
+            format!(
+                r#"<p style="color:{muted};">No readable article content extracted from this page yet.</p>"#
+            )
+        } else {
+            blocks.join("")
+        };
+        let toc_html = if toc.len() >= 2 {
+            format!(
+                r#"<div style="padding:10px 12px;border:1px solid {muted};border-radius:10px;margin:10px 0;"><div style="font-size:11px;color:{muted};">Contents</div>{}</div>"#,
+                toc.iter().take(6).cloned().collect::<String>()
+            )
+        } else {
+            String::new()
+        };
+        let title_esc = self
+            .title
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<!doctype html><html><head><title>Reader: {title_esc}</title></head>
+            <body style="margin:0;padding:18px;background:{bg};color:{fg};">
+            <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
+                <a href="cairn://back" style="color:{accent_hex};padding:6px 10px;">&lt; Exit Reader</a>
+                <a href="cairn://home" style="color:{muted};padding:6px 10px;">Home</a>
+            </div>
+            <h1 style="margin:4px 0;color:{accent_hex};">{title_esc}</h1>
+            <div style="font-size:11px;color:{muted};margin-bottom:10px;">~{read_mins} min read • {word_count} words • Extracted locally in Rust</div>
+            {toc_html}{body}</body></html>"#
+        )
+    }
+
+    /// Trigger HTML5 `<video>`/`<audio>` playback controls in the active page JS runtime (Video Assistant).
+    pub fn dispatch_media_control(&mut self, action: &str) {
+        let code = match action {
+            "play_pause" => {
+                "var m=document.querySelector('video,audio');if(m){if(m.paused)m.play();else m.pause();}"
+            }
+            "seek_back" => {
+                "var m=document.querySelector('video,audio');if(m){m.currentTime=Math.max(0,(m.currentTime||0)-10);}"
+            }
+            "seek_fwd" => {
+                "var m=document.querySelector('video,audio');if(m){m.currentTime=(m.currentTime||0)+10;}"
+            }
+            "mute" => "var m=document.querySelector('video,audio');if(m){m.muted=!m.muted;}",
+            "speed_05" => "var m=document.querySelector('video,audio');if(m){m.playbackRate=0.5;}",
+            "speed_1" => "var m=document.querySelector('video,audio');if(m){m.playbackRate=1.0;}",
+            "speed_125" => {
+                "var m=document.querySelector('video,audio');if(m){m.playbackRate=1.25;}"
+            }
+            "speed_15" => "var m=document.querySelector('video,audio');if(m){m.playbackRate=1.5;}",
+            "speed_2" => "var m=document.querySelector('video,audio');if(m){m.playbackRate=2.0;}",
+            "captions" => {
+                "var m=document.querySelector('video');if(m&&m.textTracks&&m.textTracks[0]){m.textTracks[0].mode=m.textTracks[0].mode==='showing'?'hidden':'showing';}"
+            }
+            _ => return,
+        };
+        if let Some(js) = self.js.as_mut() {
+            let _ = js.eval_script(code);
+            let _ = js.pump_event_loop(4);
+        }
+    }
 }
 
 pub fn extract_host(url: &str) -> String {

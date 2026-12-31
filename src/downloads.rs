@@ -19,6 +19,7 @@ const MAX_DOWNLOAD_ITEMS: usize = 200;
 pub enum DownloadStatus {
     Queued,
     Downloading,
+    Paused,
     Completed,
     Failed,
     Canceled,
@@ -29,6 +30,7 @@ impl DownloadStatus {
         match self {
             Self::Queued => "queued",
             Self::Downloading => "downloading",
+            Self::Paused => "paused",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
@@ -38,7 +40,8 @@ impl DownloadStatus {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "queued" | "pending" => Self::Queued,
-            "downloading" | "running" | "paused" => Self::Downloading,
+            "downloading" | "running" => Self::Downloading,
+            "paused" => Self::Paused,
             "completed" | "done" | "successful" => Self::Completed,
             "failed" | "error" => Self::Failed,
             "canceled" | "cancelled" => Self::Canceled,
@@ -47,7 +50,7 @@ impl DownloadStatus {
     }
 
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Queued | Self::Downloading)
+        matches!(self, Self::Queued | Self::Downloading | Self::Paused)
     }
 
     pub fn is_finished(self) -> bool {
@@ -357,6 +360,31 @@ impl DownloadManagerState {
         (item.android_dm_id >= 0).then_some(item.android_dm_id)
     }
 
+    pub fn pause(&mut self, id: u64) -> bool {
+        let Some(item) = self.items.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        if matches!(
+            item.status,
+            DownloadStatus::Queued | DownloadStatus::Downloading
+        ) {
+            item.status = DownloadStatus::Paused;
+            return true;
+        }
+        false
+    }
+
+    pub fn resume(&mut self, id: u64) -> bool {
+        let Some(item) = self.items.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        if item.status == DownloadStatus::Paused {
+            item.status = DownloadStatus::Downloading;
+            return true;
+        }
+        false
+    }
+
     pub fn remove(&mut self, id: u64) -> Option<i64> {
         let idx = self.items.iter().position(|e| e.id == id)?;
         let removed = self.items.remove(idx);
@@ -478,6 +506,13 @@ mod tests {
         assert!(st.attach_android_dm_id(item.id, 42));
         assert!(st.update_progress(0, 42, DownloadStatus::Downloading, 512, 1024, "", "", ""));
         assert!(!st.update_progress(0, 42, DownloadStatus::Downloading, 512, 1024, "", "", ""));
+        assert!(st.pause(item.id));
+        assert_eq!(st.find(item.id).unwrap().status, DownloadStatus::Paused);
+        assert!(st.resume(item.id));
+        assert_eq!(
+            st.find(item.id).unwrap().status,
+            DownloadStatus::Downloading
+        );
         assert_eq!(st.cancel(item.id), Some(42));
         assert_eq!(st.active_count(), 0);
         let retried = st

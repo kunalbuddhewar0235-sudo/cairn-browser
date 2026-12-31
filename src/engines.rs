@@ -69,6 +69,13 @@ impl SearchEngineRegistry {
                 false,
             ),
             (
+                "ecosia",
+                "Ecosia",
+                "ec",
+                "https://www.ecosia.org/search?q={query}",
+                false,
+            ),
+            (
                 "wikipedia",
                 "Wikipedia",
                 "w",
@@ -299,7 +306,23 @@ mod tests {
 
     #[test]
     fn add_switch_and_resolve_bangs() {
-        let mut reg = SearchEngineRegistry::with_defaults();
+        let reg = SearchEngineRegistry::with_defaults();
+        for required in [
+            "cairn",
+            "google",
+            "bing",
+            "duckduckgo",
+            "brave",
+            "startpage",
+            "ecosia",
+        ] {
+            assert!(
+                reg.engines.iter().any(|e| e.id == required),
+                "missing builtin engine {required}"
+            );
+        }
+        assert_eq!(reg.active().id, "cairn");
+        let mut reg = reg;
         let custom = reg
             .add_custom(
                 "MDN Docs",
