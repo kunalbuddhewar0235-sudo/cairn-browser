@@ -4,7 +4,8 @@
 //! Architecture rules:
 //! - `#![forbid(unsafe_code)]` across the entire crate.
 //! - Zero custom cryptographic primitives: all crypto delegates to `aws-lc-rs 1.20.0`
-//!   (AES-256-GCM, HKDF-SHA-512, PBKDF2-HMAC-SHA512, SHA-256, ML-KEM-768, ML-DSA-65,
+//!   (AES-256-GCM, HKDF-SHA-512, Argon2id, legacy PBKDF2-HMAC-SHA512, SHA-256,
+//!   ML-KEM-768, ML-DSA-65,
 //!   and OS `SystemRandom`), `zeroize 1.9.2`, and `subtle 2.6.1`.
 //! - Honest hardware security reporting: pure-Rust `NativeActivity` without Java/JNI
 //!   cannot access Android Keystore / StrongBox KeyMint directly; `SoftwareWrappedKeyStore`
@@ -20,8 +21,10 @@ pub mod phishing;
 pub mod pq;
 
 pub use backup::{
-    BACKUP_MAGIC, BackupHeader, BackupParams, KdfAlg, MAX_PBKDF2_ITERS, MIN_PBKDF2_ITERS,
-    export_backup, inspect_backup_header, verify_and_restore_backup,
+    ARGON2_MEMORY_KIB, BACKUP_MAGIC, BackupHeader, BackupParams, CURRENT_BACKUP_FORMAT_VERSION,
+    DEFAULT_ARGON2_T_COST, DEFAULT_PBKDF2_ITERS, KdfAlg, MAX_ARGON2_T_COST, MAX_PBKDF2_ITERS,
+    MIN_ARGON2_T_COST, MIN_PBKDF2_ITERS, export_backup, inspect_backup_header,
+    verify_and_restore_backup,
 };
 pub use crypto::{
     CURRENT_FORMAT_VERSION, ENVELOPE_MAGIC, EncryptedStore, KeyDomain, KeyStoreProvider,

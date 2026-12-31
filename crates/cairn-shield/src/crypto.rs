@@ -334,6 +334,48 @@ impl EncryptedStore {
         read_encrypted_verified(path, &self.master, domain, CURRENT_FORMAT_VERSION)
     }
 
+    /// Load an encrypted record or migrate its legacy plaintext file exactly once.
+    ///
+    /// Existing ciphertext is authoritative: authentication failures never fall back to the
+    /// legacy file. A plaintext source is removed only after a persisted ciphertext round-trip
+    /// verifies byte-for-byte.
+    pub fn load_or_migrate_legacy(
+        &self,
+        encrypted_path: &Path,
+        legacy_path: &Path,
+        domain: KeyDomain,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        if !encrypted_path.exists() && !legacy_path.exists() {
+            return Ok(None);
+        }
+        if encrypted_path.exists() {
+            let plaintext = self.load_domain(encrypted_path, domain)?;
+            if legacy_path.exists() {
+                fs::remove_file(legacy_path)
+                    .map_err(|e| format!("remove migrated plaintext file: {e}"))?;
+            }
+            return Ok(Some(plaintext));
+        }
+
+        let legacy_metadata =
+            fs::metadata(legacy_path).map_err(|e| format!("stat legacy record: {e}"))?;
+        if legacy_metadata.len() > MAX_RECORD_BYTES as u64 {
+            return Err("legacy record exceeds maximum encryption size budget".to_string());
+        }
+        let legacy =
+            Zeroizing::new(fs::read(legacy_path).map_err(|e| format!("read legacy record: {e}"))?);
+        if legacy.len() > MAX_RECORD_BYTES {
+            return Err("legacy record exceeds maximum encryption size budget".to_string());
+        }
+        self.save_domain(encrypted_path, domain, legacy.as_slice())?;
+        let verified = self.load_domain(encrypted_path, domain)?;
+        if verified.as_slice() != legacy.as_slice() {
+            return Err("migrated record verification mismatch".to_string());
+        }
+        fs::remove_file(legacy_path).map_err(|e| format!("remove migrated plaintext file: {e}"))?;
+        Ok(Some(verified))
+    }
+
     /// Rotate the master key atomically and re-encrypt every provided `(path, domain)` record.
     /// Existing records are only replaced after decryption succeeds and new ciphertext is fsynced.
     pub fn rotate_and_reencrypt(
@@ -788,6 +830,46 @@ mod tests {
             .load_domain(&bm_path, KeyDomain::Bookmarks)
             .unwrap();
         assert_eq!(pt.as_slice(), br#"["https://example.org"]"#);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_verifies_ciphertext_and_fails_closed_on_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "cairn_shield_migration_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = EncryptedStore::open(&dir).unwrap();
+        let encrypted = dir.join("bookmarks.cairn.enc");
+        let legacy = dir.join("bookmarks.json");
+        let secret = br#"{"url":"https://private.example"}"#;
+        fs::write(&legacy, secret).unwrap();
+
+        let migrated = store
+            .load_or_migrate_legacy(&encrypted, &legacy, KeyDomain::Bookmarks)
+            .unwrap();
+        assert_eq!(migrated.as_ref().unwrap().as_slice(), secret);
+        assert!(!legacy.exists());
+        assert!(
+            !fs::read(&encrypted)
+                .unwrap()
+                .windows(secret.len())
+                .any(|window| window == secret)
+        );
+
+        fs::write(&legacy, b"stale plaintext").unwrap();
+        let mut corrupt = fs::read(&encrypted).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x80;
+        fs::write(&encrypted, corrupt).unwrap();
+        assert!(
+            store
+                .load_or_migrate_legacy(&encrypted, &legacy, KeyDomain::Bookmarks)
+                .is_err()
+        );
+        assert!(legacy.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
