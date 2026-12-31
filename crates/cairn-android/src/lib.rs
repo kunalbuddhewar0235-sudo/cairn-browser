@@ -82,8 +82,7 @@ mod android_entry {
     use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
-    use cairn_engine::{CairnPageEngine, LoadedPageData, extract_host};
-    use cairn_net::SharedNetworkState;
+    use cairn_engine::{CairnPageEngine, LoadedPageData, SharedNetworkState, extract_host};
     use cairn_search::instant::compute_instant_answer;
     use cairn_search::live::{
         LiveProviderKeys, LiveSearchResult, live_keyword_search_bundle_cancellable,

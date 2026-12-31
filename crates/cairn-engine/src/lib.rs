@@ -15,9 +15,8 @@ use cairn_media::{CodecSupport, MediaElementState, can_play_type};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cairn_net::{
-    BrowserNetworkClient, CspPolicy, NetworkRequest, NetworkResponse, SharedNetworkState,
-};
+pub use cairn_net::SharedNetworkState;
+use cairn_net::{BrowserNetworkClient, CspPolicy, NetworkRequest, NetworkResponse};
 use cairn_search::inspect_url_safety;
 use cairn_search::url::ParsedUrl;
 
