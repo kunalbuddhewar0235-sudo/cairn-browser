@@ -13,7 +13,7 @@
   "jni_direct_parents": [
     "android-activity 0.6.2"
   ],
-  "advisory_scan": "cargo audit and cargo deny results pending final checks",
+  "advisory_scan": "cargo audit 0.23.0: no vulnerability advisories across 455 locked dependencies; one unmaintained ttf-parser 0.25.1 warning (RUSTSEC-2026-0192, no fixed upgrade); cargo deny 0.22.3 passed in GitHub Actions",
   "components": [
     {
       "name": "ab_glyph",

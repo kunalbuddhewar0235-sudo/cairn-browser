@@ -72,12 +72,12 @@ generic export rejects a small set of explicit JSON field names, not an arbitrar
 
 ## 8. Dependencies, build, and test evidence
 
-- **PARTIAL** — `argon2` 0.6.0 is pinned in the lockfile. GitHub Rust advisory queries returned no matching affected-version advisory for the selected Argon2 dependency versions; full `cargo audit` and `cargo deny` results remain pending.
-- **PASS** — GitHub Actions workflow uses immutable commit-SHA pins for checkout, Android SDK setup, and artifact upload. It installs the recorded Rust beta toolchain, Android API/build-tools/NDK, runs fmt/check/Clippy/tests/audit, builds and verifies the APK, records source SHA-256 metadata, and uploads a versioned artifact.
-- **NOT VERIFIED** — The new workflow has not yet run; remote test/build/artifact results do not exist yet.
+- **PASS** — `cargo audit` 0.23.0 scanned all 455 locked dependencies without finding a vulnerability advisory. It reported one unmaintained dependency warning: `ttf-parser 0.25.1` (`RUSTSEC-2026-0192`); the advisory reports no fixed upgrade.
+- **PASS** — `cargo deny check` 0.22.3 completed successfully in GitHub Actions. Local bans, licenses, and source checks also pass with an explicit license allowlist and the pinned `cairn-search` Git source.
+- **PASS** — GitHub Actions workflow uses immutable commit-SHA pins for checkout, Android SDK setup, and artifact upload. Workflow run [52951794394](https://github.com/kunalbuddhewar0235-sudo/cairn-browser/actions/runs/52951794394) passed formatting, workspace check, Clippy, tests, dependency checks, Android build, APK verification, and artifact upload for source commit `e057f277fee2624d811ece608cd219d792e0bb0c`.
 - **PASS** — `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings` passed after the Argon2/storage changes.
 - **PASS** — `cargo test --workspace --all-targets`: all 85 tests passed, including Argon2id/legacy backup and encrypted-migration tests.
-- **NOT VERIFIED** — Fuzzing/Proptest, `cargo audit`, `cargo deny`, Android ARM64 build from this modified source, install/startup, and physical-device tests.
+- **NOT VERIFIED** — Fuzzing/Proptest, installation/startup, and physical-device tests.
 
 ## 9. Previously committed APK inspection
 
@@ -88,6 +88,14 @@ The separate `apk/v0.16.1-native-arm64` branch contains a 19,874,396-byte APK.
 - **PASS** — Extracted shared object has `PT_LOAD` alignment `0x4000`; APK library data begins at offset 16,384 (16-KiB aligned).
 - **PARTIAL** — `jarsigner -verify` verifies the archive’s JAR v1 signature. The signer is a self-signed development certificate; Java reports trust-chain and JAR stream-order warnings. Android `apksigner` v2/v3 verification, packaged manifest/package/version/permissions, and embedded-secret scan are **NOT VERIFIED** because Android build tools are unavailable locally.
 - **NOT VERIFIED** — The existing artifact was not rebuilt from this working branch and is not a release artifact for these source changes.
+
+The CI workflow also produced a separate development APK from the source commit above.
+
+- **PASS** — Package `dev.cairn.browser`, version code `18`, version `0.16.1`; APK size 17,273,436 bytes. The downloaded artifact checksum was independently checked against `SHA256SUMS`: `7e7ae08c74a701bfb61c29ce18efba78c4b6eda39837c8123043e746eb8ca873`.
+- **PASS** — `apksigner` verified APK Signature Scheme v2 and v3. The artifact uses a temporary self-signed 3072-bit debug certificate (SHA-256 `668d67e8db8df356b8fdf60b81b240bb532aeb08114b5c1362a336026622fb40`); it is not a production release signature. JAR v1 signing is absent.
+- **PASS** — `zipalign -c -P 16 4` passed; the packaged shared object is ELF64 AArch64 and all `PT_LOAD` segments have `0x4000` alignment. The APK contains no DEX.
+- **PASS** — The APK declares only `INTERNET` and `ACCESS_NETWORK_STATE`; the workflow verified the package/version/permission set and recorded the exact source commit and run ID in `BUILD-METADATA.txt`.
+- **PARTIAL** — A targeted scan of all eight APK entries found no PEM private-key, GitHub-token, AWS-key, Slack-token, or Stripe-key patterns. This is not a comprehensive secret-scanning analysis.
 
 ## 10. Production limitations
 
