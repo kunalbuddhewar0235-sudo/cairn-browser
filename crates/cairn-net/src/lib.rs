@@ -662,10 +662,11 @@ impl BrowserNetworkClient {
                 validate_cors_response(&origin_s, req.with_credentials, &resp_headers)?;
             }
 
-            if cur_method == "GET" && req.range.is_none() {
-                if let Ok(mut cache) = self.shared.http_cache.lock() {
-                    cache.store(&cache_key, status, &resp_headers, &body);
-                }
+            if cur_method == "GET"
+                && req.range.is_none()
+                && let Ok(mut cache) = self.shared.http_cache.lock()
+            {
+                cache.store(&cache_key, status, &resp_headers, &body);
             }
             let csp = find_hdr(&resp_headers, "content-security-policy").map(CspPolicy::parse);
             return Ok(NetworkResponse {
@@ -783,6 +784,7 @@ fn open_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_http1_pooled(
     shared: &SharedNetworkState,
     url: &ParsedUrl,
