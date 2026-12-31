@@ -289,6 +289,7 @@ impl CairnPageEngine {
                     let mut req = NetworkRequest::get(&full_css_url);
                     req.referrer = Some(url.to_string());
                     req.is_top_level_nav = false;
+                    req.with_credentials = false;
                     match self.network.fetch(&req) {
                         Ok(r) if (200..300).contains(&r.status) => {
                             self.stylesheets.push(parse_stylesheet(&r.text_lossy()));
@@ -342,6 +343,7 @@ impl CairnPageEngine {
         // Stage 5: Execute inline & (when allowed) external scripts in Boa JS runtime.
         let ua = user_agent(self.is_mobile);
         let mut js_host = HostState::new(self.dom.clone(), url, ua);
+        js_host.csp = csp.cloned();
         if allow_network {
             let temp_net = std::mem::replace(
                 &mut self.network,
@@ -362,10 +364,18 @@ impl CairnPageEngine {
                             }
                             if let Some(full_js_url) = resolve_relative(url, src)
                                 && adblock_allow(&full_js_url, &host)
+                                && csp.is_none_or(|pol| {
+                                    parsed_page_url.as_ref().is_none_or(|pg| {
+                                        ParsedUrl::parse(&full_js_url).is_ok_and(|ru| {
+                                            pol.allows_resource("script-src", pg, &ru)
+                                        })
+                                    })
+                                })
                             {
                                 let mut req = NetworkRequest::get(&full_js_url);
                                 req.referrer = Some(url.to_string());
                                 req.is_top_level_nav = false;
+                                req.with_credentials = false;
                                 let fetch_res = {
                                     let mut h = rt.host.borrow_mut();
                                     h.network.as_mut().map(|n| n.fetch(&req))
@@ -536,6 +546,7 @@ impl CairnPageEngine {
                 let mut req = NetworkRequest::get(&full_url);
                 req.referrer = Some(url.to_string());
                 req.is_top_level_nav = false;
+                req.with_credentials = false;
                 if let Ok(r) = self.network.fetch(&req)
                     && (200..300).contains(&r.status)
                     && let Ok(decoded) = decode_image_bytes(&r.body)
@@ -589,6 +600,7 @@ impl CairnPageEngine {
                     let mut req = NetworkRequest::get(&full_url);
                     req.referrer = Some(url.to_string());
                     req.is_top_level_nav = false;
+                    req.with_credentials = false;
                     self.network
                         .fetch(&req)
                         .ok()
@@ -607,7 +619,7 @@ impl CairnPageEngine {
                         self.dpr,
                         self.dark_mode,
                         child_net,
-                        None,
+                        csp,
                         child_scripts,
                         iframe_depth + 1,
                         adblock_allow,

@@ -86,10 +86,20 @@ impl HttpCache {
         if !(200..300).contains(&status) || body.len() > self.max_bytes / 2 {
             return;
         }
+        if headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        {
+            return;
+        }
         let cc = find_header(headers, "cache-control")
             .unwrap_or("")
             .to_ascii_lowercase();
-        if cc.contains("no-store") {
+        if cc.contains("no-store")
+            || cc.contains("no-cache")
+            || cc.contains("private")
+            || find_header(headers, "pragma").is_some_and(|v| v.eq_ignore_ascii_case("no-cache"))
+        {
             return;
         }
         let now = unix_now();

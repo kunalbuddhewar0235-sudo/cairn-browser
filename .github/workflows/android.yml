@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - feat/cairn-shield-security
+      - main
   workflow_dispatch:
 
 permissions:

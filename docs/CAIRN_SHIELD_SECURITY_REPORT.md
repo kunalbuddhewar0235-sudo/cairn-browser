@@ -53,7 +53,7 @@ generic export rejects a small set of explicit JSON field names, not an arbitrar
 
 ## 5. Network and phishing
 
-- **PARTIAL** — The dependency graph uses `rustls` and `webpki-roots`; component tests cover selected CORS/CSP, cookie, HSTS, CRLF, and private-address redirect cases.
+- **PARTIAL** — The dependency graph uses `rustls` and `webpki-roots`; component tests cover CORS/CSP, cookie, HSTS, CRLF, private-address redirects, cache partitioning, and private/non-public cache exclusions. Cross-origin unsafe methods now require CORS preflight, cache hits revalidate CORS, cache keys partition by page origin and credential mode, and IPv4/IPv6 private destinations are blocked on initial requests and redirects.
 - **NOT VERIFIED** — HTTPS-first, TLS 1.3-only behavior, DNS rebinding resistance, secure DNS/DoH, and complete redirect/credential-stripping behavior were not independently verified here. The configured rustls feature set also permits TLS 1.2.
 - **PARTIAL** — Local phishing heuristics and selected homograph/user-information tests exist. No continuously updated Safe Browsing feed or comprehensive malicious-domain reputation service is present.
 

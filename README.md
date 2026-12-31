@@ -1,76 +1,48 @@
-# Cairn Browser v0.2.0
+# Cairn Browser v0.16.1
 
-A simple, one-handed, pure dark/light desktop web browser built in **100% safe Rust beta** (`rustc 1.102.0-beta.3`, `edition = "2024"`, `#![forbid(unsafe_code)]`), powered directly by **[Cairn Search v0.2.0](https://github.com/kunalbuddhewar0235-sudo/cairn-search)** with built-in **post-quantum `rustls` (`aws-lc-rs`) TLS 1.3/1.2**.
+Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack. It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
 
-All source code in this repository is pure `.rs` Rust — zero standalone HTML/CSS/JS files. Native web rendering and WebGL HTML5 games run through the OS WebView (`tao` + `wry` / WebKit2GTK on Linux, WebView2 on Windows, WKWebView on macOS).
+## Build and run
 
-## Features
-
-- **Integrated Cairn Search v0.2 (Fast, Self-Improving, Zero OpenSSL)**:
-  - Embedded `cairn-search` with `features = ["rustls-tls"]` (`rustls` + `aws-lc-rs` post-quantum key exchange, strict `webpki-roots` verification).
-  - **Append-only checksummed WAL** for O(1) click/rating/reset persistence (no full snapshot rewrite on every click) with explicit **`Compact`** button in Settings and automatic compaction past `4 MiB`.
-  - **Retrieval candidate cache + Top-K partial sort** for fast result ranking and opening links.
-  - **XML sitemap discovery + conditional GET (`ETag` / `If-Modified-Since` → `304 Not Modified`)** when crawling.
-  - **BK-tree + trigram fuzzy index** powering real-time debounced autocomplete dropdowns in both the hero search bar and bottom omnibox.
-  - **Instant Answers** (calculator & physical unit conversions like `2 + 2 * 10` or `10 km to mi`) rendered inline as you type and in results with one-click Copy.
-  - Full search operators (`"exact phrase"`, `-exclude`, `OR`, `site:`, `inurl:`, `intitle:`, `filetype:`, `prefix*`), click/dwell learning, and 👍/👎 feedback.
-- **Multi-Search-Engine Support & `!bang` Shortcuts**:
-  - Includes **10 built-in engines**: Cairn Search (default), DuckDuckGo (`!ddg`), Brave (`!br`), Startpage (`!sp`), Wikipedia (`!w`), GitHub (`!gh`), Google (`!g`), Kagi (`!k`), Bing (`!b`), and Mojeek (`!mj`).
-  - Tap the **Engine pill** (`Cairn ▾`) next to the omnibox to switch defaults or **`+ Add Custom Search Engine`** with any safe URL template containing `{query}`.
-  - Type `!bang query` directly in the omnibox (e.g. `!ddg rust`, `!mdn webgl`) with live `!bang` autocomplete hints.
-- **Safety & Privacy Guards**:
-  - **URL Safety Validation**: Blocks `javascript:`, `vbscript:`, `data:`, `file:`, and `blob:` schemes in the omnibox, navigation handler, and `+ Add Game` / `+ Add Engine`, and displays warnings for internationalized punycode (`xn--`) homograph domains.
-  - **HTTPS-Only Mode** (auto-upgrades `http://` → `https://`, skips loopback `localhost`/`127.0.0.1`/`[::1]`), **Tracking Parameter Stripping** (`utm_*`, `fbclid`, `gclid`), and **DNT / GPC Anti-Fingerprint** headers/properties — all toggleable in Settings.
-  - **Private Tabs (`🕶 Private`)**: Never record queries into recent searches; **`Clear Data`** closes all private tabs and wipes recent searches.
-- **Pure Dark & Pure Light Mode**: True OLED `#000000` pure dark and `#FFFFFF` pure light themes with one-tap toggle and smooth crossfades.
-- **One-Handed Bottom Thumb Dock & Tabs**: Address/search bar, engine switcher, autocomplete dropdown, Back/Forward/Reload, Tabs drawer (`+ New`, `🕶 Private`, switch, close), Game Mode, Adblock shield, Theme toggle, and Settings all sit in the bottom thumb zone (alignable **Left**, **Center**, or **Right**).
-- **Smooth Animations up to 120 FPS**: Rust spring-damper physics (`8.333 ms` target frame step) paired with GPU-composited `transform`/`opacity` transitions and a live real-time `FPS` readout.
-- **Unified Multi-Source Adblocker (`23` Open-Source Filter Lists)**:
-  - Aggregates, deduplicates, and merges **all major open-source adblocker & privacy ecosystems** — **EasyList**, **EasyPrivacy**, **Fanboy** (Annoyance, Social, Cookie Monster), **uBlock Origin** (Filters, Privacy, Badware, Resource Abuse, Quick Fixes, Unbreak), **AdGuard** (Base, Tracking, Social, Mobile, Annoyances), **Peter Lowe's Ad & Tracking List**, **StevenBlack Unified Hosts**, **Dan Pollock's Hosts**, **OISD Big**, **HaGeZi Multi PRO**, **Abuse.ch URLHaus Malware Domains**, and **NoCoin Crypto-Miners**.
-  - Ships with a built-in curated seed list for instant offline blocking, plus one-click **`Sync ALL 23 Filter Lists`** (and `--sync-adblock` CLI).
-  - Applies top-level navigation blocking in Rust, native WebKit2GTK `UserStyleSheet` cosmetic CSS hiding (`##selector`), document-start `fetch` / `XMLHttpRequest` / `sendBeacon` subresource blocking with live shield counter updates, and exports WebKit Content Blocker JSON (`--export-adblock-json`).
-  - *Note*: Only open-source public filter lists are aggregated (respecting each list's license attribution). For 120 FPS startup, the JS subresource interceptor embeds the top 8,000 domains while the full merged domain set runs in Rust.
-- **Separate Steam-Like Web Game Mode**:
-  - Dedicated tile-based game library with hero spotlight banner, category filters (`All`, `Favorites`, `Recent`, `Puzzle`, `Strategy`, `Action`, `Arcade`, `Sim`, `Custom`), hover spring scale/elevation, favorites (`★`), remove (`×`), play counts, and instant launch.
-  - **`+ Add Game`** sheet lets you **paste any URL or link** (safety-validated); Cairn automatically fetches its `<title>` and `<meta description>` and creates a persistent tile.
-  - **Fullscreen Mode**: Click `⛶` or `Play Fullscreen` (or press `F11` while playing any game; press `Esc` or click `Exit` to return cleanly).
-
-## Linux Prerequisites
+The primary build target is Android ARM64:
 
 ```bash
-sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+export ANDROID_HOME=/path/to/android-sdk
+export ANDROID_NDK_HOME=/path/to/android-ndk
+./android/build_native_apk.sh
 ```
 
-## Build & Run
+The script requires API 35, build-tools 35.0.0, NDK 29.0.14206865, and an AArch64 Rust target. Set `CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY=1` for a local development APK or provide a private keystore only through environment variables. No signing secret is committed.
+
+Host-side workspace checks:
 
 ```bash
-# Run unit tests & clippy on Rust beta
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-
-# Launch the native desktop browser
-cargo run --release
-
-# CLI utilities & diagnostics
-cargo run --release -- --sync-adblock                                           # Download & merge all 23 live filter lists
-cargo run --release -- --adblock-check https://ads.doubleclick.net/pixel.js
-cargo run --release -- --export-adblock-json rules.json
-cargo run --release -- --list-engines                                           # Show built-in & custom engines + !bangs
-cargo run --release -- --add-engine MDN mdn "https://developer.mozilla.org/en-US/search?q={query}"
-cargo run --release -- --answer "2 + 2 * 10"                                    # Instant calculator / unit conversion
-cargo run --release -- --suggest "ex"                                           # BK-tree autocomplete suggestions
-cargo run --release -- --add-game https://play2048.co/ --category Puzzle
-cargo run --release -- --list-games
-cargo run --release -- --benchmark-120fps                                       # Verify 120 Hz (8.333 ms) spring pacing
-cargo run --release -- --headless-self-test
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo audit
+cargo deny check
 ```
 
-## Project Layout
+The GitHub Actions workflow in `.github/workflows/android.yml` installs the Android and Rust toolchains, runs these checks, builds the NativeActivity APK, verifies its signature and alignment, and publishes a versioned artifact with SHA-256 and source metadata.
 
-- `src/main.rs` — `tao` + `wry` multi-tab desktop host, 120 Hz animation loop, native fullscreen, safety/privacy guards, WebKit `UserStyleSheet` cosmetic blocking, IPC bridge, and CLI tools
-- `src/engines.rs` — multi-search-engine registry (`10` built-ins + custom `{query}` engines + `!bang` routing + URL safety checks)
-- `src/adblock.rs` — unified pure-Rust ABP/uBlock/hosts parser, 23-source concurrent aggregator, subresource JSON & WebKit Content Blocker exporter
-- `src/games.rs` — persistent Steam-like game library with URL safety checks & auto metadata fetching
-- `src/motion.rs` — 120 FPS spring-damper physics engine and frame-pacing benchmark
-- `src/state.rs` — tabs, private tabs, navigation history, pure dark/light theme, one-handed alignment, HTTPS-only/tracking-strip/DNT prefs, and omnibox safety router
-- `src/chrome.rs` — pure-Rust generated UI shell (`cairn://shell`)
+## Architecture
+
+- Custom Rust DOM/CSS/layout engine.
+- Boa-based JavaScript runtime.
+- rustls TLS with strict certificate validation.
+- Naga/wgpu Vulkan rendering.
+- Cairn Shield AES-256-GCM and HKDF-SHA-512 persistent-data encryption.
+- Argon2id CSHB v2 backups with PBKDF2 CSHB v1 restore compatibility.
+- ML-KEM-768 / ML-DSA-65 pairing support.
+
+This is not Chromium, Firefox, or another mature browser engine. OS-enforced renderer isolation, hardware-backed Android key storage, a complete standards-level web platform implementation, and Storage Access Framework integration are not claimed.
+
+## Persistent data
+
+Android preference, bookmark, search-engine, game, and download-metadata records use the Cairn Shield encrypted-record store. Legacy plaintext migration is fail-closed and removes plaintext only after authenticated ciphertext read-back.
+
+Cookies are currently in-memory. Downloaded file contents, IndexedDB, service-worker storage, durable origin storage, and complete durable website storage are not implemented or are not Shield-encrypted.
+
+See [`docs/CAIRN_SHIELD_SECURITY_REPORT.md`](docs/CAIRN_SHIELD_SECURITY_REPORT.md) for verified status, limitations, and remaining work.

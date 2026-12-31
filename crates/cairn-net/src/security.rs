@@ -27,7 +27,7 @@ impl ReferrerPolicy {
 
     pub fn header_value(self, from: &ParsedUrl, to: &ParsedUrl) -> Option<String> {
         let same_origin = is_same_origin(from, to);
-        let origin_only = format!("{}://{}", from.scheme, from.host);
+        let origin_only = canonical_origin(from);
         let downgrade =
             from.scheme.eq_ignore_ascii_case("https") && to.scheme.eq_ignore_ascii_case("http");
         match self {
@@ -65,6 +65,24 @@ pub fn is_mixed_content(page_url: &ParsedUrl, resource_url: &ParsedUrl) -> bool 
         && resource_url.scheme.eq_ignore_ascii_case("http")
 }
 
+/// Return the canonical serialized origin, including a non-default port.
+pub fn canonical_origin(url: &ParsedUrl) -> String {
+    let default_port = matches!(
+        (url.scheme.to_ascii_lowercase().as_str(), url.port),
+        ("http", 80) | ("https", 443)
+    );
+    if default_port {
+        format!("{}://{}", url.scheme.to_ascii_lowercase(), url.host)
+    } else {
+        format!(
+            "{}://{}:{}",
+            url.scheme.to_ascii_lowercase(),
+            url.host,
+            url.port
+        )
+    }
+}
+
 /// Validate a cross-origin response against Fetch CORS semantics.
 pub fn validate_cors_response(
     request_origin: &str,
@@ -98,6 +116,35 @@ pub fn validate_cors_response(
     Err(format!(
         "origin '{request_origin}' not permitted by ACAO '{allow}'"
     ))
+}
+
+/// Validate a cross-origin CORS preflight response.
+pub fn validate_cors_preflight(
+    request_origin: &str,
+    requested_method: &str,
+    with_credentials: bool,
+    response_headers: &[(String, String)],
+    status: u16,
+) -> Result<(), String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("CORS preflight failed with HTTP {status}"));
+    }
+    validate_cors_response(request_origin, with_credentials, response_headers)?;
+    let allowed_methods = response_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-methods"))
+        .map(|(_, v)| v.as_str());
+    let Some(allowed_methods) = allowed_methods else {
+        return Err("missing Access-Control-Allow-Methods header".to_string());
+    };
+    let method_allowed = allowed_methods.split(',').any(|v| {
+        let v = v.trim();
+        v == "*" || v.eq_ignore_ascii_case(requested_method)
+    });
+    if !method_allowed {
+        return Err(format!("CORS preflight denied method '{requested_method}'"));
+    }
+    Ok(())
 }
 
 /// Parsed Content-Security-Policy directive map.
