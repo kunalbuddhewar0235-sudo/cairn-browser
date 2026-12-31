@@ -1,4 +1,4 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.19.0.
+//! Pure-Rust Android ARM64 mobile-only `NativeActivity` entry point for Cairn Browser v0.20.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
@@ -83,7 +83,6 @@ mod android_entry {
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
     use cairn_engine::{CairnPageEngine, LoadedPageData, extract_host};
-    use cairn_gfx::DecodedImage;
     use cairn_search::instant::compute_instant_answer;
     use cairn_search::live::{LiveSearchResult, live_keyword_search_cancellable};
     use cairn_search::{CairnEngine, SearchResponse};
@@ -103,7 +102,7 @@ mod android_entry {
         HomeSection, OmniboxAction, ThemeMode, ToolbarLayout, apply_navigation_safety,
         classify_omnibox,
     };
-    use super::ui::{self, DownloadCardView, SafeArea, TabCardView, UiPalette};
+    use super::ui::{self, SafeArea, UiPalette};
 
     const MAX_TABS: usize = 12;
 
@@ -165,7 +164,6 @@ mod android_entry {
         is_game: bool,
         game_id: Option<u64>,
         saved_search_query: Option<String>,
-        thumb: Option<DecodedImage>,
         nav_seq: u64,
         loading: bool,
         engine: CairnPageEngine,
@@ -186,7 +184,6 @@ mod android_entry {
                 is_game: false,
                 game_id: None,
                 saved_search_query: None,
-                thumb: None,
                 nav_seq: 1,
                 loading: false,
                 engine: CairnPageEngine::new(true, true, is_private),
@@ -223,12 +220,10 @@ mod android_entry {
         dark_mode: bool,
         fullscreen: bool,
         game_mode_open: bool,
-        desktop_viewport: bool,
         gamepad_open: bool,
         overlay_open: bool,
         toolbar_collapsed: bool,
         scroll_hide_accum: f32,
-        tab_group_filter: String,
         tab_search_query: String,
         game_search_query: String,
         game_category: String,
@@ -442,12 +437,10 @@ mod android_entry {
                 dark_mode,
                 fullscreen: false,
                 game_mode_open: false,
-                desktop_viewport: false,
                 gamepad_open: false,
                 overlay_open: false,
                 toolbar_collapsed: false,
                 scroll_hide_accum: 0.0,
-                tab_group_filter: "All".to_string(),
                 tab_search_query: String::new(),
                 game_search_query: String::new(),
                 game_category: String::new(),
@@ -691,36 +684,6 @@ mod android_entry {
             }
         }
 
-        fn capture_active_thumb(&mut self) {
-            let idx = self.active_idx();
-            let (tw, th) = (96u32, 64u32);
-            let t = &mut self.tabs[idx];
-            let vw = t.engine.viewport_w.max(1);
-            let vh = t.engine.viewport_h.max(1);
-            let src = t
-                .engine
-                .render_frame_slice(vw, vh, t.engine.dpr.max(1.0), self.dark_mode);
-            let needed = (vw as usize) * (vh as usize) * 4;
-            if src.len() < needed {
-                return;
-            }
-            let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-            for dy in 0..th as usize {
-                let sy = (dy * vh as usize) / th as usize;
-                for dx in 0..tw as usize {
-                    let sx = (dx * vw as usize) / tw as usize;
-                    let si = (sy * vw as usize + sx) * 4;
-                    let di = (dy * tw as usize + dx) * 4;
-                    out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                }
-            }
-            t.thumb = Some(DecodedImage {
-                width: tw,
-                height: th,
-                rgba: out,
-            });
-        }
-
         fn game_exception_host(&self, tab_idx: usize) -> Option<String> {
             let gid = self.tabs.get(tab_idx)?.game_id?;
             let g = self.games.games.iter().find(|g| g.id == gid)?;
@@ -753,7 +716,6 @@ mod android_entry {
             }
             if self.game_mode_open {
                 self.game_mode_open = false;
-                self.desktop_viewport = false;
                 self.gamepad_open = false;
                 let cur = self.tabs[self.active_idx()].url.clone();
                 self.navigate_active(&cur, false);
@@ -786,7 +748,6 @@ mod android_entry {
                 self.status_banner = Some("Tab limit reached (12)".to_string());
                 return;
             }
-            self.capture_active_thumb();
             let id = self.next_tab_id;
             self.next_tab_id = self.next_tab_id.saturating_add(1);
             self.tabs.push(TabEntry::new(id, url, title, is_private));
@@ -803,7 +764,6 @@ mod android_entry {
                 "cairn://home" => {
                     self.fullscreen = false;
                     self.game_mode_open = false;
-                    self.desktop_viewport = false;
                     self.gamepad_open = false;
                     self.overlay_open = false;
                     self.status_banner = None;
@@ -848,23 +808,6 @@ mod android_entry {
                     self.hud_dirty = true;
                     let cur = self.tabs[self.active_idx()].url.clone();
                     self.navigate_active(&cur, false);
-                    return;
-                }
-                "cairn://toggle-desktop-mode" => {
-                    self.desktop_viewport = !self.desktop_viewport;
-                    let label = if self.desktop_viewport {
-                        "Desktop 1280px"
-                    } else {
-                        "Mobile fit"
-                    };
-                    self.status_banner = Some(format!("Viewport: {label}"));
-                    self.hud_dirty = true;
-                    if self.is_active_external() {
-                        let cur = self.tabs[self.active_idx()].url.clone();
-                        self.navigate_active(&cur, false);
-                    } else {
-                        self.render_internal_page(&self.last_internal_page.clone());
-                    }
                     return;
                 }
                 "cairn://toggle-gamepad" => {
@@ -1438,11 +1381,6 @@ mod android_entry {
                 self.render_internal_page("cairn://reading-list");
                 return;
             }
-            if let Some(grp) = target.strip_prefix("cairn://tab-group/") {
-                self.tab_group_filter = grp.to_string();
-                self.render_internal_page("cairn://tabs");
-                return;
-            }
             if let Some(idx_s) = target.strip_prefix("cairn://pin-tab/")
                 && let Ok(idx) = idx_s.parse::<usize>()
                 && idx < self.tabs.len()
@@ -1537,7 +1475,6 @@ mod android_entry {
                 && let Ok(idx) = idx_s.parse::<usize>()
                 && idx < self.tabs.len()
             {
-                self.capture_active_thumb();
                 self.active = idx;
                 self.overlay_open = false;
                 self.toolbar_collapsed = false;
@@ -1590,7 +1527,6 @@ mod android_entry {
                 self.overlay_open = false;
                 self.fullscreen = true;
                 self.toolbar_collapsed = false;
-                self.desktop_viewport = entry.desktop_first;
                 let t = self.active_tab();
                 t.is_game = true;
                 t.game_id = Some(gid);
@@ -1658,9 +1594,6 @@ mod android_entry {
             }
 
             if target.starts_with("cairn://") {
-                if target == "cairn://tabs" {
-                    self.capture_active_thumb();
-                }
                 if matches!(
                     target,
                     "cairn://tabs"
@@ -1746,11 +1679,7 @@ mod android_entry {
             let game_exc = self.game_exception_host(idx);
             let dark = self.dark_mode;
             let zoom = (self.prefs.page_zoom_pct as f32 / 100.0).clamp(0.8, 1.6);
-            let (vw, vh, dpr) = if self.desktop_viewport {
-                (1280, 720, zoom)
-            } else {
-                (self.width.max(100), self.height.max(100), 2.0 * zoom)
-            };
+            let (vw, vh, dpr) = (self.width.max(100), self.height.max(100), 2.0 * zoom);
             let (top_h, bot_h) = self.external_hud_heights(self.height.max(100));
             let content_h = vh.saturating_sub(top_h + bot_h).max(100);
             let tab_id = self.tabs[idx].id;
@@ -1872,19 +1801,6 @@ mod android_entry {
             let active_host = extract_host(&active_url);
             let active_tab_id = self.tabs[active_idx].id;
             let is_private = self.tabs[active_idx].is_private;
-            let thumb_pairs: Vec<(String, DecodedImage)> = if page == "cairn://tabs" {
-                self.tabs
-                    .iter()
-                    .filter_map(|t| {
-                        t.thumb
-                            .as_ref()
-                            .map(|img| (format!("cairn-thumb://{}", t.id), img.clone()))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
             let p = self.ui_palette();
             let safe = self.safe_area;
 
@@ -1899,32 +1815,18 @@ mod android_entry {
                     self.status_banner.as_deref(),
                 )
             } else if page == "cairn://tabs" {
-                let cards: Vec<TabCardView<'_>> = self
+                let tabs_snapshot: Vec<(usize, &str, &str, bool, bool)> = self
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| TabCardView {
-                        idx: i,
-                        id: t.id,
-                        title: &t.title,
-                        url: &t.url,
-                        group: &t.group,
-                        is_active: i == active_idx,
-                        is_private: t.is_private,
-                        is_game: t.is_game,
-                        pinned: t.pinned,
-                        locked: t.locked,
-                        has_thumb: t.thumb.is_some(),
-                    })
+                    .map(|(i, t)| (i, t.title.as_str(), t.url.as_str(), t.is_private, t.is_game))
                     .collect();
-                ui::render_tabs_overview(
-                    &p,
-                    &cards,
-                    &self.prefs.tab_groups,
-                    &self.tab_group_filter,
-                    self.prefs.tab_grid_view,
+                render_tabs_html(
+                    dark,
+                    safe,
+                    &tabs_snapshot,
+                    active_idx,
                     self.prefs.closed_tabs.len(),
-                    &self.tab_search_query,
                 )
             } else if page == "cairn://menu" {
                 ui::render_page_menu(
@@ -1932,7 +1834,6 @@ mod android_entry {
                     &active_host,
                     active_url.starts_with("https://"),
                     self.prefs.page_zoom_pct,
-                    self.desktop_viewport,
                     &self.prefs.menu_pins,
                     &ALL_MENU_ACTIONS,
                 )
@@ -2075,20 +1976,13 @@ mod android_entry {
                     self.status_banner.as_deref(),
                 )
             } else if page == "cairn://downloads" {
-                let items: Vec<DownloadCardView<'_>> = self
-                    .downloads
-                    .items
-                    .iter()
-                    .map(|d| DownloadCardView {
-                        id: d.id,
-                        filename: &d.filename,
-                        status: d.status.as_str(),
-                        bytes_done: d.downloaded_bytes,
-                        bytes_total: (d.total_bytes > 0).then_some(d.total_bytes),
-                        speed_bps: 0,
-                    })
-                    .collect();
-                ui::render_downloads_enhanced(&p, &items, self.status_banner.as_deref())
+                render_downloads_html(
+                    dark,
+                    tab_count,
+                    safe,
+                    &self.downloads,
+                    self.status_banner.as_deref(),
+                )
             } else if page == "cairn://compat" {
                 render_compat_html(dark, tab_count, safe)
             } else if let Some(q) = page.strip_prefix("cairn://search?q=") {
@@ -2213,9 +2107,6 @@ mod android_entry {
 
             let t = self.active_tab();
             let seq = t.bump_nav_seq();
-            for (k, img) in thumb_pairs {
-                t.engine.rasterizer.insert_image(k, img);
-            }
             let res = t
                 .engine
                 .load_html(page, &html, w, h, 2.0, dark, false, |_, _| true);
@@ -2305,14 +2196,7 @@ mod android_entry {
                         esc_html(&self.omnibox_buf),
                     )
                 } else {
-                    top_nav_html(
-                        dark,
-                        tab_count,
-                        safe,
-                        self.fullscreen,
-                        self.desktop_viewport,
-                        self.gamepad_open,
-                    )
+                    top_nav_html(dark, tab_count, safe, self.fullscreen, self.gamepad_open)
                 };
                 let top_html = format!(
                     r#"<!doctype html><html><head>{style}</head><body>{bar}</body></html>"#
@@ -2416,11 +2300,7 @@ mod android_entry {
                         }
                     }
                     let zoom = (self.prefs.page_zoom_pct as f32 / 100.0).clamp(0.8, 1.6);
-                    let mid_dpr = if self.desktop_viewport {
-                        zoom
-                    } else {
-                        2.0 * zoom
-                    };
+                    let mid_dpr = 2.0 * zoom;
                     let mid_rgba = self.tabs[idx]
                         .engine
                         .render_frame_slice(w, content_h, mid_dpr, dark);
@@ -2883,18 +2763,15 @@ mod android_entry {
         tab_count: usize,
         safe: SafeArea,
         fullscreen: bool,
-        desktop_vp: bool,
         gamepad_open: bool,
     ) -> String {
         let pt = safe.top_dp.saturating_add(8);
         if fullscreen {
-            let vp_lbl = if desktop_vp { "Mobile" } else { "Desktop" };
             let pad_lbl = if gamepad_open { "Hide Pad" } else { "Pad" };
             return format!(
                 r#"<div style="display:flex;flex-direction:row;gap:8px;padding-top:{pt}px;padding-right:10px;padding-bottom:8px;padding-left:10px;background:#090b0f;">
                     <a href="cairn://back" style="color:#34d399;padding:6px 10px;">&lt; Exit</a>
                     <a href="cairn://home" style="color:#f5f6f8;padding:6px 10px;">Home</a>
-                    <a href="cairn://toggle-desktop-mode" style="color:#93c5fd;padding:6px 10px;">{vp_lbl}</a>
                     <a href="cairn://toggle-gamepad" style="color:#fbbf24;padding:6px 10px;">{pad_lbl}</a>
                     <a href="cairn://toggle-perf" style="color:#94a3b8;padding:6px 10px;">Perf</a>
                 </div>"#
@@ -2971,7 +2848,7 @@ mod android_entry {
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let mode_badge = if is_private { " • Private" } else { "" };
@@ -2993,7 +2870,7 @@ mod android_entry {
                     <h1 style="flex-grow:1;color:{accent};margin:0;">Cairn{mode_badge}</h1>
                     <a href="cairn://toggle-theme" style="padding:8px 12px;background:{card};color:{fg};border-radius:8px;">Theme</a>
                 </div>
-                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} {BROWSER_VERSION} • Search: {} • {} ad/tracker lists</div>
+                <div style="font-size:12px;color:#94a3b8;">{ENGINE_NAME} v{BROWSER_VERSION} • Android • Search: {} • {} ad/tracker lists</div>
                 <a href="cairn://omnibox" style="padding:16px;background:{card};border-radius:12px;color:{fg};">Tap to search or enter website URL...</a>
                 <div style="display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;">
                     <a href="cairn://games" style="padding:14px;background:{accent};color:#000000;border-radius:12px;font-weight:bold;">Gaming Hub ({})</a>
@@ -3017,6 +2894,110 @@ mod android_entry {
         )
     }
 
+    fn render_tabs_html(
+        dark: bool,
+        safe: SafeArea,
+        tabs: &[(usize, &str, &str, bool, bool)],
+        active_idx: usize,
+        closed_count: usize,
+    ) -> String {
+        let (bg, card, fg, accent) = palette(dark);
+        let pt = safe.top_dp.saturating_add(18);
+        let pb = safe.bottom_dp.saturating_add(24);
+        let mut items = String::new();
+        for (i, title, url, is_priv, is_game) in tabs {
+            let tag = if *is_priv {
+                "[Private] "
+            } else if *is_game {
+                "[Game] "
+            } else if *i == active_idx {
+                "[Active] "
+            } else {
+                ""
+            };
+            items.push_str(&format!(
+                r#"<div style="display:flex;flex-direction:row;gap:8px;padding:14px;background:{card};border-radius:12px;">
+                    <a href="cairn://switch-tab/{i}" style="flex-grow:1;color:{fg};">{tag}{} — {}</a>
+                    <a href="cairn://close-tab/{i}" style="color:#f87171;padding:0 8px;">X</a>
+                </div>"#,
+                esc_html(title),
+                esc_html(url)
+            ));
+        }
+        let reopen = if closed_count > 0 {
+            format!(
+                r#"<a href="cairn://restore-closed" style="padding:12px;background:{card};color:{accent};border-radius:10px;">Reopen Closed Tab ({closed_count})</a>"#
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<!doctype html><html><head><title>Tabs</title>
+            <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
+            </head>
+            <body style="margin:0;padding-top:{pt}px;padding-right:18px;padding-bottom:{pb}px;padding-left:18px;background:{bg};color:{fg};">
+            <h1 style="color:{accent};margin:0 0 12px 0;">Open Tabs ({})</h1>
+            <div style="display:flex;flex-direction:column;gap:10px;">{items}
+                <a href="cairn://new-tab" style="padding:14px;background:{accent};color:#000000;border-radius:10px;font-weight:bold;">+ New Tab</a>
+                <a href="cairn://new-private-tab" style="padding:12px;background:{card};color:{fg};border-radius:10px;">+ Private Tab</a>
+                {reopen}
+                <a href="cairn://close-private-tabs" style="padding:10px;background:{card};color:#f87171;border-radius:10px;">Close Private Tabs</a>
+                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Done</a>
+            </div></body></html>"#,
+            tabs.len()
+        )
+    }
+
+    fn render_downloads_html(
+        dark: bool,
+        tab_count: usize,
+        safe: SafeArea,
+        dl: &DownloadManagerState,
+        banner: Option<&str>,
+    ) -> String {
+        let (bg, card, fg, accent) = palette(dark);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
+        let dock = thumb_dock_html(dark, tab_count, safe);
+        let notice = banner_html(banner);
+        let mut rows = String::new();
+        for item in &dl.items {
+            rows.push_str(&format!(
+                r#"<div style="padding:12px;background:{card};border-radius:10px;display:flex;flex-direction:column;gap:6px;">
+                    <div style="font-weight:bold;color:{fg};">{} ({})</div>
+                    <div style="display:flex;flex-direction:row;gap:8px;font-size:12px;">
+                        <a href="cairn://dl-pause/{}" style="color:#94a3b8;">Pause</a>
+                        <a href="cairn://dl-resume/{}" style="color:{accent};">Resume</a>
+                        <a href="cairn://dl-cancel/{}" style="color:#fbbf24;">Cancel</a>
+                        <a href="cairn://dl-del/{}" style="color:#f87171;">Delete</a>
+                    </div>
+                </div>"#,
+                esc_html(&item.filename),
+                esc_html(item.status.as_str()),
+                item.id,
+                item.id,
+                item.id,
+                item.id
+            ));
+        }
+        if rows.is_empty() {
+            rows = format!(
+                r#"<div style="padding:14px;background:{card};border-radius:10px;color:#94a3b8;">No downloads yet.</div>"#
+            );
+        }
+        format!(
+            r#"<!doctype html><html><head><title>Downloads</title>
+            <style>html,body{{margin:0;padding:0;background:{bg};color:{fg};}}a{{text-decoration:none;}}</style>
+            </head>
+            <body style="margin:0;background:{bg};color:{fg};">{bar}
+            <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">{notice}
+                <h1 style="color:{accent};margin:0;">Downloads ({})</h1>{rows}
+                <a href="cairn://dl-clear-done" style="padding:12px;background:{card};color:#94a3b8;border-radius:10px;">Clear Finished</a>
+                <a href="cairn://back" style="padding:12px;background:{card};color:{fg};border-radius:10px;">Back</a>
+            </div>{dock}</body></html>"#,
+            dl.items.len()
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_games_html(
         dark: bool,
@@ -3030,7 +3011,7 @@ mod android_entry {
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let cat_opt = if category.is_empty() {
@@ -3063,7 +3044,7 @@ mod android_entry {
         for g in list {
             let fav_lbl = if g.favorite { "Unfav" } else { "Fav" };
             let compat = if g.desktop_first {
-                "Desktop-first • unverified"
+                "Android mobile • unverified"
             } else {
                 "mobile: unverified"
             };
@@ -3144,7 +3125,7 @@ mod android_entry {
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let mut rows = String::new();
@@ -3184,7 +3165,7 @@ mod android_entry {
         gid: u64,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let Some(conf) = lib.removal_confirmation(gid) else {
             return render_games_html(
                 dark,
@@ -3227,7 +3208,7 @@ mod android_entry {
         preview: Option<&GamePreview>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let Some(p) = preview else {
             return format!(
                 r#"<!doctype html><html><head><title>Preview</title>
@@ -3278,7 +3259,7 @@ mod android_entry {
         gid: u64,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let Some(g) = lib.games.iter().find(|g| g.id == gid) else {
             return render_games_html(
                 dark,
@@ -3351,7 +3332,7 @@ mod android_entry {
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let toggle_lbl = if enabled {
@@ -3380,7 +3361,7 @@ mod android_entry {
 
     fn render_compat_html(dark: bool, tab_count: usize, safe: SafeArea) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let mut rows = String::new();
         for (k, v) in cairn_compat::capability_matrix() {
@@ -3411,7 +3392,7 @@ mod android_entry {
         banner: Option<&str>,
     ) -> String {
         let (bg, card, fg, accent) = palette(dark);
-        let bar = top_nav_html(dark, tab_count, safe, false, false, false);
+        let bar = top_nav_html(dark, tab_count, safe, false, false);
         let dock = thumb_dock_html(dark, tab_count, safe);
         let notice = banner_html(banner);
         let instant_owned = if resp.is_some() {

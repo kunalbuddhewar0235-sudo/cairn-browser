@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use cairn_compat::{CompatCategory, SiteDiagnosticLog, user_agent};
+use cairn_compat::{CompatCategory, SiteDiagnosticLog, client_hints, user_agent};
 use cairn_css::{Color, StyleMap, Stylesheet, compute_styles, parse_stylesheet};
 use cairn_dom::{DomDocument, parse_html};
 use cairn_gfx::{DisplayList, Rasterizer, build_display_list_full, decode_image_bytes};
@@ -88,6 +88,8 @@ pub struct CairnPageEngine {
 impl CairnPageEngine {
     pub fn new(is_mobile: bool, reject_third_party_cookies: bool, ephemeral: bool) -> Self {
         let ua = user_agent(is_mobile);
+        let mut network = BrowserNetworkClient::new(ua, reject_third_party_cookies, ephemeral);
+        network.set_client_hints(client_hints(true));
         Self {
             url: "about:blank".to_string(),
             title: "New Tab".to_string(),
@@ -98,7 +100,7 @@ impl CairnPageEngine {
             display_list: DisplayList::default(),
             rasterizer: Rasterizer::new(),
             js: None,
-            network: BrowserNetworkClient::new(ua, reject_third_party_cookies, ephemeral),
+            network,
             diagnostics: SiteDiagnosticLog::new(),
             media_elements: Vec::new(),
             scroll_y: 0.0,
@@ -375,10 +377,10 @@ impl CairnPageEngine {
                 let mut js_host = HostState::new(self.dom.clone(), url, ua);
                 js_host.csp = csp.cloned();
                 if allow_network {
-                    let temp_net = std::mem::replace(
-                        &mut self.network,
-                        BrowserNetworkClient::new(user_agent(self.is_mobile), true, false),
-                    );
+                    let mut fallback_net =
+                        BrowserNetworkClient::new(user_agent(self.is_mobile), true, false);
+                    fallback_net.set_client_hints(client_hints(true));
+                    let temp_net = std::mem::replace(&mut self.network, fallback_net);
                     js_host.network = Some(temp_net);
                 }
                 match JsRuntime::new(js_host) {

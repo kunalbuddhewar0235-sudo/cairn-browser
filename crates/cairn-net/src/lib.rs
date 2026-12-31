@@ -114,6 +114,7 @@ pub struct BrowserNetworkClient {
     hsts: HashMap<String, (Instant, bool)>,
     pub hsts_upgrades: usize,
     pub user_agent: String,
+    pub client_hints: Vec<(String, String)>,
     pub referrer_policy: ReferrerPolicy,
     pub https_only: bool,
     pub send_gpc_dnt: bool,
@@ -135,6 +136,7 @@ impl BrowserNetworkClient {
             hsts: HashMap::new(),
             hsts_upgrades: 0,
             user_agent: user_agent.into(),
+            client_hints: Vec::new(),
             referrer_policy: ReferrerPolicy::StrictOriginWhenCrossOrigin,
             https_only: false,
             send_gpc_dnt: true,
@@ -142,6 +144,10 @@ impl BrowserNetworkClient {
             max_body_bytes: 8 * 1024 * 1024,
             max_redirects: 8,
         }
+    }
+
+    pub fn set_client_hints(&mut self, hints: Vec<(&str, String)>) {
+        self.client_hints = hints.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     }
 
     pub fn record_hsts_header(&mut self, host: &str, header_val: &str) {
@@ -341,10 +347,14 @@ impl BrowserNetworkClient {
                 hdrs.push(("Origin".to_string(), origin.clone()));
             }
             hdrs.push(("User-Agent".to_string(), self.user_agent.clone()));
+            for (k, v) in &self.client_hints {
+                hdrs.push((k.clone(), v.clone()));
+            }
             hdrs.push((
                 "Accept".to_string(),
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
             ));
+            hdrs.push(("Accept-Language".to_string(), "en-US,en;q=0.9".to_string()));
             hdrs.push((
                 "Accept-Encoding".to_string(),
                 "gzip, deflate, br".to_string(),

@@ -338,16 +338,15 @@ pub const DEFAULT_MENU_PINS: [&str; 6] = [
     "reader",
     "bookmark",
     "reading_list",
-    "desktop",
+    "compat",
     "shield",
     "video_assistant",
 ];
 
-pub const ALL_MENU_ACTIONS: [(&str, &str, &str); 12] = [
+pub const ALL_MENU_ACTIONS: [(&str, &str, &str); 11] = [
     ("reader", "Reader Mode", "cairn://reader"),
     ("zoom_out", "Zoom Out -", "cairn://zoom/out"),
     ("zoom_in", "Zoom In +", "cairn://zoom/in"),
-    ("desktop", "Desktop / Mobile", "cairn://toggle-desktop-mode"),
     ("bookmark", "Bookmark Page", "cairn://bookmark-current"),
     (
         "reading_list",

@@ -76,7 +76,6 @@ fn print_usage() {
     );
     println!("  cairn-browser --benchmark-120fps");
     println!("  cairn-browser --capabilities");
-    println!("  cairn-browser --gui [url]  (requires --features desktop-gui)");
 }
 
 fn run_headless_self_test() -> Result<(), String> {
@@ -211,7 +210,7 @@ fn run_headless_self_test() -> Result<(), String> {
         "SELF-TEST OK | engine={ENGINE_NAME} {BROWSER_VERSION} | tls={} | gfx={} | ua={}",
         tls_backend_name(),
         vulkan_backend_status(),
-        user_agent(false)
+        user_agent(true)
     );
     println!(
         "  pipeline: cmds={} scripts={} console={:?} pixels={} bytes | adblock_sources={} blocked_test={}",
@@ -245,9 +244,8 @@ fn run() -> Result<(), String> {
     match args[0].as_str() {
         "--headless-self-test" => run_headless_self_test(),
         "--capabilities" => {
-            println!("UA (desktop): {}", user_agent(false));
-            println!("UA (mobile):  {}", user_agent(true));
-            for (k, v) in client_hints(false) {
+            println!("UA (Android mobile): {}", user_agent(true));
+            for (k, v) in client_hints(true) {
                 println!("Header {k}: {v}");
             }
             for (k, v) in capability_matrix() {
@@ -471,20 +469,6 @@ fn run() -> Result<(), String> {
             let r = benchmark_120fps(1200);
             println!("{r:?}");
             Ok(())
-        }
-        "--gui" => {
-            #[cfg(feature = "desktop-gui")]
-            {
-                let target = args.get(1).map(String::as_str).unwrap_or("cairn://home");
-                cairn_browser::gui::launch_desktop_gui(target)
-            }
-            #[cfg(not(feature = "desktop-gui"))]
-            {
-                Err(
-                    "rebuild with --features desktop-gui to launch the pure-Rust desktop window"
-                        .to_string(),
-                )
-            }
         }
         other => Err(format!(
             "unknown option '{other}' (run with no args for usage)"

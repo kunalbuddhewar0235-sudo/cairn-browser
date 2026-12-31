@@ -1,4 +1,4 @@
-//! Pure-Rust Safari-inspired UI renderer helpers for Cairn Browser Android (`v0.18.0`).
+//! Pure-Rust Android mobile-only UI renderer helpers for Cairn Browser (`v0.20.0`, v0.13.0 OLED palette).
 //!
 //! Zero Apple assets, zero Java/Kotlin/WebView, zero expensive continuous backdrop blur.
 //! Uses crisp high-contrast semi-tinted pill surfaces, 1px borders, rounded corners,
@@ -49,17 +49,17 @@ pub struct UiPalette<'a> {
 }
 
 impl<'a> UiPalette<'a> {
-    pub fn build(dark: bool, bg_override: &'a str, accent: &'a str, translucent: bool) -> Self {
+    pub fn build(dark: bool, bg_override: &'a str, accent: &'a str, _translucent: bool) -> Self {
         if dark {
             Self {
                 dark,
                 bg: bg_override,
-                surface: if translucent { "#121720" } else { "#181c24" },
-                border: if translucent { "#2a3548" } else { "#272e3b" },
-                fg: "#f4f6f9",
+                surface: "#11161d",
+                border: "#1e293b",
+                fg: "#f5f7fa",
                 muted: "#94a3b8",
                 accent,
-                accent_fg: "#04110c",
+                accent_fg: "#000000",
                 danger: "#f87171",
                 warn: "#fbbf24",
                 safe: SafeArea::default(),
@@ -68,8 +68,8 @@ impl<'a> UiPalette<'a> {
             Self {
                 dark,
                 bg: bg_override,
-                surface: if translucent { "#eef2f7" } else { "#f1f5f9" },
-                border: if translucent { "#cbd5e1" } else { "#d1d5db" },
+                surface: "#f1f5f9",
+                border: "#d1d5db",
                 fg: "#0f172a",
                 muted: "#475569",
                 accent,
@@ -105,7 +105,6 @@ pub struct ToolbarSpec<'a> {
     pub can_back: bool,
     pub can_forward: bool,
     pub fullscreen: bool,
-    pub desktop_vp: bool,
     pub gamepad_open: bool,
     pub collapsed: bool,
     pub zoom_pct: u16,
@@ -142,14 +141,12 @@ fn host_pill_label(spec: &ToolbarSpec<'_>) -> String {
 pub fn render_top_hud(p: &UiPalette<'_>, spec: &ToolbarSpec<'_>) -> String {
     let prog = render_progress_strip(p, spec.loading);
     if spec.fullscreen {
-        let vp_lbl = if spec.desktop_vp { "Mobile" } else { "Desktop" };
         let pad_lbl = if spec.gamepad_open { "Hide Pad" } else { "Pad" };
         return format!(
             r#"{prog}<div style="display:flex;flex-direction:row;gap:6px;padding-top:{}px;padding-right:10px;padding-bottom:6px;padding-left:10px;background:#090b0f;">
                 <a href="cairn://back" style="color:{};padding:6px 10px;background:#111827;border-radius:10px;">&lt; Exit</a>
                 <a href="cairn://home" style="color:#f5f6f8;padding:6px 10px;background:#111827;border-radius:10px;">Home</a>
                 <a href="cairn://video-assistant" style="color:#38bdf8;padding:6px 10px;background:#111827;border-radius:10px;">Video</a>
-                <a href="cairn://toggle-desktop-mode" style="color:#93c5fd;padding:6px 10px;background:#111827;border-radius:10px;">{vp_lbl}</a>
                 <a href="cairn://toggle-gamepad" style="color:#fbbf24;padding:6px 10px;background:#111827;border-radius:10px;">{pad_lbl}</a>
                 <a href="cairn://toggle-perf" style="color:#94a3b8;padding:6px 10px;background:#111827;border-radius:10px;">Perf</a>
             </div>"#,
@@ -534,7 +531,6 @@ pub fn render_page_menu(
     host: &str,
     is_https: bool,
     zoom_pct: u16,
-    desktop_vp: bool,
     pins: &[String],
     all_actions: &[(&str, &str, &str)],
 ) -> String {
@@ -565,7 +561,6 @@ pub fn render_page_menu(
     } else {
         "Internal / HTTP"
     };
-    let vp_lbl = if desktop_vp { "Desktop" } else { "Mobile" };
     format!(
         r#"<!doctype html><html><head><title>Page Menu</title><style>html,body{{margin:0;padding:0;}}a{{text-decoration:none;}}</style></head>
         <body style="margin:0;padding-top:60px;padding-right:16px;padding-bottom:40px;padding-left:16px;background:{};color:{};">
@@ -576,7 +571,7 @@ pub fn render_page_menu(
             </div>
             <div style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;margin-bottom:10px;">
                 <div style="font-weight:bold;">{}</div>
-                <div style="font-size:11px;color:{};">{sec_lbl} • Viewport: {vp_lbl} • Text Zoom: {zoom_pct}%</div>
+                <div style="font-size:11px;color:{};">{sec_lbl} • Android Mobile • Text Zoom: {zoom_pct}%</div>
             </div>
             <div style="display:flex;flex-direction:row;gap:8px;margin-bottom:10px;">
                 <a href="cairn://zoom/out" style="flex-grow:1;padding:10px;background:{};border:1px solid {};color:{};border-radius:10px;">A- ({zoom_pct}%)</a>
@@ -1627,7 +1622,6 @@ mod tests {
                 can_back: true,
                 can_forward: false,
                 fullscreen: false,
-                desktop_vp: false,
                 gamepad_open: false,
                 collapsed: false,
                 zoom_pct: 110,
@@ -1664,15 +1658,7 @@ mod tests {
         assert!(tabs_html.contains("Reopen Closed (1)"));
 
         let actions = [("reader", "Reader Mode", "cairn://reader")];
-        let menu = render_page_menu(
-            &p,
-            "example.org",
-            true,
-            100,
-            false,
-            &["reader".into()],
-            &actions,
-        );
+        let menu = render_page_menu(&p, "example.org", true, 100, &["reader".into()], &actions);
         assert!(menu.contains("cairn://reader"));
         let me = render_menu_editor(&p, &["reader".into()], &actions);
         assert!(me.contains("PINNED"));

@@ -11,21 +11,17 @@ pub const ENGINE_NAME: &str = "CairnEngine";
 pub const BROWSER_NAME: &str = "Cairn Browser";
 pub const BROWSER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Honest User-Agent string identifying Cairn's independent Rust engine.
-pub fn user_agent(is_mobile: bool) -> String {
-    if is_mobile {
-        format!(
-            "Mozilla/5.0 (Android; Mobile) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}"
-        )
-    } else {
-        format!(
-            "Mozilla/5.0 (Linux; x86_64) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}"
-        )
-    }
+/// Honest User-Agent string identifying Cairn's independent Rust engine on Android 15 Mobile.
+/// Includes the explicit `Android 15` OS version so websites do not misclassify Cairn as Android < 4.0,
+/// while strictly never spoofing Chrome, Blink, Gecko, Firefox, Safari, or WebKit.
+pub fn user_agent(_is_mobile: bool) -> String {
+    format!(
+        "Mozilla/5.0 (Linux; Android 15; Mobile) {ENGINE_NAME}/{BROWSER_VERSION} CairnBrowser/{BROWSER_VERSION}"
+    )
 }
 
-/// Consistent Client Hints headers matching `user_agent()`.
-pub fn client_hints(is_mobile: bool) -> Vec<(&'static str, String)> {
+/// Consistent Client Hints headers matching `user_agent()` (Android 15 Mobile).
+pub fn client_hints(_is_mobile: bool) -> Vec<(&'static str, String)> {
     vec![
         (
             "Sec-CH-UA",
@@ -33,19 +29,10 @@ pub fn client_hints(is_mobile: bool) -> Vec<(&'static str, String)> {
                 "\"Cairn Browser\";v=\"{BROWSER_VERSION}\", \"{ENGINE_NAME}\";v=\"{BROWSER_VERSION}\""
             ),
         ),
-        (
-            "Sec-CH-UA-Mobile",
-            if is_mobile { "?1" } else { "?0" }.to_string(),
-        ),
-        (
-            "Sec-CH-UA-Platform",
-            if is_mobile {
-                "\"Android\""
-            } else {
-                "\"Linux\""
-            }
-            .to_string(),
-        ),
+        ("Sec-CH-UA-Mobile", "?1".to_string()),
+        ("Sec-CH-UA-Platform", "\"Android\"".to_string()),
+        ("Sec-CH-UA-Platform-Version", "\"15.0.0\"".to_string()),
+        ("Sec-CH-UA-Model", "\"\"".to_string()),
     ]
 }
 
@@ -156,7 +143,7 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
         ("shadow_dom_and_custom_elements", "foundation"),
         (
             "iframes_nested",
-            "implemented_bounded_depth_3_srcdoc_and_src_sandbox",
+            "implemented_bounded_depth_1_srcdoc_and_src_sandbox",
         ),
         ("css_cascade_vars_media", "implemented_subset"),
         ("css_flexbox_grid_block", "implemented_via_taffy"),
@@ -178,10 +165,7 @@ pub fn capability_matrix() -> Vec<(&'static str, &'static str)> {
             "webgpu_api",
             "implemented_naga_wgsl_validator_wgpu_vulkan_compute_render_and_software_fallback",
         ),
-        (
-            "desktop_gui",
-            "optional_winit_softbuffer_feature_desktop_gui",
-        ),
+        ("platform_target", "android_arm64_mobile_only"),
         (
             "eme_clearkey",
             "implemented_pure_rust_org_w3_clearkey_aes128_ctr",
@@ -212,6 +196,8 @@ mod tests {
         let ua_d = user_agent(false);
         for ua in [&ua_m, &ua_d] {
             assert!(ua.contains("CairnEngine"));
+            assert!(ua.contains("Android 15"));
+            assert!(ua.contains("Mobile"));
             let low = ua.to_ascii_lowercase();
             assert!(!low.contains("chrome/"));
             assert!(!low.contains("edg/"));
@@ -219,6 +205,11 @@ mod tests {
             assert!(!low.contains("applewebkit/"));
             assert!(!low.contains("gecko/"));
         }
+        assert!(
+            client_hints(true)
+                .iter()
+                .any(|(k, v)| *k == "Sec-CH-UA-Platform-Version" && v.contains("15.0.0"))
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# Cairn Browser v0.19.0
+# Cairn Browser v0.20.0
 
-Cairn Browser is an Android ARM64, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack, integrated asynchronous Cairn Search as the default search engine, a clean v0.13.0-style pure-Rust OLED dark/light UI, and an 8 MiB stack, panic-isolated background page loader. It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
+Cairn Browser is an **Android ARM64 mobile-only**, pure-Rust NativeActivity application using a custom Rust DOM/CSS/layout/JavaScript rendering stack, integrated asynchronous Cairn Search as the default search engine, a unified v0.13.0-style pure-Rust OLED dark/light UI, and an 8 MiB stack, panic-isolated background page loader. Desktop GUI builds and Desktop viewport toggles have been removed. It does not use Android WebView, Wry, Blink, Gecko, WebKit, Servo, Java, Kotlin, C++, or application-authored JNI.
 
 ## Build and run
 
@@ -31,9 +31,11 @@ The GitHub Actions workflow in `.github/workflows/android.yml` installs the Andr
 
 ## Architecture
 
+- Android ARM64 mobile-only target (`desktop-gui`, `winit`, `softbuffer`, `src/gui.rs`, and Desktop viewport toggles removed).
+- Honest `Mozilla/5.0 (Linux; Android 15; Mobile) CairnEngine/0.20.0 CairnBrowser/0.20.0` User-Agent plus `Sec-CH-UA*` Client Hints (`Platform-Version: "15.0.0"`) and `Accept-Language` (never spoofs Chrome, Blink, Gecko, Firefox, Safari, or WebKit).
 - Custom Rust DOM/CSS/layout engine with UTF-8-safe HTML5/CSS parsing, image OOM limits, DPR-scaled display lists, anti-aliased rounded borders, and safe-area edge-to-edge insets.
 - Background 8 MiB stack website loader (`cairn-loader`) with `catch_unwind` isolation around both page loading and Boa JS evaluation to prevent Android main-thread stack overflows and ANRs.
-- Clean v0.13.0-style pure-Rust OLED dark/light UI (`crates/cairn-android/src/lib.rs`) with compact top nav, bottom thumb dock, quick tiles, and 1-tap access to Settings, Security Center, Search Engines, Tabs, Downloads, and Gaming Hub.
+- Unified v0.13.0-style pure-Rust OLED dark/light mobile UI across Home, Top Nav, Bottom Dock, Tabs, Downloads, Games, Bookmarks, Shield, Search, Diagnostics, and Settings palette.
 - Integrated asynchronous Cairn Search as default (`cairn-search` with query-keyed live result caching, instant answers, spell suggestions, related queries, and WAL-persisted click learning).
 - Boa-based JavaScript runtime (lazily skipped on scriptless internal pages).
 - rustls TLS with strict certificate validation, origin-partitioned cache, CORS preflight, and CSP enforcement.
