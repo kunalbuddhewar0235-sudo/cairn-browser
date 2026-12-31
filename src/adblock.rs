@@ -2442,13 +2442,14 @@ impl AdBlockEngine {
     pub fn fetch_sources(targets: Vec<FilterSource>) -> Vec<(String, Result<String, String>)> {
         let http_cfg = HttpConfig {
             user_agent:
-                "CairnBrowser/0.8.2 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)"
+                "CairnBrowser/0.21.0 (+https://github.com/kunalbuddhewar0235-sudo/cairn-browser)"
                     .to_string(),
             timeout: Duration::from_secs(20),
             max_body_bytes: 32 * 1024 * 1024,
             max_redirects: 4,
             enable_openssl_tls: true,
             block_private_ips: true,
+            ..HttpConfig::default()
         };
 
         type SyncResults = Vec<(String, Result<String, String>)>;
