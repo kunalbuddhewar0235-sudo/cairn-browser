@@ -123,10 +123,19 @@ impl BookmarkStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(path, self.to_json().to_string()).map_err(|e| format!("save bookmarks: {e}"))
+        let tmp = path.with_extension("bm.tmp");
+        let data = self.to_json().to_string();
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp).map_err(|e| format!("save bookmarks: {e}"))?;
+            f.write_all(data.as_bytes())
+                .map_err(|e| format!("save bookmarks: {e}"))?;
+            f.sync_all().map_err(|e| format!("sync bookmarks: {e}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("rename bookmarks: {e}"))
     }
 
     pub fn load(path: &Path) -> Self {

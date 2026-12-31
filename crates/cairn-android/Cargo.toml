@@ -19,6 +19,7 @@ cairn-gfx.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 cairn-search.workspace = true
+cairn-shield.workspace = true
 cairn-engine.workspace = true
 android-activity.workspace = true
 ndk.workspace = true

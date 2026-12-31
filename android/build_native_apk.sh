@@ -10,8 +10,8 @@ BUILD_TOOLS="$SDK_DIR/build-tools/35.0.0"
 PLATFORM_JAR="$SDK_DIR/platforms/android-35/android.jar"
 NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/29.0.14206865}"
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
-KEYSTORE="$ANDROID_DIR/cairn-release.keystore"
-OUT_APK="$BUILD_DIR/CairnBrowser-v0.15.0-native-arm64.apk"
+KEYSTORE="${CAIRN_KEYSTORE:-$ANDROID_DIR/cairn-release.keystore}"
+OUT_APK="$BUILD_DIR/CairnBrowser-v0.16.0-native-arm64.apk"
 
 echo "==> 1. Building pure-Rust ARM64 NativeActivity binary (libcairn_browser.so)"
 export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
@@ -58,22 +58,43 @@ cp "$SO_PATH" "$BUILD_DIR/stage/lib/arm64-v8a/libcairn_browser.so"
 echo "==> 4. Aligning (16 KB page boundary) & signing APK"
 "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -alias cairn \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass cairnpass -keypass cairnpass \
-    -dname "CN=Cairn Browser, O=Cairn, C=IN"
+if [ -n "${CAIRN_KS_PASS:-}" ] && [ -f "$KEYSTORE" ]; then
+  CAIRN_KEY_PASS="${CAIRN_KEY_PASS:-$CAIRN_KS_PASS}"
+  export CAIRN_KS_PASS CAIRN_KEY_PASS
+  KEY_ALIAS="${CAIRN_KEY_ALIAS:-cairn}"
+  "$BUILD_TOOLS/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-pass env:CAIRN_KS_PASS \
+    --key-pass env:CAIRN_KEY_PASS \
+    --ks-key-alias "$KEY_ALIAS" \
+    --out "$OUT_APK" \
+    "$BUILD_DIR/aligned.apk"
+elif [ "${CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY:-0}" = "1" ]; then
+  # Ephemeral self-signed debug certificate (never saved to repo; unique CSPRNG password in memory).
+  TMP_KS="$BUILD_DIR/ephemeral-debug.keystore"
+  EPHEM_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+  export EPHEM_PASS
+  keytool -genkeypair -noprompt \
+    -keystore "$TMP_KS" \
+    -alias cairn-ephemeral \
+    -keyalg RSA -keysize 3072 -validity 365 \
+    -storepass:env EPHEM_PASS -keypass:env EPHEM_PASS \
+    -dname "CN=Cairn Browser Debug, O=Cairn Local Build, C=IN"
+  "$BUILD_TOOLS/apksigner" sign \
+    --ks "$TMP_KS" \
+    --ks-pass env:EPHEM_PASS \
+    --key-pass env:EPHEM_PASS \
+    --ks-key-alias cairn-ephemeral \
+    --out "$OUT_APK" \
+    "$BUILD_DIR/aligned.apk"
+  rm -f "$TMP_KS"
+  unset EPHEM_PASS
+else
+  echo "ERROR: Refusing to sign with a hardcoded password." >&2
+  echo "Set CAIRN_KS_PASS (and optionally CAIRN_KEY_PASS / CAIRN_KEY_ALIAS / CAIRN_KEYSTORE) for release signing," >&2
+  echo "or set CAIRN_ALLOW_EPHEMERAL_DEBUG_KEY=1 for a local unsigned-release / ephemeral-debug APK build." >&2
+  exit 1
 fi
-
-"$BUILD_TOOLS/apksigner" sign \
-  --ks "$KEYSTORE" \
-  --ks-pass pass:cairnpass \
-  --key-pass pass:cairnpass \
-  --ks-key-alias cairn \
-  --out "$OUT_APK" \
-  "$BUILD_DIR/aligned.apk"
 
 "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
 echo "==> 5. Verifying ZERO classes.dex & 16KB LOAD alignment"

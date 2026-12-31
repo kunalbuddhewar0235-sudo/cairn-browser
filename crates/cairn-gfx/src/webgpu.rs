@@ -158,6 +158,19 @@ pub struct WebGpuDevice {
     wgpu_render_cache: HashMap<u32, wgpu::RenderPipeline>,
 }
 
+const MAX_SINGLE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TOTAL_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_WGSL_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_BUFFERS: usize = 256;
+const MAX_TEXTURES: usize = 128;
+const MAX_SHADERS: usize = 64;
+const MAX_PIPELINES: usize = 64;
+const MAX_BIND_GROUPS: usize = 128;
+const MAX_WORKGROUPS_PER_AXIS: u32 = 65_535;
+const MAX_TOTAL_WORKGROUPS: u64 = 262_144;
+const MAX_VERTEX_COUNT: u32 = 1_000_000;
+
 impl WebGpuDevice {
     pub fn new(force_fallback: bool) -> Result<Self, String> {
         #[cfg(feature = "gpu-vulkan")]
@@ -240,19 +253,38 @@ impl WebGpuDevice {
         id
     }
 
+    pub fn total_buffer_bytes(&self) -> usize {
+        self.buffers.values().map(Vec::len).sum()
+    }
+
+    pub fn total_texture_bytes(&self) -> usize {
+        self.textures.values().map(|t| t.rgba.len()).sum()
+    }
+
     pub fn create_buffer(&mut self, size: usize) -> u32 {
-        let capped = size.min(64 * 1024 * 1024);
+        if self.destroyed || self.lost_reason.is_some() || self.buffers.len() >= MAX_BUFFERS {
+            return 0;
+        }
+        if size > MAX_SINGLE_BUFFER_BYTES {
+            return 0;
+        }
+        if self.total_buffer_bytes().saturating_add(size) > MAX_TOTAL_BUFFER_BYTES {
+            return 0;
+        }
         let id = self.alloc_id();
-        self.buffers.insert(id, vec![0u8; capped]);
+        self.buffers.insert(id, vec![0u8; size]);
         id
     }
 
     pub fn write_buffer(&mut self, id: u32, offset: usize, data: &[u8]) {
+        if self.destroyed || self.lost_reason.is_some() {
+            return;
+        }
         if let Some(buf) = self.buffers.get_mut(&id)
-            && offset < buf.len()
+            && let Some(end) = offset.checked_add(data.len())
+            && end <= buf.len()
         {
-            let n = data.len().min(buf.len() - offset);
-            buf[offset..offset + n].copy_from_slice(&data[..n]);
+            buf[offset..end].copy_from_slice(data);
         }
     }
 
@@ -264,10 +296,17 @@ impl WebGpuDevice {
         dst_off: usize,
         size: usize,
     ) {
+        if self.destroyed || self.lost_reason.is_some() {
+            return;
+        }
         let chunk = self
             .buffers
             .get(&src_id)
-            .and_then(|s| s.get(src_off..src_off.saturating_add(size)))
+            .and_then(|s| {
+                src_off
+                    .checked_add(size)
+                    .and_then(|end| s.get(src_off..end))
+            })
             .map(|s| s.to_vec());
         if let Some(bytes) = chunk {
             self.write_buffer(dst_id, dst_off, &bytes);
@@ -275,11 +314,11 @@ impl WebGpuDevice {
     }
 
     pub fn clear_buffer(&mut self, id: u32, offset: usize, size: usize) {
-        if let Some(buf) = self.buffers.get_mut(&id) {
-            let end = offset.saturating_add(size).min(buf.len());
-            if offset < end {
-                buf[offset..end].fill(0);
-            }
+        if let Some(buf) = self.buffers.get_mut(&id)
+            && let Some(end) = offset.checked_add(size)
+            && end <= buf.len()
+        {
+            buf[offset..end].fill(0);
         }
     }
 
@@ -299,6 +338,13 @@ impl WebGpuDevice {
     }
 
     pub fn create_bind_group(&mut self, entries: Vec<(u32, u32)>) -> u32 {
+        if self.destroyed
+            || self.lost_reason.is_some()
+            || self.bind_groups.len() >= MAX_BIND_GROUPS
+            || entries.len() > 16
+        {
+            return 0;
+        }
         let id = self.alloc_id();
         self.bind_groups.insert(id, entries);
         id
@@ -324,22 +370,31 @@ impl WebGpuDevice {
     }
 
     pub fn create_texture(&mut self, width: u32, height: u32) -> u32 {
+        if self.destroyed || self.lost_reason.is_some() || self.textures.len() >= MAX_TEXTURES {
+            return 0;
+        }
         let w = width.clamp(1, 2048);
         let h = height.clamp(1, 2048);
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if self.total_texture_bytes().saturating_add(bytes) > MAX_TOTAL_TEXTURE_BYTES {
+            return 0;
+        }
         let id = self.alloc_id();
         self.textures.insert(
             id,
             GpuTexture {
                 width: w,
                 height: h,
-                rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+                rgba: vec![0u8; bytes],
             },
         );
         id
     }
 
     pub fn set_canvas_texture(&mut self, tex_id: u32) {
-        self.canvas_texture = Some(tex_id);
+        if self.textures.contains_key(&tex_id) {
+            self.canvas_texture = Some(tex_id);
+        }
     }
 
     pub fn write_texture(&mut self, id: u32, rgba: &[u8]) {
@@ -380,6 +435,24 @@ impl WebGpuDevice {
     }
 
     pub fn create_shader_module(&mut self, wgsl_code: String) -> (u32, Vec<WgslDiagnostic>) {
+        if self.destroyed || self.lost_reason.is_some() {
+            return (
+                0,
+                vec![WgslDiagnostic {
+                    is_error: true,
+                    message: "WebGPU device is lost or destroyed".into(),
+                }],
+            );
+        }
+        if wgsl_code.len() > MAX_WGSL_SOURCE_BYTES {
+            return (
+                0,
+                vec![WgslDiagnostic {
+                    is_error: true,
+                    message: "WGSL source exceeds 256 KiB safety limit".into(),
+                }],
+            );
+        }
         let h = hash_wgsl(&wgsl_code);
         if let Some(&existing) = self.shader_hash_index.get(&h)
             && let Some((src, diags)) = self.shaders.get(&existing)
@@ -387,6 +460,15 @@ impl WebGpuDevice {
         {
             self.shader_cache_hits = self.shader_cache_hits.saturating_add(1);
             return (existing, diags.clone());
+        }
+        if self.shaders.len() >= MAX_SHADERS {
+            return (
+                0,
+                vec![WgslDiagnostic {
+                    is_error: true,
+                    message: "shader module budget exceeded".into(),
+                }],
+            );
         }
         let diags = validate_wgsl(&wgsl_code);
         let id = self.alloc_id();
@@ -403,10 +485,16 @@ impl WebGpuDevice {
     }
 
     pub fn create_compute_pipeline(&mut self, shader_id: u32, entry: String) -> u32 {
+        if self.destroyed || self.lost_reason.is_some() || !self.shaders.contains_key(&shader_id) {
+            return 0;
+        }
         let key = (shader_id, entry.clone());
         if let Some(&existing) = self.compute_pipe_index.get(&key) {
             self.pipeline_cache_hits = self.pipeline_cache_hits.saturating_add(1);
             return existing;
+        }
+        if self.compute_pipelines.len() >= MAX_PIPELINES {
+            return 0;
         }
         let id = self.alloc_id();
         self.compute_pipelines.insert(id, (shader_id, entry));
@@ -420,10 +508,16 @@ impl WebGpuDevice {
         vs_entry: String,
         fs_entry: String,
     ) -> u32 {
+        if self.destroyed || self.lost_reason.is_some() || !self.shaders.contains_key(&shader_id) {
+            return 0;
+        }
         let key = (shader_id, vs_entry.clone(), fs_entry.clone());
         if let Some(&existing) = self.render_pipe_index.get(&key) {
             self.pipeline_cache_hits = self.pipeline_cache_hits.saturating_add(1);
             return existing;
+        }
+        if self.render_pipelines.len() >= MAX_PIPELINES {
+            return 0;
         }
         let id = self.alloc_id();
         self.render_pipelines
@@ -442,6 +536,21 @@ impl WebGpuDevice {
     ) -> Result<bool, String> {
         if self.destroyed || self.lost_reason.is_some() {
             return Err("WebGPU device is lost or destroyed".into());
+        }
+        let (wx, wy, wz) = (
+            workgroups.0.max(1),
+            workgroups.1.max(1),
+            workgroups.2.max(1),
+        );
+        if wx > MAX_WORKGROUPS_PER_AXIS
+            || wy > MAX_WORKGROUPS_PER_AXIS
+            || wz > MAX_WORKGROUPS_PER_AXIS
+            || (wx as u64)
+                .saturating_mul(wy as u64)
+                .saturating_mul(wz as u64)
+                > MAX_TOTAL_WORKGROUPS
+        {
+            return Err("compute dispatch workgroups exceed safety limit".into());
         }
         let Some((shader_id, entry)) = self.compute_pipelines.get(&pipeline_id).cloned() else {
             return Err("invalid compute pipeline id".into());
@@ -534,11 +643,7 @@ impl WebGpuDevice {
                 });
                 cpass.set_pipeline(pipeline);
                 cpass.set_bind_group(0, &bg, &[]);
-                cpass.dispatch_workgroups(
-                    workgroups.0.max(1),
-                    workgroups.1.max(1),
-                    workgroups.2.max(1),
-                );
+                cpass.dispatch_workgroups(wx, wy, wz);
             }
             enc.copy_buffer_to_buffer(&storage, 0, &staging, 0, input.len() as u64);
             queue.submit(Some(enc.finish()));
@@ -569,6 +674,9 @@ impl WebGpuDevice {
     ) -> Result<bool, String> {
         if self.destroyed || self.lost_reason.is_some() {
             return Err("WebGPU device is lost or destroyed".into());
+        }
+        if vertex_count > MAX_VERTEX_COUNT {
+            return Err("render pass vertex_count exceeds safety limit".into());
         }
         let Some((shader_id, vs_entry, fs_entry)) =
             self.render_pipelines.get(&pipeline_id).cloned()
@@ -843,5 +951,46 @@ mod tests {
         let mid = (8 * 16 + 8) * 4;
         assert!(rgba[mid + 1] > 200, "green channel={}", rgba[mid + 1]);
         assert!(rgba[mid + 2] > 100, "blue channel={}", rgba[mid + 2]);
+    }
+
+    #[test]
+    fn webgpu_enforces_security_budgets_and_dos_limits() {
+        let mut dev = WebGpuDevice::new(true).unwrap();
+        // Single buffer exceeding 64 MiB rejected.
+        assert_eq!(dev.create_buffer(MAX_SINGLE_BUFFER_BYTES + 1), 0);
+        // Total buffer budget (128 MiB) enforced.
+        let b1 = dev.create_buffer(MAX_SINGLE_BUFFER_BYTES);
+        let b2 = dev.create_buffer(MAX_SINGLE_BUFFER_BYTES);
+        assert!(b1 > 0 && b2 > 0);
+        assert_eq!(dev.create_buffer(1024), 0);
+        dev.destroy_buffer(b1);
+        assert!(dev.create_buffer(1024) > 0);
+
+        // Oversized WGSL rejected before parsing.
+        let big_wgsl = " ".repeat(MAX_WGSL_SOURCE_BYTES + 1);
+        let (sid, diags) = dev.create_shader_module(big_wgsl);
+        assert_eq!(sid, 0);
+        assert!(diags[0].is_error);
+
+        // Workgroup DoS cap and vertex count cap enforced.
+        let (s, _) = dev.create_shader_module("@compute @workgroup_size(1) fn main() {}".into());
+        let cp = dev.create_compute_pipeline(s, "main".into());
+        let small = dev.create_buffer(16);
+        assert!(dev.dispatch_compute(cp, small, (70_000, 1, 1)).is_err());
+        assert!(dev.dispatch_compute(cp, small, (1000, 1000, 1)).is_err());
+
+        let (rs, _) = dev.create_shader_module(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }".into(),
+        );
+        let rp = dev.create_render_pipeline(rs, "vs".into(), "fs".into());
+        let tex = dev.create_texture(4, 4);
+        assert!(
+            dev.render_pass(rp, tex, [0.0; 4], MAX_VERTEX_COUNT + 1)
+                .is_err()
+        );
+
+        // Overflow offset in write_buffer must not panic or corrupt memory.
+        dev.write_buffer(small, usize::MAX - 2, &[1, 2, 3, 4]);
+        assert_eq!(dev.read_buffer(small), vec![0u8; 16]);
     }
 }

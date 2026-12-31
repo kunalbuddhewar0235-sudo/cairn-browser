@@ -1183,7 +1183,17 @@ impl BrowserState {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(path, self.prefs_json_string()).map_err(|e| format!("failed to save prefs: {e}"))
+        let tmp = path.with_extension("prefs.tmp");
+        let data = self.prefs_json_string();
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp).map_err(|e| format!("failed to save prefs: {e}"))?;
+            f.write_all(data.as_bytes())
+                .map_err(|e| format!("failed to save prefs: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to sync prefs: {e}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("failed to rename prefs: {e}"))
     }
 
     pub fn load_prefs(&mut self, path: &Path) {

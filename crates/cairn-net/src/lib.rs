@@ -105,6 +105,9 @@ pub struct BrowserNetworkClient {
     pub cookies: CookieJar,
     pub cache: HttpCache,
     dns_cache: HashMap<String, (SocketAddr, Instant)>,
+    /// Bounded HSTS cache: `host -> (expires_at, include_subdomains)`.
+    hsts: HashMap<String, (Instant, bool)>,
+    pub hsts_upgrades: usize,
     pub user_agent: String,
     pub referrer_policy: ReferrerPolicy,
     pub https_only: bool,
@@ -124,6 +127,8 @@ impl BrowserNetworkClient {
             cookies: CookieJar::new(reject_third_party_cookies, ephemeral),
             cache: HttpCache::new(16 * 1024 * 1024),
             dns_cache: HashMap::new(),
+            hsts: HashMap::new(),
+            hsts_upgrades: 0,
             user_agent: user_agent.into(),
             referrer_policy: ReferrerPolicy::StrictOriginWhenCrossOrigin,
             https_only: false,
@@ -132,6 +137,62 @@ impl BrowserNetworkClient {
             max_body_bytes: 8 * 1024 * 1024,
             max_redirects: 8,
         }
+    }
+
+    pub fn record_hsts_header(&mut self, host: &str, header_val: &str) {
+        let mut max_age: Option<u64> = None;
+        let mut include_sub = false;
+        for part in header_val.split(';') {
+            let p = part.trim();
+            if p.eq_ignore_ascii_case("includesubdomains") {
+                include_sub = true;
+            } else if let Some((k, v)) = p.split_once('=')
+                && k.trim().eq_ignore_ascii_case("max-age")
+                && let Ok(secs) = v.trim().trim_matches('"').parse::<u64>()
+            {
+                max_age = Some(secs.min(63_072_000)); // Cap at 2 years.
+            }
+        }
+        let h = host.to_ascii_lowercase();
+        let Some(secs) = max_age else { return };
+        if secs == 0 {
+            self.hsts.remove(&h);
+            return;
+        }
+        if self.hsts.len() >= 1024 {
+            let now = Instant::now();
+            self.hsts.retain(|_, (exp, _)| *exp > now);
+            if self.hsts.len() >= 1024 {
+                self.hsts.clear();
+            }
+        }
+        self.hsts
+            .insert(h, (Instant::now() + Duration::from_secs(secs), include_sub));
+    }
+
+    pub fn should_upgrade_hsts(&self, host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        let now = Instant::now();
+        if let Some((exp, _)) = self.hsts.get(&h)
+            && *exp > now
+        {
+            return true;
+        }
+        let mut rest = h.as_str();
+        while let Some((_first, parent)) = rest.split_once('.') {
+            if let Some((exp, true)) = self.hsts.get(parent)
+                && *exp > now
+            {
+                return true;
+            }
+            rest = parent;
+        }
+        false
+    }
+
+    pub fn clear_for_origin(&mut self, host: &str) {
+        self.cookies.clear_for_origin(host);
+        self.hsts.remove(&host.to_ascii_lowercase());
     }
 
     pub fn clear_ephemeral_caches(&mut self) {
@@ -166,20 +227,25 @@ impl BrowserNetworkClient {
         let mut cur_url = req.url.clone();
         let mut cur_method = req.method.to_ascii_uppercase();
         let mut cur_body = req.body.clone();
+        let mut custom_hdrs = req.headers.clone();
         let origin_parsed = req
             .referrer
             .as_deref()
             .and_then(|r| ParsedUrl::parse(r).ok());
+        let initial_parsed = ParsedUrl::parse(&req.url).ok();
 
         for hop in 0..=self.max_redirects {
             if !inspect_url_safety(&cur_url).safe_to_open {
                 return Err(format!("blocked unsafe URL: {cur_url}"));
             }
             let mut parsed = ParsedUrl::parse(&cur_url)?;
-            if self.https_only && parsed.scheme.eq_ignore_ascii_case("http") {
+            if (self.https_only || self.should_upgrade_hsts(&parsed.host))
+                && parsed.scheme.eq_ignore_ascii_case("http")
+            {
                 parsed.scheme = "https".to_string();
                 parsed.port = 443;
                 cur_url = parsed.canonical();
+                self.hsts_upgrades = self.hsts_upgrades.saturating_add(1);
             }
 
             if let Some(page) = &origin_parsed
@@ -212,7 +278,7 @@ impl BrowserNetworkClient {
                 .is_none_or(|p| is_same_origin(p, &parsed));
             let is_third_party = !same_site;
 
-            let mut hdrs = req.headers.clone();
+            let mut hdrs = custom_hdrs.clone();
             hdrs.push(("User-Agent".to_string(), self.user_agent.clone()));
             hdrs.push((
                 "Accept".to_string(),
@@ -258,6 +324,16 @@ impl BrowserNetworkClient {
             }
 
             let sock_addr = self.resolve_cached(&parsed.host, parsed.port)?;
+            if hop > 0
+                && let Some(init_u) = &initial_parsed
+                && !is_non_public_ip(&init_u.host)
+                && is_non_public_ip(&sock_addr.ip().to_string())
+            {
+                return Err(format!(
+                    "blocked SSRF redirect to non-public address {}",
+                    sock_addr.ip()
+                ));
+            }
             let (status, resp_headers, raw_body) = send_http1(
                 &parsed,
                 sock_addr,
@@ -267,6 +343,12 @@ impl BrowserNetworkClient {
                 self.timeout,
                 self.max_body_bytes,
             )?;
+
+            if parsed.scheme.eq_ignore_ascii_case("https")
+                && let Some(hsts_val) = find_hdr(&resp_headers, "strict-transport-security")
+            {
+                self.record_hsts_header(&parsed.host, hsts_val);
+            }
 
             for (k, v) in &resp_headers {
                 if k.eq_ignore_ascii_case("set-cookie") {
@@ -301,6 +383,14 @@ impl BrowserNetworkClient {
                 let next = parsed
                     .resolve(loc)
                     .ok_or_else(|| format!("invalid redirect Location: {loc}"))?;
+                if !is_same_origin(&parsed, &next) {
+                    // Never forward credentials across origins on redirect.
+                    custom_hdrs.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                    });
+                }
                 cur_url = next.canonical();
                 if status == 303 || ((status == 301 || status == 302) && cur_method == "POST") {
                     cur_method = "GET".to_string();
@@ -337,6 +427,44 @@ impl BrowserNetworkClient {
             });
         }
         Err("redirect loop".to_string())
+    }
+}
+
+fn is_non_public_ip(host: &str) -> bool {
+    let trimmed = host.trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_safe_header_component(s: &str, is_name: bool) -> bool {
+    if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return false;
+    }
+    if is_name {
+        !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == b':' || b >= 0x7f)
+    } else {
+        true
     }
 }
 
@@ -392,6 +520,9 @@ fn send_http1(
         Some(q) if !q.is_empty() => format!("{}?{q}", url.path),
         _ => url.path.clone(),
     };
+    if !is_safe_header_component(&path_q, false) || !is_safe_header_component(method, true) {
+        return Err("rejected unsafe HTTP request line characters".to_string());
+    }
     let host_hdr =
         if (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80) {
             url.host.clone()
@@ -400,6 +531,11 @@ fn send_http1(
         };
     let mut req_buf = format!("{method} {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\n");
     for (k, v) in headers {
+        if !is_safe_header_component(k, true) || !is_safe_header_component(v, false) {
+            return Err(format!(
+                "rejected unsafe CRLF/control characters in header '{k}'"
+            ));
+        }
         req_buf.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(b) = body {
@@ -586,5 +722,45 @@ mod tests {
         assert_eq!(consumed, framed.len());
         assert_eq!(decoded.opcode, WsOpcode::Text);
         assert_eq!(decoded.payload, b"ping cairn");
+    }
+
+    #[test]
+    fn hsts_cookie_prefixes_public_suffix_crlf_and_ssrf_guards() {
+        let mut client = BrowserNetworkClient::new("CairnTest/0.16", true, false);
+        client.record_hsts_header("bank.example", "max-age=31536000; includeSubDomains");
+        assert!(client.should_upgrade_hsts("bank.example"));
+        assert!(client.should_upgrade_hsts("login.bank.example"));
+        assert!(!client.should_upgrade_hsts("other.example"));
+        client.record_hsts_header("bank.example", "max-age=0");
+        assert!(!client.should_upgrade_hsts("bank.example"));
+
+        let mut jar = CookieJar::new(true, false);
+        let https = ParsedUrl::parse("https://app.example/account").unwrap();
+        let http = ParsedUrl::parse("http://app.example/account").unwrap();
+        assert!(!jar.store_set_cookie(&https, "__Secure-sid=1", false));
+        assert!(jar.store_set_cookie(&https, "__Secure-sid=1; Secure", false));
+        assert!(!jar.store_set_cookie(&https, "__Host-id=1; Secure; Path=/account", false));
+        assert!(!jar.store_set_cookie(
+            &https,
+            "__Host-id=1; Secure; Domain=app.example; Path=/",
+            false
+        ));
+        assert!(jar.store_set_cookie(&https, "__Host-id=1; Secure; Path=/", false));
+        assert!(!jar.store_set_cookie(&https, "x=1; Domain=com", false));
+        assert!(!jar.store_set_cookie(&https, "x=1; Domain=vercel.app", false));
+        assert!(!jar.store_set_cookie(&https, "bad\r\nname=1", false));
+        assert!(!jar.store_set_cookie(&http, "__Secure-sid=2; Secure", false));
+        jar.clear_for_origin("app.example");
+        assert!(jar.is_empty());
+
+        assert!(!is_safe_header_component("X-Foo\r\nBar", true));
+        assert!(!is_safe_header_component("val\r\nInjected: 1", false));
+        assert!(is_non_public_ip("127.0.0.1"));
+        assert!(is_non_public_ip("169.254.169.254"));
+        assert!(is_non_public_ip("10.0.0.1"));
+        assert!(is_non_public_ip("192.168.1.5"));
+        assert!(is_non_public_ip("::1"));
+        assert!(is_non_public_ip("localhost"));
+        assert!(!is_non_public_ip("93.184.216.34"));
     }
 }

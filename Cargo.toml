@@ -10,12 +10,13 @@ members = [
     "crates/cairn-gfx",
     "crates/cairn-media",
     "crates/cairn-compat",
+    "crates/cairn-shield",
     "crates/cairn-engine",
     "crates/cairn-android",
 ]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -29,7 +30,13 @@ cairn-js = { path = "crates/cairn-js" }
 cairn-gfx = { path = "crates/cairn-gfx" }
 cairn-media = { path = "crates/cairn-media" }
 cairn-compat = { path = "crates/cairn-compat" }
+cairn-shield = { path = "crates/cairn-shield" }
 cairn-engine = { path = "crates/cairn-engine" }
+
+# Already-locked vetted cryptographic libraries (zero custom primitives, zero new external crates).
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+subtle = { version = "2.6.1", default-features = false }
 
 # Pure-Rust rendering, layout, JS, TLS, compression & image crates (zero WebView/Blink/Gecko/WebKit/Servo).
 boa_engine = "0.22.0"
@@ -62,7 +69,7 @@ ndk = { version = "0.9.0", features = ["api-level-26", "nativewindow"] }
 name = "cairn-browser"
 version.workspace = true
 edition.workspace = true
-description = "Cairn Browser — independent pure-Rust web rendering engine, Cairn Search v0.7.0, tabs, bookmarks, downloads, 25-source adblocker, pure dark/light OLED UI, and Game Mode (zero WebView/Wry/GTK/Java/JNI)"
+description = "Cairn Browser — independent pure-Rust web rendering engine, Cairn Shield security & PQ cryptography, Cairn Search v0.7.0, tabs, bookmarks, downloads, 25-source adblocker, pure dark/light OLED UI, and Game Mode (zero WebView/Wry/GTK/Java/JNI)"
 license.workspace = true
 
 [lib]
@@ -88,6 +95,7 @@ cairn-js.workspace = true
 cairn-gfx.workspace = true
 cairn-media.workspace = true
 cairn-compat.workspace = true
+cairn-shield.workspace = true
 cairn-engine.workspace = true
 winit = { workspace = true, optional = true }
 softbuffer = { workspace = true, optional = true }

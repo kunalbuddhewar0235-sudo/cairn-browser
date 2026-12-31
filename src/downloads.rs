@@ -72,6 +72,7 @@ pub struct DownloadEntry {
     pub downloaded_bytes: u64,
     pub status: DownloadStatus,
     pub error: String,
+    pub risk_warning: String,
     pub created_at_ms: u64,
 }
 
@@ -203,15 +204,25 @@ impl DownloadManagerState {
                     .and_then(Json::as_str)
                     .map(|s| sanitize_filename(Some(s), url))
                     .unwrap_or_else(|| sanitize_filename(None, url));
+                let mime_type = item
+                    .get("mime_type")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let risk_warning = item
+                    .get("risk_warning")
+                    .and_then(Json::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        cairn_shield::inspect_download(&filename, &mime_type, &[])
+                            .warning
+                            .unwrap_or_default()
+                    });
                 let entry = DownloadEntry {
                     id,
                     url: url.to_string(),
                     filename,
-                    mime_type: item
-                        .get("mime_type")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    mime_type,
                     local_path: item
                         .get("local_path")
                         .and_then(Json::as_str)
@@ -241,6 +252,7 @@ impl DownloadManagerState {
                         .and_then(Json::as_str)
                         .unwrap_or("")
                         .to_string(),
+                    risk_warning,
                     created_at_ms: item
                         .get("created_at_ms")
                         .and_then(Json::as_u64)
@@ -259,7 +271,15 @@ impl DownloadManagerState {
         }
         let tmp = path.with_extension("dl.tmp");
         let body = self.to_json().to_pretty_string();
-        fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        {
+            use std::io::Write;
+            let mut f =
+                fs::File::create(&tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            f.write_all(body.as_bytes())
+                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        }
         fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
         Ok(())
     }
@@ -271,7 +291,13 @@ impl DownloadManagerState {
         mime_type: &str,
     ) -> Result<DownloadEntry, String> {
         let url = normalize_safe_download_url(raw_url)?;
-        let filename = sanitize_filename(suggested_name, &url);
+        let sanitized = sanitize_filename(suggested_name, &url);
+        let existing: std::collections::HashSet<String> =
+            self.items.iter().map(|i| i.filename.clone()).collect();
+        let filename = cairn_shield::dedup_filename(&sanitized, &existing);
+        let risk_warning = cairn_shield::inspect_download(&filename, mime_type, &[])
+            .warning
+            .unwrap_or_default();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let entry = DownloadEntry {
@@ -286,6 +312,7 @@ impl DownloadManagerState {
             downloaded_bytes: 0,
             status: DownloadStatus::Queued,
             error: String::new(),
+            risk_warning,
             created_at_ms: now_ms(),
         };
         self.items.insert(0, entry.clone());
@@ -448,6 +475,7 @@ impl DownloadManagerState {
                 o.insert("downloaded_bytes", Json::Number(e.downloaded_bytes as f64));
                 o.insert("status", Json::String(e.status.as_str().to_string()));
                 o.insert("error", Json::String(e.error.clone()));
+                o.insert("risk_warning", Json::String(e.risk_warning.clone()));
                 o.insert("created_at_ms", Json::Number(e.created_at_ms as f64));
                 o
             })
@@ -502,6 +530,16 @@ mod tests {
             )
             .expect("valid https download");
         assert_eq!(item.status, DownloadStatus::Queued);
+        assert!(!item.risk_warning.is_empty());
+        let dup = st
+            .enqueue(
+                "https://example.com/files/cairn.apk",
+                Some("cairn.apk"),
+                "application/vnd.android.package-archive",
+            )
+            .unwrap();
+        assert_eq!(dup.filename, "cairn (1).apk");
+        assert_eq!(st.remove(dup.id), None);
         assert_eq!(st.active_count(), 1);
         assert!(st.attach_android_dm_id(item.id, 42));
         assert!(st.update_progress(0, 42, DownloadStatus::Downloading, 512, 1024, "", "", ""));

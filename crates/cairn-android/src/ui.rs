@@ -1,10 +1,11 @@
-//! Pure-Rust Safari-inspired UI renderer helpers for Cairn Browser Android (`v0.15.0`).
+//! Pure-Rust Safari-inspired UI renderer helpers for Cairn Browser Android (`v0.16.0`).
 //!
 //! Zero Apple assets, zero Java/Kotlin/WebView, zero expensive continuous backdrop blur.
 //! Uses crisp high-contrast semi-tinted pill surfaces, 1px borders, rounded corners,
 //! configurable Compact/Bottom/Top toolbars, modular Start Page, customizable Page Menu,
 //! Tab Grid/List overview with thumbnails, Search Engines, History, Reading List,
-//! Video Assistant, Downloads, and Steam-like Web Gaming Hub.
+//! Video Assistant, Downloads, Cairn Shield Security Center, Permissions Dashboard,
+//! and Steam-like Web Gaming Hub.
 
 use cairn_compat::{BROWSER_VERSION, ENGINE_NAME};
 
@@ -13,6 +14,7 @@ pub fn esc_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -771,6 +773,8 @@ pub fn render_settings_html(
             <div style="font-size:12px;color:{};margin-bottom:6px;">Privacy &amp; Security</div>
             <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
                 {} {} {} {} {}
+                <a href="cairn://security" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};font-weight:bold;">Cairn Shield Encryption &amp; Security Center</a>
+                <a href="cairn://permissions" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Website Permissions Dashboard</a>
             </div>
             <div style="display:flex;flex-direction:row;gap:8px;">
                 <a href="cairn://clear-history" style="flex-grow:1;padding:12px;background:{};border:1px solid {};color:{};border-radius:12px;">Clear History</a>
@@ -857,6 +861,12 @@ pub fn render_settings_html(
             "cairn://privacy-toggle/news",
             "Hide Newsletter Overlays"
         ),
+        p.surface,
+        p.border,
+        p.accent,
+        p.surface,
+        p.border,
+        p.fg,
         p.surface,
         p.border,
         p.danger,
@@ -1402,6 +1412,154 @@ pub fn render_omnibox_suggestions(
     )
 }
 
+pub fn render_security_center_html(
+    p: &UiPalette<'_>,
+    security_level: &str,
+    key_id: u32,
+    key_fp: &str,
+    encryption_active: bool,
+    pq_ready: bool,
+    banner: Option<&str>,
+) -> String {
+    let notice = banner
+        .map(|b| {
+            format!(
+                r#"<div style="padding:10px 12px;margin-bottom:10px;background:{};border:1px solid {};border-radius:10px;color:{};font-size:12px;">{}</div>"#,
+                p.surface,
+                p.accent,
+                p.accent,
+                esc_html(b)
+            )
+        })
+        .unwrap_or_default();
+    let enc_badge = if encryption_active {
+        "Active (CSHD v1 • AES-256-GCM • HKDF-SHA-512)"
+    } else {
+        "Unavailable (no app data dir)"
+    };
+    let pq_badge = if pq_ready {
+        "Ready: ML-KEM-768 (FIPS 203) + ML-DSA-65 (FIPS 204)"
+    } else {
+        "Disabled"
+    };
+    format!(
+        r#"<!doctype html><html><head><title>Cairn Shield Security</title></head>
+        <body style="margin:0;padding:16px;background:{};color:{};">
+            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;">
+                <a href="cairn://settings" style="padding:8px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">&lt; Settings</a>
+                <h1 style="flex-grow:1;margin:0;color:{};font-size:18px;">Cairn Shield</h1>
+            </div>
+            {notice}
+            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
+                <div style="font-weight:bold;margin-bottom:4px;">Local Encryption at Rest</div>
+                <div style="font-size:12px;color:{};">{enc_badge}</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">KEK Level: {} | Key ID: #{} | FP: {}</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">Honest note: pure-Rust NativeActivity has no Java/JNI Android Keystore access, so StrongBox/TEE cannot be invoked directly; relies on app-private Android FBE storage.</div>
+            </div>
+            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
+                <div style="font-weight:bold;margin-bottom:4px;">Transport &amp; Post-Quantum Security</div>
+                <div style="font-size:12px;color:{};">Websites: rustls TLS 1.3/1.2 + HSTS + X25519MLKEM768 preference</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">Device Pairing: {pq_badge}</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">Backup Format: CSHB (PBKDF2-HMAC-SHA512 600k + AES-256-GCM; Argon2id reserved offline)</div>
+            </div>
+            <div style="padding:14px;background:{};border:1px solid {};border-radius:14px;margin-bottom:10px;">
+                <div style="font-weight:bold;margin-bottom:4px;">Zero-Account Privacy &amp; Least Privilege</div>
+                <div style="font-size:11px;color:{};">Permissions: INTERNET &amp; ACCESS_NETWORK_STATE only • allowBackup=false • usesCleartextTraffic=false • zero telemetry • zero Cairn accounts.</div>
+                <div style="font-size:11px;color:{};margin-top:4px;">Private browsing clears session state locally, but does not hide traffic from websites, Wi-Fi operators, or your ISP.</div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+                <a href="cairn://rotate-keys" style="padding:12px 14px;background:{};color:{};border-radius:12px;font-weight:bold;">Rotate Local Encryption Key Now</a>
+                <a href="cairn://permissions" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Manage Website Permissions</a>
+                <a href="cairn://clear-all-data" style="padding:12px 14px;background:{};border:1px solid {};border-radius:12px;color:{};">Clear History &amp; Site Permissions</a>
+            </div>
+        </body></html>"#,
+        p.bg,
+        p.fg,
+        p.surface,
+        p.border,
+        p.fg,
+        p.accent,
+        p.surface,
+        p.border,
+        p.accent,
+        p.muted,
+        esc_html(security_level),
+        key_id,
+        esc_html(key_fp),
+        p.warn,
+        p.surface,
+        p.border,
+        p.fg,
+        p.muted,
+        p.muted,
+        p.surface,
+        p.border,
+        p.fg,
+        p.muted,
+        p.accent,
+        p.accent_fg,
+        p.surface,
+        p.border,
+        p.fg,
+        p.surface,
+        p.border,
+        p.danger,
+    )
+}
+
+pub fn render_permissions_html(
+    p: &UiPalette<'_>,
+    entries: &[(&str, &str, &str)],
+    banner: Option<&str>,
+) -> String {
+    let notice = banner
+        .map(|b| {
+            format!(
+                r#"<div style="padding:10px 12px;margin-bottom:10px;background:{};border:1px solid {};border-radius:10px;color:{};font-size:12px;">{}</div>"#,
+                p.surface,
+                p.accent,
+                p.accent,
+                esc_html(b)
+            )
+        })
+        .unwrap_or_default();
+    let mut rows = String::new();
+    for (origin, perm, decision) in entries {
+        rows.push_str(&format!(
+            r#"<div style="padding:12px;background:{};border:1px solid {};border-radius:12px;margin-bottom:8px;">
+                <div style="font-size:13px;font-weight:bold;">{}</div>
+                <div style="font-size:11px;color:{};">{} • {}</div>
+            </div>"#,
+            p.surface,
+            p.border,
+            esc_html(origin),
+            p.muted,
+            esc_html(perm),
+            esc_html(decision)
+        ));
+    }
+    if rows.is_empty() {
+        rows = format!(
+            r#"<div style="padding:14px;background:{};border:1px solid {};border-radius:12px;color:{};font-size:12px;">No site permissions granted. All origins default strictly to Ask/Deny.</div>"#,
+            p.surface, p.border, p.muted
+        );
+    }
+    format!(
+        r#"<!doctype html><html><head><title>Permissions Dashboard</title></head>
+        <body style="margin:0;padding:16px;background:{};color:{};">
+            <div style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;">
+                <a href="cairn://security" style="padding:8px 12px;background:{};border:1px solid {};border-radius:10px;color:{};">&lt; Shield</a>
+                <h1 style="flex-grow:1;margin:0;color:{};font-size:18px;">Site Permissions</h1>
+            </div>
+            {notice}
+            <div style="font-size:11px;color:{};margin-bottom:12px;">Least privilege: Android manifest does NOT request Camera, Microphone, Location, Contacts, SMS, or Storage permissions.</div>
+            {rows}
+            <a href="cairn://perm-clear" style="display:block;padding:12px;background:{};border:1px solid {};border-radius:12px;color:{};margin-top:8px;">Revoke All Site Permissions</a>
+        </body></html>"#,
+        p.bg, p.fg, p.surface, p.border, p.fg, p.accent, p.muted, p.surface, p.border, p.danger
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +1709,22 @@ mod tests {
             &[("Tab".into(), "Rust".into(), "cairn://switch-tab/0".into())],
         );
         assert!(sug.contains("Rust"));
+
+        let sec = render_security_center_html(
+            &p,
+            "fbe-software-fallback",
+            2,
+            "deadbeef01020304",
+            true,
+            true,
+            None,
+        );
+        assert!(sec.contains("AES-256-GCM"));
+        assert!(sec.contains("ML-KEM-768"));
+        assert!(sec.contains("fbe-software-fallback"));
+
+        let perms = render_permissions_html(&p, &[("https://example.org", "camera", "deny")], None);
+        assert!(perms.contains("https://example.org"));
+        assert!(perms.contains("cairn://perm-clear"));
     }
 }

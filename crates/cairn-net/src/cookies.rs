@@ -66,10 +66,13 @@ impl CookieJar {
             return false;
         };
         let name = name_raw.trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || has_ctl_or_sep(&name) {
             return false;
         }
         let value = val_raw.trim().to_string();
+        if has_ctl_or_sep(&value) {
+            return false;
+        }
         let req_host = request_url.host.to_ascii_lowercase();
         let mut domain = req_host.clone();
         let mut host_only = true;
@@ -91,14 +94,14 @@ impl CookieJar {
             match k.to_ascii_lowercase().as_str() {
                 "domain" => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
-                    if !d.is_empty() && domain_matches(&req_host, &d) {
+                    if !d.is_empty() && !is_public_suffix(&d) && domain_matches(&req_host, &d) {
                         domain = d;
                         host_only = false;
                     } else {
-                        return false; // Reject cross-domain cookie injection!
+                        return false; // Reject cross-domain or public-suffix cookie injection!
                     }
                 }
-                "path" if v.starts_with('/') => {
+                "path" if v.starts_with('/') && !has_ctl_or_sep(v) => {
                     path = v.to_string();
                 }
                 "secure" => secure = true,
@@ -124,10 +127,18 @@ impl CookieJar {
         }
 
         // Spec: SameSite=None requires Secure, and Secure cookies require HTTPS origin.
+        let is_https = request_url.scheme.eq_ignore_ascii_case("https");
         if same_site == SameSite::None && !secure {
             return false;
         }
-        if secure && !request_url.scheme.eq_ignore_ascii_case("https") {
+        if secure && !is_https {
+            return false;
+        }
+        // RFC 6265bis cookie prefixes.
+        if name.starts_with("__Secure-") && (!secure || !is_https) {
+            return false;
+        }
+        if name.starts_with("__Host-") && (!secure || !is_https || !host_only || path != "/") {
             return false;
         }
 
@@ -200,9 +211,59 @@ impl CookieJar {
         }
     }
 
+    pub fn clear_for_origin(&mut self, host: &str) {
+        let h = host.to_ascii_lowercase();
+        for c in &mut self.cookies {
+            if domain_matches(&h, &c.domain) || c.domain == h {
+                // SAFETY-FREE best-effort overwrite before drop.
+                let len = c.value.len();
+                c.value.replace_range(.., &"\0".repeat(len));
+            }
+        }
+        self.cookies
+            .retain(|c| !(domain_matches(&h, &c.domain) || c.domain == h));
+    }
+
     pub fn clear(&mut self) {
+        for c in &mut self.cookies {
+            let len = c.value.len();
+            c.value.replace_range(.., &"\0".repeat(len));
+        }
         self.cookies.clear();
     }
+}
+
+fn has_ctl_or_sep(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+}
+
+fn is_public_suffix(domain: &str) -> bool {
+    if !domain.contains('.') {
+        return true; // Single-label TLD like "com", "org", "localhost".
+    }
+    matches!(
+        domain,
+        "co.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.in"
+            | "net.in"
+            | "org.in"
+            | "gov.in"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.br"
+            | "com.cn"
+            | "github.io"
+            | "vercel.app"
+            | "netlify.app"
+            | "pages.dev"
+    )
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {

@@ -1,10 +1,10 @@
-//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.15.0.
+//! Pure-Rust Android ARM64 `NativeActivity` entry point for Cairn Browser v0.16.0.
 //!
 //! Zero Java, zero Kotlin, zero JNI application code, zero Android WebView / Chromium / Blink / Servo.
 //! Reuses `src/adblock.rs`, `src/bookmarks.rs`, `src/downloads.rs`, `src/games.rs`, and `src/state.rs`
-//! directly as single sources of truth with a streamlined OLED dark/light one-handed UI,
-//! live typing visibility bar, Steam-like Web Gaming Hub, immersive Game Mode HUD,
-//! optional on-screen virtual game controls, and non-blocking metadata preview / logo caching.
+//! directly as single sources of truth with Cairn Shield AES-256-GCM encrypted persistence,
+//! phishing/homograph checks, permission dashboard, OLED dark/light Safari-inspired UI,
+//! Steam-like Web Gaming Hub, and immersive Game Mode HUD.
 
 #![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 
@@ -64,6 +64,7 @@ mod android_entry {
     use cairn_engine::{CairnPageEngine, extract_host};
     use cairn_gfx::{DecodedImage, vulkan_backend_status};
     use cairn_search::instant::compute_instant_answer;
+    use cairn_shield::{EncryptedStore, KeyDomain, PermissionStore, inspect_phishing_risk};
     use ndk::native_window::NativeWindow;
 
     use super::adblock::{AdBlockEngine, FILTER_SOURCES, ResourceType, is_internal_host};
@@ -207,6 +208,8 @@ mod android_entry {
         bookmarks: BookmarkStore,
         downloads: DownloadManagerState,
         games: GameLibrary,
+        shield_store: Option<EncryptedStore>,
+        permissions: PermissionStore,
         perf: PerfMonitor,
         data_dir: Option<PathBuf>,
         omnibox_buf: String,
@@ -234,17 +237,78 @@ mod android_entry {
             let mut downloads = DownloadManagerState::default();
             let mut engines = SearchEngineRegistry::with_defaults();
             let mut prefs = BrowserState::new(data_dir.clone().unwrap_or_default());
+            let mut shield_store = None;
+            let permissions = PermissionStore::new();
             if let Some(dir) = &data_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let ab_path = dir.join("adblock_cache.txt");
                 if ab_path.exists() {
                     let _ = adblock.load_cache(&ab_path);
                 }
-                prefs.load_prefs(&dir.join("prefs.json"));
-                engines = SearchEngineRegistry::load(&dir.join("engines.json"));
-                games = GameLibrary::load(&dir.join("games.json"));
-                bookmarks = BookmarkStore::load(&dir.join("bookmarks.json"));
-                downloads = DownloadManagerState::load(&dir.join("downloads.json"));
+                shield_store = EncryptedStore::open(dir).ok();
+                let load_or_legacy =
+                    |enc_name: &str, legacy_name: &str, domain: KeyDomain| -> Option<String> {
+                        if let Some(store) = &shield_store {
+                            let enc_path = dir.join(enc_name);
+                            if enc_path.exists() {
+                                return store
+                                    .load_domain(&enc_path, domain)
+                                    .ok()
+                                    .and_then(|pt| String::from_utf8(pt.to_vec()).ok());
+                            }
+                        }
+                        std::fs::read_to_string(dir.join(legacy_name)).ok()
+                    };
+                if let Some(raw) =
+                    load_or_legacy("prefs.cairn.enc", "prefs.json", KeyDomain::Preferences)
+                {
+                    let tmp = dir.join(".prefs_migrate.tmp");
+                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                        prefs.load_prefs(&tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                if let Some(raw) = load_or_legacy(
+                    "engines.cairn.enc",
+                    "engines.json",
+                    KeyDomain::SearchEngines,
+                ) {
+                    let tmp = dir.join(".engines_migrate.tmp");
+                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                        engines = SearchEngineRegistry::load(&tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                if let Some(raw) = load_or_legacy("games.cairn.enc", "games.json", KeyDomain::Games)
+                {
+                    let tmp = dir.join(".games_migrate.tmp");
+                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                        games = GameLibrary::load(&tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                if let Some(raw) = load_or_legacy(
+                    "bookmarks.cairn.enc",
+                    "bookmarks.json",
+                    KeyDomain::Bookmarks,
+                ) {
+                    let tmp = dir.join(".bookmarks_migrate.tmp");
+                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                        bookmarks = BookmarkStore::load(&tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                if let Some(raw) = load_or_legacy(
+                    "downloads.cairn.enc",
+                    "downloads.json",
+                    KeyDomain::Downloads,
+                ) {
+                    let tmp = dir.join(".downloads_migrate.tmp");
+                    if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                        downloads = DownloadManagerState::load(&tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
             }
             let dark_mode = prefs.theme_mode.resolve_dark(true);
             let (bg_tx, bg_rx) = mpsc::channel();
@@ -277,6 +341,8 @@ mod android_entry {
                 bookmarks,
                 downloads,
                 games,
+                shield_store,
+                permissions,
                 perf,
                 data_dir,
                 omnibox_buf: String::new(),
@@ -329,13 +395,76 @@ mod android_entry {
 
         fn save_prefs(&self) {
             if let Some(dir) = &self.data_dir {
-                let _ = self.prefs.save_prefs(&dir.join("prefs.json"));
+                let raw = self.prefs.prefs_json_string();
+                if let Some(store) = &self.shield_store {
+                    let _ = store.save_domain(
+                        &dir.join("prefs.cairn.enc"),
+                        KeyDomain::Preferences,
+                        raw.as_bytes(),
+                    );
+                } else {
+                    let _ = self.prefs.save_prefs(&dir.join("prefs.json"));
+                }
             }
         }
 
         fn save_engines(&self) {
             if let Some(dir) = &self.data_dir {
-                let _ = self.engines.save(&dir.join("engines.json"));
+                let raw = self.engines.to_json().to_pretty_string();
+                if let Some(store) = &self.shield_store {
+                    let _ = store.save_domain(
+                        &dir.join("engines.cairn.enc"),
+                        KeyDomain::SearchEngines,
+                        raw.as_bytes(),
+                    );
+                } else {
+                    let _ = self.engines.save(&dir.join("engines.json"));
+                }
+            }
+        }
+
+        fn save_bookmarks_enc(&self) {
+            if let Some(dir) = &self.data_dir {
+                let raw = self.bookmarks.to_json().to_string();
+                if let Some(store) = &self.shield_store {
+                    let _ = store.save_domain(
+                        &dir.join("bookmarks.cairn.enc"),
+                        KeyDomain::Bookmarks,
+                        raw.as_bytes(),
+                    );
+                } else {
+                    let _ = self.bookmarks.save(&dir.join("bookmarks.json"));
+                }
+            }
+        }
+
+        fn save_downloads_enc(&self) {
+            if let Some(dir) = &self.data_dir {
+                let raw = self.downloads.to_json().to_pretty_string();
+                if let Some(store) = &self.shield_store {
+                    let _ = store.save_domain(
+                        &dir.join("downloads.cairn.enc"),
+                        KeyDomain::Downloads,
+                        raw.as_bytes(),
+                    );
+                } else {
+                    let _ = self.downloads.save(&dir.join("downloads.json"));
+                }
+            }
+        }
+
+        fn save_games_enc(&self) {
+            if let Some(dir) = &self.data_dir {
+                let raw = self.games.to_json().to_pretty_string();
+                if let Some(store) = &self.shield_store {
+                    let _ = store.save_domain(
+                        &dir.join("games.cairn.enc"),
+                        KeyDomain::Games,
+                        raw.as_bytes(),
+                    );
+                } else {
+                    let _ = self.games.save(&dir.join("games.json"));
+                }
             }
         }
 
@@ -595,7 +724,7 @@ mod android_entry {
                     if url.starts_with("http://") || url.starts_with("https://") {
                         match self.bookmarks.add(&url, &title, "Saved") {
                             Ok(_) => {
-                                let _ = self.bookmarks.save(&self.file_path("bookmarks.json"));
+                                self.save_bookmarks_enc();
                                 self.status_banner = Some(format!("Bookmarked '{title}'"));
                             }
                             Err(e) => self.status_banner = Some(format!("Bookmark failed: {e}")),
@@ -639,7 +768,7 @@ mod android_entry {
                 }
                 "cairn://undo-remove-game" => {
                     if let Some(restored) = self.games.undo_last_remove() {
-                        let _ = self.games.save(&self.file_path("games.json"));
+                        self.save_games_enc();
                         self.status_banner = Some(format!("Restored '{}'", restored.title));
                     }
                     self.render_internal_page("cairn://games");
@@ -647,7 +776,7 @@ mod android_entry {
                 }
                 "cairn://restore-default-games" => {
                     let n = self.games.restore_defaults();
-                    let _ = self.games.save(&self.file_path("games.json"));
+                    self.save_games_enc();
                     self.status_banner = Some(format!("Restored {n} default game(s)"));
                     self.render_internal_page("cairn://games");
                     return;
@@ -683,7 +812,7 @@ mod android_entry {
                                 {
                                     slot.logo_url = prev.logo_url.clone();
                                 }
-                                let _ = self.games.save(&self.file_path("games.json"));
+                                self.save_games_enc();
                                 self.status_banner =
                                     Some(format!("Added '{}' (caching logo...)", entry.title));
                                 self.spawn_logo_cache(entry.id);
@@ -872,7 +1001,7 @@ mod android_entry {
                 }
                 "cairn://dl-clear-done" => {
                     let n = self.downloads.clear_finished();
-                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                    self.save_downloads_enc();
                     self.status_banner = Some(format!("Cleared {n} finished download(s)"));
                     self.render_internal_page("cairn://downloads");
                     return;
@@ -935,6 +1064,54 @@ mod android_entry {
                 }
                 self.save_prefs();
                 self.render_internal_page("cairn://settings");
+                return;
+            }
+            if target == "cairn://security" {
+                self.render_internal_page("cairn://security");
+                return;
+            }
+            if target == "cairn://permissions" {
+                self.render_internal_page("cairn://permissions");
+                return;
+            }
+            if target == "cairn://perm-clear" {
+                self.permissions.clear_all();
+                self.status_banner = Some("Revoked all website permissions".into());
+                self.render_internal_page("cairn://permissions");
+                return;
+            }
+            if target == "cairn://rotate-keys" {
+                if let (Some(dir), Some(store)) =
+                    (self.data_dir.clone(), self.shield_store.as_mut())
+                {
+                    let records = vec![
+                        (dir.join("prefs.cairn.enc"), KeyDomain::Preferences),
+                        (dir.join("engines.cairn.enc"), KeyDomain::SearchEngines),
+                        (dir.join("bookmarks.cairn.enc"), KeyDomain::Bookmarks),
+                        (dir.join("downloads.cairn.enc"), KeyDomain::Downloads),
+                        (dir.join("games.cairn.enc"), KeyDomain::Games),
+                    ];
+                    match store.rotate_and_reencrypt(&records) {
+                        Ok(new_id) => {
+                            self.status_banner =
+                                Some(format!("Rotated encryption key to #{new_id}"));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some(format!("Key rotation failed: {e}"));
+                        }
+                    }
+                } else {
+                    self.status_banner = Some("Encrypted store unavailable on this session".into());
+                }
+                self.render_internal_page("cairn://security");
+                return;
+            }
+            if target == "cairn://clear-all-data" {
+                self.prefs.clear_browsing_history();
+                self.permissions.clear_all();
+                self.save_prefs();
+                self.status_banner = Some("Cleared history and site permissions".into());
+                self.render_internal_page("cairn://security");
                 return;
             }
             if let Some(sec_s) = target.strip_prefix("cairn://home-toggle/")
@@ -1022,7 +1199,7 @@ mod android_entry {
                 && let Ok(did) = id_s.parse::<u64>()
             {
                 if self.downloads.pause(did) {
-                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                    self.save_downloads_enc();
                 }
                 self.render_internal_page("cairn://downloads");
                 return;
@@ -1031,7 +1208,7 @@ mod android_entry {
                 && let Ok(did) = id_s.parse::<u64>()
             {
                 if self.downloads.resume(did) {
-                    let _ = self.downloads.save(&self.file_path("downloads.json"));
+                    self.save_downloads_enc();
                 }
                 self.render_internal_page("cairn://downloads");
                 return;
@@ -1040,7 +1217,7 @@ mod android_entry {
                 && let Ok(did) = id_s.parse::<u64>()
             {
                 let _ = self.downloads.cancel(did);
-                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.save_downloads_enc();
                 self.render_internal_page("cairn://downloads");
                 return;
             }
@@ -1048,7 +1225,7 @@ mod android_entry {
                 && let Ok(did) = id_s.parse::<u64>()
             {
                 let _ = self.downloads.reset_for_retry(did);
-                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.save_downloads_enc();
                 self.render_internal_page("cairn://downloads");
                 return;
             }
@@ -1056,7 +1233,7 @@ mod android_entry {
                 && let Ok(did) = id_s.parse::<u64>()
             {
                 let _ = self.downloads.remove(did);
-                let _ = self.downloads.save(&self.file_path("downloads.json"));
+                self.save_downloads_enc();
                 self.render_internal_page("cairn://downloads");
                 return;
             }
@@ -1141,7 +1318,7 @@ mod android_entry {
                 && let Ok(gid) = id_s.parse::<u64>()
                 && let Some(entry) = self.games.mark_launched(gid)
             {
-                let _ = self.games.save(&self.file_path("games.json"));
+                self.save_games_enc();
                 self.game_mode_open = true;
                 self.overlay_open = false;
                 self.fullscreen = true;
@@ -1158,7 +1335,7 @@ mod android_entry {
                 && let Ok(gid) = id_s.parse::<u64>()
             {
                 let _ = self.games.toggle_favorite(gid);
-                let _ = self.games.save(&self.file_path("games.json"));
+                self.save_games_enc();
                 self.render_internal_page("cairn://games");
                 return;
             }
@@ -1191,7 +1368,7 @@ mod android_entry {
                     let prof = g.perf_profile;
                     let allow = !g.allow_adblock_exception;
                     self.games.update_game_settings(gid, prof, allow);
-                    let _ = self.games.save(&self.file_path("games.json"));
+                    self.save_games_enc();
                 }
                 self.render_internal_page(&format!("cairn://game-settings/{gid}"));
                 return;
@@ -1207,7 +1384,7 @@ mod android_entry {
                     };
                     let allow = g.allow_adblock_exception;
                     self.games.update_game_settings(gid, next, allow);
-                    let _ = self.games.save(&self.file_path("games.json"));
+                    self.save_games_enc();
                 }
                 self.render_internal_page(&format!("cairn://game-settings/{gid}"));
                 return;
@@ -1230,6 +1407,8 @@ mod android_entry {
                         | "cairn://history"
                         | "cairn://reading-list"
                         | "cairn://shield"
+                        | "cairn://security"
+                        | "cairn://permissions"
                         | "cairn://compat"
                         | "cairn://bookmarks"
                         | "cairn://downloads"
@@ -1263,7 +1442,15 @@ mod android_entry {
                 self.prefs.https_only,
                 self.prefs.strip_tracking,
             ) {
-                Ok((u, _)) => u,
+                Ok((u, nav_warn)) => {
+                    let phish = inspect_phishing_risk(&u);
+                    if let Some(w) = phish.warning {
+                        self.status_banner = Some(format!("Security warning: {w}"));
+                    } else if let Some(w) = nav_warn {
+                        self.status_banner = Some(w);
+                    }
+                    u
+                }
                 Err(e) => {
                     self.status_banner = Some(format!("Blocked unsafe URL: {e}"));
                     self.render_internal_page(HOME_URL);
@@ -1566,6 +1753,33 @@ mod android_entry {
                 && let Ok(gid) = id_s.parse::<u64>()
             {
                 render_game_settings_html(dark, tab_count, &self.games, gid)
+            } else if page == "cairn://security" {
+                let (lvl, kid, fp, active) = match &self.shield_store {
+                    Some(st) => (
+                        st.security_level().as_str(),
+                        st.key_id(),
+                        st.key_fingerprint_hex(),
+                        true,
+                    ),
+                    None => ("unavailable", 0, "none".to_string(), false),
+                };
+                ui::render_security_center_html(
+                    &p,
+                    lvl,
+                    kid,
+                    &fp,
+                    active,
+                    true,
+                    self.status_banner.as_deref(),
+                )
+            } else if page == "cairn://permissions" {
+                let entries: Vec<(&str, &str, &str)> = self
+                    .permissions
+                    .list()
+                    .into_iter()
+                    .map(|(o, perm, d)| (o, perm.as_str(), d.as_str()))
+                    .collect();
+                ui::render_permissions_html(&p, &entries, self.status_banner.as_deref())
             } else if page == "cairn://shield" {
                 let stats = self
                     .adblock
@@ -2042,7 +2256,7 @@ mod android_entry {
                             if let Some(g) = self.games.games.iter_mut().find(|g| g.id == id) {
                                 g.logo_cache_file = Some(fname);
                             }
-                            let _ = self.games.save(&self.file_path("games.json"));
+                            self.save_games_enc();
                             self.status_banner = Some("Official logo cached locally".to_string());
                             self.dirty = true;
                         }
@@ -2131,7 +2345,7 @@ mod android_entry {
                 }
                 InputMode::SetGameLogo(gid) => {
                     if self.games.set_custom_logo(gid, Some(&raw)) {
-                        let _ = self.games.save(&self.file_path("games.json"));
+                        self.save_games_enc();
                         self.spawn_logo_cache(gid);
                         self.status_banner = Some("Updated manual logo override".to_string());
                     }
@@ -2186,9 +2400,7 @@ mod android_entry {
     }
 
     fn esc_html(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+        ui::esc_html(s)
     }
 
     fn palette(dark: bool) -> (&'static str, &'static str, &'static str, &'static str) {

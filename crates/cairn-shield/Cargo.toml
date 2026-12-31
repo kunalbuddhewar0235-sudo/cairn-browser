@@ -1,0 +1,11 @@
+[package]
+name = "cairn-shield"
+version.workspace = true
+edition.workspace = true
+description = "Cairn Shield — high-assurance cryptographic envelope encryption (AES-256-GCM, HKDF-SHA-512), streaming AEAD, encrypted backups, NIST FIPS 203/204 PQ pairing (ML-KEM-768 + ML-DSA-65), local phishing/homograph checks, permission dashboard, and download guard"
+license.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
