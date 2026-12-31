@@ -1657,17 +1657,20 @@ mod android_entry {
                 }
                 let mut search_to_start: Option<String> = None;
                 if !self.overlay_open {
+                    let decoded_search = target
+                        .strip_prefix("cairn://search?q=")
+                        .map(|q| percent_decode_query(q).trim().to_string());
+                    if let Some(ref decoded) = decoded_search
+                        && (push_history
+                            || self.last_search_query != *decoded
+                            || self.last_search_response.is_none())
+                    {
+                        search_to_start = Some(decoded.clone());
+                    }
                     let t = self.active_tab();
                     t.url = target.to_string();
-                    if let Some(q) = target.strip_prefix("cairn://search?q=") {
-                        let decoded = percent_decode_query(q).trim().to_string();
-                        t.saved_search_query = Some(decoded.clone());
-                        if push_history
-                            || self.last_search_query != decoded
-                            || self.last_search_response.is_none()
-                        {
-                            search_to_start = Some(decoded);
-                        }
+                    if let Some(decoded) = decoded_search {
+                        t.saved_search_query = Some(decoded);
                     }
                     if push_history {
                         t.history.truncate(t.history_idx + 1);
