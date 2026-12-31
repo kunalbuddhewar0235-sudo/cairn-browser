@@ -896,6 +896,7 @@ pub fn read_http1_response<R: Read>(
         return Err("empty HTTP response (EOF)".to_string());
     }
     let status_line = line.trim_end_matches(['\r', '\n']);
+    let is_http10 = status_line.starts_with("HTTP/1.0");
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -927,7 +928,6 @@ pub fn read_http1_response<R: Read>(
 
     let peer_close =
         find_hdr(&headers, "connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-    let is_http10 = status_line.starts_with("HTTP/1.0");
     let no_body = is_head || matches!(status, 204 | 304) || (100..200).contains(&status);
 
     let (body, framed_clean) = if no_body {
